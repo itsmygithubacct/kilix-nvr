@@ -1,0 +1,144 @@
+"""Camera wall coverage without a network, camera or desktop session."""
+
+import fcntl
+import os
+import pty
+import select
+import struct
+import termios
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+BINARY = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(BINARY.parent / "display"))
+import display
+from PIL import Image, ImageFont
+
+
+class DisplayTests(unittest.TestCase):
+    def test_command_opens_new_tab_and_keeps_config_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "kilix"
+            tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+            tool.chmod(0o700)
+            config = Path(tmp) / "camera wall.json"
+            args = subprocess.check_output(
+                [BINARY, "display", "--config", config],
+                env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"]},
+                text=True,
+            ).splitlines()
+            self.assertEqual(args[:4], ["new-tab", "--title", "Camera wall", "--"])
+            self.assertEqual(args[-3:], ["--inside", "--config", str(config)])
+
+    def test_terminal_frame_and_keyboard_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            master, slave = pty.openpty()
+            env = {
+                **os.environ,
+                "KILIX_NVR_HOME": tmp,
+                "KILIX_RTSP_HOME": tmp,
+                "KITTYFB_SKIP_PROBE": "1",
+                "KITTYFB_TRANSPORT": "inline",
+            }
+            fcntl.ioctl(
+                slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480)
+            )
+            proc = subprocess.Popen(
+                [
+                    BINARY,
+                    "display",
+                    "--inside",
+                    "--config",
+                    str(Path(tmp) / "empty.json"),
+                ],
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+            )
+            try:
+                out = bytearray()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        out.extend(os.read(master, 65536))
+                        if b"s=800,v=460" in out:
+                            break
+                    if proc.poll() is not None:
+                        break
+                self.assertIn(b"s=800,v=460", out[:100000])
+                os.write(master, b"q")
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        os.read(master, 65536)
+                self.assertEqual(proc.poll(), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                os.close(master)
+                os.close(slave)
+
+    def test_recording_endpoint_uses_matching_float_converters(self):
+        source = display.Sources({"frigate_url": "http://example.invalid"})
+        with patch.object(
+            source,
+            "recordings",
+            return_value=[{"start_time": 100, "end_time": 109.125}],
+        ):
+            (row,) = source.history("front", "Frigate")
+        self.assertTrue(row[3].endswith("/start/100.0/end/109.125/clip.mp4"))
+
+    def test_click_opens_full_history_across_recorders(self):
+        now = time.time()
+        camera = "front"
+        src = Mock(api="http://example.invalid")
+        src.frigate_cameras.return_value = {camera: 5}
+        src.objects.return_value = [(camera, now - 30, "person")]
+        src.motion.return_value = [(camera, now - 86401, "motion")]
+        src.archive.side_effect = lambda action: (
+            [camera] if action == "cameras" else [(camera, now - 10, "motion")]
+        )
+        src.snapshot.return_value = Image.new("RGB", (32, 24))
+        old = (now - 200000, now - 199990, "Recording", "old", "Frigate")
+        hit = (now - 35, now - 20, "Motion clip", "hit", "Kilix")
+        src.history.side_effect = lambda _, origin: (
+            [hit] if origin == "Kilix" else [old]
+        )
+        wall = display.Wall(src)
+        wall.player = Mock(frame=None, status="", duration=15, position=0)
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+
+        def wait_for(condition):
+            until = time.monotonic() + 2
+            while time.monotonic() < until:
+                wall.tick()
+                if condition():
+                    return
+                time.sleep(0.01)
+            self.fail("timed out waiting for display data")
+
+        try:
+            wait_for(lambda: len(wall.events) == 2)
+            self.assertEqual([e[2] for e in wall.events], ["person", "motion"])
+            wall.draw(800, 460, font)
+            wall.input(1, 550, 45, 0)
+            wait_for(lambda: wall.selected == hit)
+            self.assertEqual(wall.history, [hit, old])
+            wall.player.play.assert_called_with(hit, 5)
+            wall.draw(800, 460, font)
+            wall.input(2, 200, 150, 1)
+            self.assertEqual(wall.selected, old)
+            wall.input(3, 0, 0, 27)
+            self.assertIsNone(wall.camera)
+        finally:
+            wall.pool.shutdown(cancel_futures=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

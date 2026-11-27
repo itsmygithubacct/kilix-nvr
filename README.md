@@ -178,3 +178,38 @@ come from the ISO's offline default model bundle at first boot. The map of every
 ## License
 
 MIT. See `LICENSE`.
+
+## Camera wall
+
+Run `kilix nvr display` in a Kilix pane to open a Camera wall tab. The left
+side refreshes live previews two cameras across. The right side shows the
+last 24 hours of activity, with reported person detections first and the
+newest entries first within each group. Motion-only cameras contribute motion
+events. The display reads the existing recorders; opening it does not start
+recording or inference.
+
+Click a detection to open that camera's retained footage at the nearest
+available recording. The history includes older dates and recordings between
+events. Scroll the list to browse, click a recording to play, scroll over
+the picture to step between recordings, or click the progress bar to seek.
+Click **Camera wall** or press Escape to return. Press Q on the wall to exit.
+
+The display defaults to the local Kilix camera definitions and archive.
+For a remote recorder or a mixed installation, create
+`~/.config/kilix-nvr/display.json`. Both fields are optional:
+
+```json
+{
+  "recorder_ssh": "recorder.example",
+  "frigate_url": "http://frigate.example:5000"
+}
+```
+
+Use an SSH alias with non-interactive login as the recording user. The recorder
+needs Python 3 and FFmpeg. The workstation needs Kilix, Python 3 with Pillow,
+DejaVu Sans, FFmpeg and OpenSSH for remote archives. Frigate support uses its
+existing API and was tested with 0.14. For a camera present on both systems,
+the wall uses the Frigate preview and combines retained footage from both
+recorders. If the selected moment has expired, compare the displayed recording
+timestamp with the event time. Use `--config PATH` for another installation or
+`--inside` to use the current Kilix pane.

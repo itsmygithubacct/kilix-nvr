@@ -93,7 +93,19 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 .DEFAULT_GOAL := all
 .PHONY: all test test-install sanitize install clean
 
-all: $(COMMAND)
+DISPLAY_DIR := $(BUILD_DIR)/display
+DISPLAY_FILES := display.py archive.py
+DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
+all: $(COMMAND) $(DISPLAY_OUTPUT)
+
+$(DISPLAY_DIR)/%.py: display/%.py
+	mkdir -p $(@D)
+	cp $< $@
+
+$(DISPLAY_DIR)/terminal.so: display/terminal.c $(VENDOR_OBJECTS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared $^ $(LDLIBS) $(VENDOR_LDLIBS) -o $@
+
 
 $(BUILD_DIR) $(BUILD_DIR)/vendor:
 	mkdir -p $@
@@ -124,7 +136,7 @@ $(BUILD_DIR)/test-%: tests/test_%.c $(STATIC_LIB) $(VENDOR_OBJECTS) | $(BUILD_DI
 
 # The command's own --selftest runs here too: it is the only check available
 # on a machine that has the program installed but not this source tree.
-test: $(TESTS) $(COMMAND)
+test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT)
 	@set -e; for binary in $(TESTS); do \
 		printf '\n== %s ==\n' "$$binary"; \
 		"$$binary"; \
@@ -137,6 +149,7 @@ test: $(TESTS) $(COMMAND)
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
 	python3 tests/test_view_resize.py "$(COMMAND)"; \
+	python3 tests/test_display.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'
 
@@ -168,6 +181,8 @@ INSTALL_TOOLS := $(KSD)/tools/kilix-listen-classify \
 	tools/kilix-look-detect
 
 install: all
+	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
+	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
 	$(INSTALL) -m 755 $(INSTALL_TOOLS) $(DESTDIR)$(PREFIX)/bin/

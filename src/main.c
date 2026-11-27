@@ -43,6 +43,7 @@ static int usage(FILE *stream)
         stream,
         "usage: kilix-nvr <command> [options]\n"
         "\n"
+        "  display                 open the live camera wall and recording history in a Kilix tab\n"
         "  add <name>              onboard a camera; every capability off\n"
         "  set <name> <k=v>...     change what it does\n"
         "  cameras                 what exists and what each one is doing\n"
@@ -474,6 +475,27 @@ int main(int argc, char **argv)
         return usage(stderr);
     }
     command = argv[1];
+    if (strcmp(command, "display") == 0) {
+        char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
+        ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
+        if (n <= 0 || (size_t)n >= sizeof(binary) - 1) return 1;
+        binary[n] = 0;
+        char *slash = strrchr(binary, '/');
+        if (!slash) return 1;
+        *slash = 0;
+        const char *locations[] = {"display/display.py", "../libexec/kilix-nvr/display.py"};
+        for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
+            int written = snprintf(script, sizeof(script), "%s/%s", binary, locations[i]);
+            if (written < 0 || (size_t)written >= sizeof(script) || access(script, R_OK)) continue;
+            argv[0] = "python3";
+            argv[1] = script;
+            execvp(argv[0], argv);
+            perror("kilix-nvr display");
+            return 1;
+        }
+        fprintf(stderr, "kilix-nvr: display module is missing; rebuild or reinstall\n");
+        return 1;
+    }
     if (strcmp(command, "--help") == 0 || strcmp(command, "-h") == 0 ||
         strcmp(command, "help") == 0) {
         (void)usage(stdout);

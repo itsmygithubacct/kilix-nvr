@@ -8,3 +8,6 @@
 *.local.conf
 .env
 .env.*
+
+__pycache__/
+.ruff_cache/
