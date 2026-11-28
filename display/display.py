@@ -48,6 +48,7 @@ class Sources:
             else []
         )
         self.object_ids = {False: {}, True: {}}
+        self.object_clips = {False: {}, True: {}}
         self.archive_script = (HERE / "archive.py").read_bytes()
 
     def archive(self, action, camera="", stamp=""):
@@ -78,6 +79,7 @@ class Sources:
     def objects(self, archived=False):
         rows = []
         ids = {}
+        clips = {}
         before = time.time()
         cutoff = before - 86400
         if archived:
@@ -96,6 +98,9 @@ class Sources:
                 if r.get("has_clip"):
                     event = (r["camera"], r["start_time"], r["label"])
                     ids[event] = r["id"]
+                    url = self.api + "/api/events/" + urllib.parse.quote(r["id"], safe="") + "/clip.mp4"
+                    clips[event] = (event[1], r.get("end_time") or time.time(),
+                                    "Motion clip", url, "Frigate")
                     rows.append(event)
             if len(batch) < 500:
                 break
@@ -104,6 +109,7 @@ class Sources:
                 break
             before = earliest
         self.object_ids[archived] = ids
+        self.object_clips[archived] = clips
         return rows
 
     def recordings(self, cam, after, before=None):
@@ -356,6 +362,13 @@ def grouped_clips(events, expanded, now, show_recents=True):
     return visible, {rows[0]: len(rows) for rows in groups.values()}
 
 
+ANIMATE_LABELS = frozenset("""
+    person human animal pet bird cat dog horse sheep cow elephant bear zebra giraffe
+    deer fox rabbit raccoon squirrel rodent rat goat pig chicken duck turkey coyote wolf
+    moose elk bobcat cougar opossum skunk hedgehog kangaroo monkey tiger lion
+""".split())
+
+
 class Wall:
     def __init__(self, sources):
         self.sources = sources
@@ -390,6 +403,9 @@ class Wall:
         self.thumb_jobs = {}
         self.recordings = []
         self.record_scroll = 0
+        self.subject_offset = 0
+        self.subjects = []
+        self.subject_playback = False
 
     def update(self, key, seconds, fn, *args):
         future = self.jobs.get(key)
@@ -448,6 +464,12 @@ class Wall:
             },
             key=lambda r: (-r[1], r[0], r[2]),
         )
+        labels = self.update("Kilix object labels", 12, src.archive, "subjects") or []
+        extra = {tuple(row) for row in labels
+                 if row[0] in self.names and row[2].lower() in ANIMATE_LABELS}
+        self.local_events.update(extra)
+        self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
+                               key=lambda e: (-e[1], e[0], e[2]))
         inputs = []
         ready = True
         for cam in sorted(self.expanded_recordings | ({self.camera} if self.camera else set())):
@@ -521,7 +543,8 @@ class Wall:
     def playback_neighbors(self):
         if self.playing_event is not None:
             # Distinct detections may share a recording segment.
-            items = (e for e in self.events if e[0] == self.camera)
+            events = self.subjects if self.subject_playback else self.events
+            items = (e for e in events if e[0] == self.camera)
             current = self.playing_event
         else:
             items = (r for r in self.history if r[2] == self.selected[2])
@@ -538,7 +561,9 @@ class Wall:
             self.playing_event = item
             self.anchor = item[1]
             self.player.stop()
-            self.selected = None  # tick resolves the footage covering this detection
+            self.selected = None  # tick resolves detections without a direct clip
+            if self.subject_playback:
+                self.select_object_clip(item)
         else:
             self.anchor = item[0]
             self.select(item)
@@ -555,8 +580,22 @@ class Wall:
         self.open(event[0], event[1], keep_motion_list=True)
         self.playing_event = event
 
+    def open_subject(self, event):
+        self.open(event[0], event[1], keep_motion_list=True)
+        self.playing_event = event
+        self.subject_playback = True
+        self.select_object_clip(event)
+
+    def select_object_clip(self, event):
+        if event not in self.local_events:
+            clips = self.sources.object_clips
+            row = clips[False].get(event) or clips[True].get(event)
+            if row:
+                self.select(row)
+
     def open(self, cam, stamp, keep_motion_list=False):
         self.player.stop()
+        self.subject_playback = False
         self.playing_event = None
         if cam != self.camera:
             self.history = []
@@ -582,6 +621,8 @@ class Wall:
             self.events_offset = max(
                 0, min(self.events_offset + step, len(self.clips) - self.clip_page)
             )
+        elif self.focus_panel == "subjects":
+            self.subject_offset = max(0, min(self.subject_offset + step, len(self.subjects) - self.subject_page))
         else:
             self.record_scroll = max(
                 0,
@@ -662,9 +703,11 @@ class Wall:
             self.align_recording(self.selected)
             return True
         if kind in (1, 2) and x >= self.split:
-            self.focus_panel = "clips" if y < self.panel_boundary else "recordings"
+            self.focus_panel = ("clips" if y < self.panel_boundary else
+                                "subjects" if y < self.record_boundary else "recordings")
         if kind == 3 and value == 9:
-            self.focus_panel = "recordings" if self.focus_panel == "clips" else "clips"
+            panels = ("clips", "subjects", "recordings")
+            self.focus_panel = panels[(panels.index(self.focus_panel) + 1) % len(panels)]
         if kind == 2 or (kind == 3 and value in (ord("j"), ord("k"))):
             self.scroll(value * 3 if kind == 2 else (1 if value == ord("j") else -1))
         if kind == 1:
@@ -781,12 +824,15 @@ class Wall:
             )
             cols = min(2, max(1, len(self.names)))
             nr = max(1, math.ceil(len(self.names) / cols))
-            tw = (split - pad) // cols
-            th = max(1, (h - line * 2) // nr)
+            gap = max(2, pad // 3)
+            th = max(1, (h - line - pad) // nr)
+            tw = min((split - 2 * pad + gap) // cols, max(1, th - line - gap) * 16 // 9 + gap)
+            th = min(th, max(1, tw - gap) * 9 // 16 + line + gap)
+            grid_left = (split - cols * tw + gap) // 2
             for i, name in enumerate(self.names):
-                x = pad + (i % cols) * tw
+                x = grid_left + (i % cols) * tw
                 y = line + pad + (i // cols) * th
-                box = (x, y, x + tw - pad, y + th - pad)
+                box = (x, y, x + tw - gap, y + th - gap)
                 self.camera_tiles.append((box, name))
                 self.targets.append((box, self.open, (name, time.time())))
                 frame = self.results.get(("frame", name))
@@ -818,12 +864,26 @@ class Wall:
             self.clips, group_sizes = grouped_clips(
                 self.clips, self.expanded_cameras, time.time(), self.show_recents
             )
-        boundary = self.panel_boundary = int(h * 0.68)
+        boundary = self.panel_boundary = int(h * 0.50)
+        record_top = self.record_boundary = int(h * 0.75)
+        self.subject_page = max(0, (record_top - boundary - line - pad) // line)
+        self.subject_offset = max(0, min(self.subject_offset, len(self.subjects) - self.subject_page))
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
+        card_font = font
+        card_cols = 1
+        if w - split >= 640:
+            compact = font.font_variant(size=max(12, round(unit * 0.72)))
+            caption_width = int(d.textlength("12/31 23:59:59 · person", font=compact))
+            room = (w - split) // 2 - caption_width - 4 * pad
+            if room >= 80:
+                card_cols = 2
+                card_font = compact
+                thumb_w = min(thumb_w, room)
+                thumb_h = max(thumb_w * 9 // 16, 2 * (compact.size + 3))
         clip_step = thumb_h + pad
-        self.clip_page = max(1, (boundary - line - pad) // clip_step)
-        self.record_page = max(1, (h - boundary - line - pad) // line)
+        self.clip_page = card_cols * max(1, (boundary - line - pad) // clip_step)
+        self.record_page = max(1, (h - record_top - line - pad) // line)
         if self.motion_anchor:
             event, visible_row = self.motion_anchor
             try:
@@ -854,9 +914,21 @@ class Wall:
                 left = w - pad - int(d.textlength(label, font=font))
             text(left, pad, label, accent)
             self.targets.append(((left - pad, 0, w, line + pad), self.toggle_recents, ()))
+        d.line((split, record_top, w, record_top), fill="#41545d")
+        text(split + pad, boundary + pad, f"Human & animal detections   {len(self.subjects)}", accent)
+        if not self.subjects and self.subject_page:
+            text(split + pad, boundary + line + pad, "No retained detections", muted)
+        for i, event in enumerate(self.subjects[self.subject_offset:self.subject_offset + self.subject_page]):
+            cam, stamp, label = event
+            y = boundary + line + pad + i * line
+            box = (split, y, w, y + line)
+            when = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
+            text(split + pad, y, f"{when}   {cam} · {label}", ink)
+            self.targets.append((box, self.open_subject, (event,)))
+            self.media_targets.append((box, cam, ("event", event)))
         text(
             split + pad,
-            boundary + pad,
+            record_top + pad,
             f"Camera recordings   {len(self.names)} cameras",
             accent,
         )
@@ -866,10 +938,12 @@ class Wall:
             self.clips[self.events_offset : self.events_offset + self.clip_page]
         ):
             cam, stamp, label = event
-            y = line + pad + i * clip_step
-            self.media_targets.append(((split, y, w, min(boundary, y + clip_step)), cam, ("event", event)))
+            y = line + pad + (i // card_cols) * clip_step
+            left = split + (i % card_cols) * (w - split) // card_cols
+            right = split + ((i % card_cols) + 1) * (w - split) // card_cols
+            self.media_targets.append(((left, y, right, min(boundary, y + clip_step)), cam, ("event", event)))
             inset = pad * 2 if not self.motion_camera and event not in group_sizes else 0
-            thumb = (split + pad + inset, y, split + pad + inset + thumb_w, y + thumb_h)
+            thumb = (left + pad + inset, y, left + pad + inset + thumb_w, y + thumb_h)
             d.rectangle(thumb, fill="#253239")
             image = self.cached_thumbnail(event)
             if image is not None:
@@ -877,29 +951,24 @@ class Wall:
             tx = thumb[2] + pad
             if event in group_sizes:
                 marker = "▾" if cam in self.expanded_cameras else "▸"
-                text(tx, y, f"{marker} {cam} ({group_sizes[event]})", ink)
+                d.text((tx, y), f"{marker} {cam} ({group_sizes[event]})", font=card_font, fill=ink)
                 self.targets.append(
-                    ((tx, y, w, y + unit + 2), self.toggle_group, (cam,))
+                    ((tx, y, right, y + card_font.size + 2), self.toggle_group, (cam,))
                 )
             else:
-                text(tx, y, cam + " · " + label,
-                     accent if label == "person" else ink)
-            text(
-                tx,
-                y + unit + 2,
-                dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-                + (" · " + label if event in group_sizes else ""),
-                muted,
-            )
+                d.text((tx, y), cam, font=card_font, fill=ink)
+            stamp_text = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
+            d.text((tx, y + card_font.size + 2), f"{stamp_text} · {label}",
+                   font=card_font, fill=accent if label == "person" else muted)
             self.targets.append(
-                ((split, y, w, min(boundary, y + clip_step)), self.open_clip, (event, i))
+                ((left, y, right, min(boundary, y + clip_step)), self.open_clip, (event, i))
             )
         if not self.names:
-            text(split + pad, boundary + line + pad, "No cameras available", muted)
+            text(split + pad, record_top + line + pad, "No cameras available", muted)
         for i, (cam, row) in enumerate(
             self.record_rows[self.record_scroll : self.record_scroll + self.record_page]
         ):
-            y = boundary + line + pad + i * line
+            y = record_top + line + pad + i * line
             if row is None:
                 marker = "▾" if cam in self.expanded_recordings else "▸"
                 text(split + pad, y, f"{marker} {cam}", ink)

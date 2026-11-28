@@ -281,3 +281,7 @@ During playback, **Previous** opens the older item and **Next** the newer
 one from the same camera. When playback starts from Motion clips, the buttons
 step between detections, including person detections. When it starts from
 Camera recordings, they step between recording files.
+
+**Human & animal detections** lists retained labeled clips across watched
+cameras, newest first. Each row shows the detection time, camera, and label.
+Click a row to play it or scroll this section to browse older detections.

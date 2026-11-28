@@ -150,6 +150,35 @@ class DisplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 copy_media(("Kilix", original, ".mkv"), original, source)
 
+    def test_global_subject_feed(self):
+        now = time.time()
+        src = Mock(api="")
+        values = {"cameras": ["front", "side"],
+                  "events": [("front", now, "motion"), ("side", now-2, "person"),
+                             ("front", now-3, "car")],
+                  "subjects": [("front", now-1, "dog"), ("side", now-2, "person"),
+                               ("unused", now, "cat")]}
+        src.archive.side_effect = values.__getitem__
+        wall = display.Wall(src)
+        try:
+            for key, value in (("Kilix cameras", "cameras"), ("Kilix events", "events"),
+                               ("Kilix object labels", "subjects")):
+                wall.results[key] = values[value]
+            wall.tick()
+            self.assertEqual(wall.subjects, [("front", now-1, "dog"), ("side", now-2, "person")])
+            wall.cached_thumbnail = lambda event: None
+            wall.draw(2400, 1400, ImageFont.truetype("DejaVuSans.ttf", 28))
+            cards = [box for box, action, _ in wall.targets if action == wall.open_clip]
+            self.assertEqual(cards[0][1], cards[1][1])
+            self.assertEqual(cards[0][2], cards[1][0])
+            first, second = (box for box, _ in wall.camera_tiles)
+            self.assertLess(second[0] - first[2], 10)
+            wall.open_subject(wall.subjects[1])
+            self.assertEqual(wall.camera, "side")
+            self.assertEqual(wall.playing_event, wall.subjects[1])
+        finally:
+            wall.pool.shutdown()
+
     def test_recording_neighbors_stay_in_sequence(self):
         wall = display.Wall(Mock())
         try:
@@ -227,7 +256,8 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(wall.command[:2], ("Save as…", name))
             self.assertIsNone(wall.context)
             self.assertIsNone(wall.camera)
-            self.assertGreater(wall.panel_boundary, 460 * 0.6)
+            self.assertGreater(wall.panel_boundary, wall.record_boundary - wall.panel_boundary)
+            self.assertEqual(wall.subjects, src.objects.return_value)
             header = next(box for box, action, _ in wall.targets if action == wall.toggle_recordings)
             wall.input(1, header[0], header[1], 0)
             wait_for(lambda: (camera, old) in wall.record_rows)

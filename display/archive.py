@@ -106,6 +106,12 @@ def read_archive(action, camera="", stamp=""):
                     check=True,
                 )
                 return
+            if action == "subjects":
+                return con.execute("""
+                    SELECT DISTINCT e.camera,e.started,d.label
+                    FROM detection d JOIN event e ON e.id=d.event
+                    WHERE EXISTS (SELECT 1 FROM media m WHERE m.event=e.id AND m.kind='clip')
+                """).fetchall()
             if action == "events":
                 return [
                     [cam, start, "person" if human else label or "motion"]
@@ -124,7 +130,7 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action == "events":
+    if action in ("events", "subjects"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows
