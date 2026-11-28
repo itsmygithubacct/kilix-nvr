@@ -38,7 +38,7 @@ def cameras():
     }
 
 
-def read_archive(action, camera=""):
+def read_archive(action, camera="", stamp=""):
     urls = cameras()
     if action == "cameras":
         return list(urls)
@@ -74,6 +74,38 @@ def read_archive(action, camera=""):
     rows = []
     if db.exists():
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            if action == "thumbnail":
+                row = con.execute(
+                    """SELECT m.path FROM media m JOIN event e ON e.id=m.event
+                    WHERE e.camera=? AND e.started=? AND m.kind='clip' LIMIT 1""",
+                    (camera, float(stamp)),
+                ).fetchone()
+                if not row:
+                    raise FileNotFoundError("recorded clip expired")
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        row[0],
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=144:-2",
+                        "-threads",
+                        "1",
+                        "-c:v",
+                        "mjpeg",
+                        "-f",
+                        "image2pipe",
+                        "pipe:1",
+                    ],
+                    timeout=7,
+                    check=True,
+                )
+                return
             if action == "events":
                 return [
                     [cam, start, "person" if human else label or "motion"]
@@ -81,7 +113,7 @@ def read_archive(action, camera=""):
                         """
                     SELECT e.camera,e.started,e.best_label,e.best_label='person' OR EXISTS
                     (SELECT 1 FROM detection d WHERE d.event=e.id AND d.label='person')
-                    FROM event e WHERE e.started>=?""",
+                    FROM event e WHERE e.started>=? AND EXISTS (SELECT 1 FROM media m WHERE m.event=e.id AND m.kind='clip')""",
                         (time.time() - 86400,),
                     )
                 ]

@@ -213,3 +213,5 @@ the wall uses the Frigate preview and combines retained footage from both
 recorders. If the selected moment has expired, compare the displayed recording
 timestamp with the event time. Use `--config PATH` for another installation or
 `--inside` to use the current Kilix pane.
+
+The upper list shows motion thumbnails and gives person clips priority. The lower list shows the last hour of camera recordings on the wall and the full recording history when a camera is open. Scroll over either list independently. Tab switches the list controlled by the arrow keys.

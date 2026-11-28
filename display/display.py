@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 from archive import read_archive
@@ -45,11 +46,15 @@ class Sources:
             if self.host
             else []
         )
+        self.object_ids = {}
         self.archive_script = (HERE / "archive.py").read_bytes()
 
-    def archive(self, action, camera=""):
+    def archive(self, action, camera="", stamp=""):
         args = [action] + ([camera] if camera else [])
-        if self.host or action == "snapshot":
+        if stamp:
+            args.append(str(stamp))
+        binary = action in ("snapshot", "thumbnail")
+        if self.host or binary:
             cmd = (
                 self.ssh + [shlex.join(["python3", "-", *args])]
                 if self.host
@@ -62,7 +67,7 @@ class Sources:
                 timeout=18,
                 check=True,
             ).stdout
-            return data if action == "snapshot" else json.loads(data)
+            return data if binary else json.loads(data)
         return read_archive(*args)
 
     def frigate_cameras(self):
@@ -71,6 +76,7 @@ class Sources:
 
     def objects(self):
         rows = []
+        ids = {}
         before = time.time()
         cutoff = before - 86400
         while before > cutoff:
@@ -83,13 +89,18 @@ class Sources:
                     "include_thumbnails": 0,
                 },
             )
-            rows.extend((r["camera"], r["start_time"], r["label"]) for r in batch)
+            for r in batch:
+                if r.get("has_clip"):
+                    event = (r["camera"], r["start_time"], r["label"])
+                    ids[event] = r["id"]
+                    rows.append(event)
             if len(batch) < 500:
                 break
             earliest = min(r["start_time"] for r in batch)
             if earliest >= before:
                 break
             before = earliest
+        self.object_ids = ids
         return rows
 
     def recordings(self, cam, after):
@@ -112,7 +123,7 @@ class Sources:
             end = r["end_time"]
         return groups
 
-    def history(self, cam, origin):
+    def history(self, cam, origin, after=0):
         if origin == "Kilix":
             rows = self.archive("history", cam)
         else:
@@ -124,9 +135,25 @@ class Sources:
                     "Recording",
                     f"{self.api}/api/{name}/start/{float(r['start_time'])}/end/{float(r['end_time'])}/clip.mp4",
                 )
-                for r in self.recordings(cam, 0)
+                for r in self.recordings(cam, after)
             ]
-        return [(*row, origin) for row in rows]
+        return [(*row, origin) for row in rows if row[1] >= after]
+
+    def thumbnail(self, event, local):
+        from PIL import Image
+
+        cam, stamp, _ = event
+        if local:
+            data = self.archive("thumbnail", cam, stamp)
+        elif event in self.object_ids:
+            event_id = urllib.parse.quote(self.object_ids[event], safe="")
+            data = request(f"{self.api}/api/events/{event_id}/thumbnail.jpg", raw=True)
+        else:
+            path = f"/api/{urllib.parse.quote(cam, safe='')}/recordings/{stamp + 0.1}/snapshot.png"
+            data = request(self.api + path, raw=True)
+        with Image.open(io.BytesIO(data)) as image:
+            image.thumbnail((160, 100))
+            return image.convert("RGB")
 
     def snapshot(self, cam, frigate):
         from PIL import Image
@@ -273,11 +300,16 @@ class Wall:
         self.player = Player(sources)
         self.camera = None
         self.anchor = 0
-        self.events_offset = self.history_offset = 0
+        self.events_offset = 0
         self.selected = None
         self.targets = []
         self.scrubber = None
-        self.page = 1
+        self.clip_page = self.record_page = 1
+        self.focus_panel = "clips"
+        self.thumbnails = OrderedDict()
+        self.thumb_jobs = {}
+        self.recordings = []
+        self.record_scroll = 0
 
     def update(self, key, seconds, fn, *args):
         future = self.jobs.get(key)
@@ -312,6 +344,7 @@ class Wall:
         )
         self.names = sorted(set(self.local) | self.frigate.keys())
         data = list(self.update("Kilix events", 5, src.archive, "events") or [])
+        self.local_events = {tuple(event) for event in data}
         if src.api:
             data.extend(self.update("Frigate events", 12, src.objects) or [])
         for name in self.names:
@@ -330,30 +363,34 @@ class Wall:
             },
             key=lambda r: (r[2] != "person", -r[1], r[0]),
         )
-        if self.camera:
-            inputs = []
-            ready = True
+        inputs = []
+        ready = True
+        for cam in [self.camera] if self.camera else self.names:
             for source, names in (("Kilix", self.local), ("Frigate", self.frigate)):
-                if self.camera in names:
+                if cam not in names:
+                    continue
+                if self.camera:
+                    key = ("history", cam, source)
+                    rows = self.update(key, 60, src.history, cam, source)
+                else:
+                    key = ("recent", cam, source)
                     rows = self.update(
-                        ("history", self.camera, source),
-                        60,
-                        src.history,
-                        self.camera,
-                        source,
+                        key, 60, src.history, cam, source, time.time() - 3600
                     )
-                    inputs.append(rows)
-                    ready &= (
-                        rows is not None
-                        or ("history", self.camera, source) in self.errors
-                    )
-            signature = (self.camera, *(id(rows) for rows in inputs))
-            if signature != getattr(self, "history_signature", None):
-                self.history = sorted(
-                    (row for rows in inputs for row in (rows or [])),
-                    key=lambda r: -r[0],
-                )
-                self.history_signature = signature
+                inputs.append((cam, rows))
+                ready &= rows is not None or key in self.errors
+        signature = (self.camera, tuple((cam, id(rows)) for cam, rows in inputs))
+        if signature != getattr(self, "history_signature", None):
+            indexed = sorted(
+                ((cam, row) for cam, rows in inputs for row in (rows or [])),
+                key=lambda pair: -pair[1][0],
+            )
+            self.recordings = [
+                (cam, row) for cam, row in indexed if row[2] == "Recording"
+            ]
+            self.history = [row for _, row in indexed] if self.camera else []
+            self.history_signature = signature
+        if self.camera:
             if ready and self.history and self.selected is None:
                 # Prefer a clip or segment covering the clicked instant.
                 row = min(
@@ -365,7 +402,21 @@ class Wall:
                     ),
                 )
                 self.select(row)
-                self.history_offset = max(0, self.history.index(row) - 2)
+                self.align_recording(row)
+
+    def align_recording(self, row):
+        if self.recordings:
+            i = min(
+                range(len(self.recordings)),
+                key=lambda i: abs(self.recordings[i][1][0] - row[0]),
+            )
+            self.record_scroll = max(0, i - 1)
+
+    def open_recording(self, cam, row):
+        if cam != self.camera:
+            self.open(cam, row[0])
+        self.anchor = row[0]
+        self.select(row)
 
     def select(self, row):
         self.selected = row
@@ -375,23 +426,43 @@ class Wall:
 
     def open(self, cam, stamp):
         self.player.stop()
-        self.camera, self.anchor, self.selected, self.history_offset = (
-            cam,
-            stamp,
-            None,
-            0,
-        )
+        self.camera, self.anchor, self.selected = cam, stamp, None
         self.history = []
+        self.events_offset = self.record_scroll = 0
+        self.history_signature = None
 
     def scroll(self, step):
-        if self.camera:
-            self.history_offset = max(
-                0, min(self.history_offset + step, len(self.history) - self.page)
+        if self.focus_panel == "clips":
+            self.events_offset = max(
+                0, min(self.events_offset + step, len(self.clips) - self.clip_page)
             )
         else:
-            self.events_offset = max(
-                0, min(self.events_offset + step, len(self.events) - self.page)
+            self.record_scroll = max(
+                0,
+                min(self.record_scroll + step, len(self.recordings) - self.record_page),
             )
+
+    def cached_thumbnail(self, event):
+        for key, future in list(self.thumb_jobs.items()):
+            if future.done():
+                try:
+                    image = future.result()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    image = None
+                self.thumbnails[key] = (image, time.monotonic())
+                del self.thumb_jobs[key]
+        while len(self.thumbnails) > 128:
+            self.thumbnails.popitem(last=False)
+        if event in self.thumbnails:
+            image, stamp = self.thumbnails[event]
+            self.thumbnails.move_to_end(event)
+            if image is not None or time.monotonic() - stamp < 90:
+                return image
+        if event not in self.thumb_jobs and len(self.thumb_jobs) < 4:
+            self.thumb_jobs[event] = self.pool.submit(
+                self.sources.thumbnail, event, event in self.local_events
+            )
+        return None
 
     def input(self, kind, x, y, value):
         if kind == 3 and value in (ord("q"), 27):
@@ -414,8 +485,12 @@ class Wall:
             idx = max(0, min(len(self.history) - 1, idx + value))
             self.anchor = self.history[idx][0]
             self.select(self.history[idx])
-            self.history_offset = max(0, idx - 2)
+            self.align_recording(self.selected)
             return True
+        if kind in (1, 2) and x >= self.split:
+            self.focus_panel = "clips" if y < self.panel_boundary else "recordings"
+        if kind == 3 and value == 9:
+            self.focus_panel = "recordings" if self.focus_panel == "clips" else "clips"
         if kind == 2 or (kind == 3 and value in (ord("j"), ord("k"))):
             self.scroll(value * 3 if kind == 2 else (1 if value == ord("j") else -1))
         if kind == 1:
@@ -485,9 +560,6 @@ class Wall:
                     (pad, h - line + 6, pad + progress * (split - 2 * pad), h - 8),
                     fill=accent,
                 )
-            title = "Camera history"
-            rows = self.history
-            offset = self.history_offset
         else:
             text(pad, pad, "Live cameras", accent)
             cols = min(2, max(1, len(self.names)))
@@ -511,42 +583,81 @@ class Wall:
                 )
                 if frame and th > line + pad:
                     picture(frame, (x, y + line, box[2], box[3]))
-            title = "Detections · 24 hours"
-            rows = self.events
-            offset = self.events_offset
+        self.clips = [r for r in self.events if not self.camera or r[0] == self.camera]
+        if self.camera:
+            known = {event[1] for event in self.clips}
+            older = [
+                (self.camera, row[0], "motion")
+                for row in self.history
+                if row[2] == "Motion clip" and row[0] not in known
+            ]
+            self.local_events.update(older)
+            self.clips.extend(older)
+        boundary = self.panel_boundary = int(h * 0.68)
+        thumb_h = max(24, min(64, (boundary - line - pad) // 3 - 3))
+        thumb_w = thumb_h * 16 // 9
+        clip_step = thumb_h + pad
+        self.clip_page = max(1, (boundary - line - pad) // clip_step)
+        self.record_page = max(1, (h - boundary - line - pad) // line)
+        self.events_offset = max(
+            0, min(self.events_offset, len(self.clips) - self.clip_page)
+        )
+        self.record_scroll = max(
+            0, min(self.record_scroll, len(self.recordings) - self.record_page)
+        )
         d.line((split, 0, split, h), fill="#41545d")
-        text(split + pad, pad, title, accent)
-        self.page = max(1, (h - 2 * line) // line)
-        offset = max(0, min(offset, len(rows) - self.page))
-        for i, row in enumerate(rows[offset : offset + self.page]):
-            y = (i + 1) * line + pad
-            stamp = row[0] if self.camera else row[1]
-            label = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-            if self.camera:
-                label += f"   {row[2]} · {row[4]}"
-                action, args = self.select, (row,)
-            else:
-                label += f"   {row[0]} · {row[2]}"
-                action, args = self.open, (row[0], row[1])
-            color = accent if row == self.selected or row[2] == "person" else ink
-            text(split + pad, y, label, color)
-            self.targets.append(((split, y, w, y + line), action, args))
-        if not rows:
+        d.line((split, boundary, w, boundary), fill="#41545d")
+        text(
+            split + pad,
+            pad,
+            f"Motion clips{'' if self.camera else ' · 24h'}   {len(self.clips)}",
+            accent,
+        )
+        text(
+            split + pad,
+            boundary + pad,
+            f"Camera recordings{'' if self.camera else ' · 1h'}   {len(self.recordings)}",
+            accent,
+        )
+        if not self.clips:
+            text(split + pad, line + pad, "No clips available", muted)
+        for i, event in enumerate(
+            self.clips[self.events_offset : self.events_offset + self.clip_page]
+        ):
+            cam, stamp, label = event
+            y = line + pad + i * clip_step
+            thumb = (split + pad, y, split + pad + thumb_w, y + thumb_h)
+            d.rectangle(thumb, fill="#253239")
+            image = self.cached_thumbnail(event)
+            if image is not None:
+                picture(image, thumb)
+            tx = thumb[2] + pad
+            text(tx, y, cam + " · " + label, accent if label == "person" else ink)
             text(
-                split + pad,
-                line + pad,
-                "Loading…" if self.jobs and not self.results else "No entries yet",
+                tx,
+                y + unit + 2,
+                dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"),
                 muted,
             )
-        failures = [
-            str(k) for k in self.errors if not isinstance(k, tuple) or k[0] != "frame"
-        ]
-        footer = (
-            "Unavailable: " + ", ".join(failures)
-            if failures
-            else f"{offset + 1 if rows else 0}–{min(offset + self.page, len(rows))} of {len(rows)}   ·   scroll to browse"
-        )
-        text(split + pad, h - line, footer, muted)
+            self.targets.append(
+                ((split, y, w, min(boundary, y + clip_step)), self.open, (cam, stamp))
+            )
+        if not self.recordings:
+            text(split + pad, boundary + line + pad, "No recordings available", muted)
+        for i, (cam, row) in enumerate(
+            self.recordings[self.record_scroll : self.record_scroll + self.record_page]
+        ):
+            y = boundary + line + pad + i * line
+            stamp = dt.datetime.fromtimestamp(row[0]).strftime("%m/%d %H:%M:%S")
+            text(
+                split + pad,
+                y,
+                f"{stamp}   {cam} · {row[4]}",
+                accent if row == self.selected else ink,
+            )
+            self.targets.append(
+                ((split, y, w, y + line), self.open_recording, (cam, row))
+            )
         return im.convert("RGBA")
 
 

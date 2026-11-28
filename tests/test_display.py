@@ -104,10 +104,11 @@ class DisplayTests(unittest.TestCase):
         src.archive.side_effect = lambda action: (
             [camera] if action == "cameras" else [(camera, now - 10, "motion")]
         )
+        src.thumbnail.return_value = Image.new("RGB", (16, 9), "red")
         src.snapshot.return_value = Image.new("RGB", (32, 24))
         old = (now - 200000, now - 199990, "Recording", "old", "Frigate")
         hit = (now - 35, now - 20, "Motion clip", "hit", "Kilix")
-        src.history.side_effect = lambda _, origin: (
+        src.history.side_effect = lambda _, origin, after=0: (
             [hit] if origin == "Kilix" else [old]
         )
         wall = display.Wall(src)
@@ -124,8 +125,24 @@ class DisplayTests(unittest.TestCase):
             self.fail("timed out waiting for display data")
 
         try:
-            wait_for(lambda: len(wall.events) == 2)
+            wait_for(lambda: len(wall.events) == 2 and bool(wall.recordings))
             self.assertEqual([e[2] for e in wall.events], ["person", "motion"])
+            wall.draw(800, 460, font)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                frame = wall.draw(800, 460, font)
+                if frame.getpixel((545, 60))[:3] == (255, 0, 0):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(frame.getpixel((545, 60))[:3], (255, 0, 0))
+            self.assertGreater(wall.panel_boundary, 460 * 0.6)
+            wall.clips *= 30
+            wall.recordings *= 30
+            wall.input(2, 600, 60, 1)
+            self.assertEqual((wall.events_offset, wall.record_scroll), (3, 0))
+            wall.input(2, 600, 400, 1)
+            self.assertEqual((wall.events_offset, wall.record_scroll), (3, 3))
+            wall.events_offset = wall.record_scroll = 0
             wall.draw(800, 460, font)
             wall.input(1, 550, 45, 0)
             wait_for(lambda: wall.selected == hit)
@@ -136,6 +153,11 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(wall.selected, old)
             wall.input(3, 0, 0, 27)
             self.assertIsNone(wall.camera)
+            wait_for(lambda: bool(wall.recordings))
+            wall.draw(800, 460, font)
+            wall.input(1, 550, wall.panel_boundary + 45, 0)
+            self.assertEqual(wall.selected, old)
+            self.assertEqual(wall.camera, camera)
         finally:
             wall.pool.shutdown(cancel_futures=True)
 
