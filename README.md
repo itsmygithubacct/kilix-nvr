@@ -255,3 +255,8 @@ motion detector should ignore, press **s** to save, then **q** to return.
 Choose **Apply changes** when ready to reload the shared recorder. **Paint
 zones** edits the separate named detection regions. From a Kilix terminal,
 the same menu is available with `kilix nvr camera tui NAME`.
+
+The mask painter has a mouse toolbar. Choose **Brush** or **Eraser**, use
+**Size +**, **Size -** or a size preset, and drag over the frame. **Undo**,
+**Redo**, **Save** and **Close** are clickable. **More tools** cycles through
+additional controls on smaller displays.
