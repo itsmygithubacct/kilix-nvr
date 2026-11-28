@@ -344,7 +344,7 @@ class Player:
                     self.status = "Footage unavailable"
 
 
-def grouped_clips(events, expanded, now):
+def grouped_clips(events, expanded, now, show_recents=True):
     """Return visible detections and the size of each camera group, newest first."""
     groups = {}
     for event in events:  # tick supplies newest-first events, including stable ties
@@ -352,7 +352,7 @@ def grouped_clips(events, expanded, now):
     visible = []
     for camera, detections in groups.items():
         visible.extend(event for index, event in enumerate(detections)
-                       if index == 0 or camera in expanded or event[1] >= now - 900)
+                       if index == 0 or camera in expanded or (show_recents and event[1] >= now - 900))
     return visible, {rows[0]: len(rows) for rows in groups.values()}
 
 
@@ -371,6 +371,7 @@ class Wall:
         self.targets = []
         self.scrubber = None
         self.clip_page = self.record_page = 1
+        self.show_recents = True
         self.expanded_cameras = set()
         self.expanded_recordings = set()
         self.record_rows = []
@@ -537,6 +538,9 @@ class Wall:
         self.expanded_recordings.add(cam)
         self.record_scroll = 0
         self.history_signature = None
+
+    def toggle_recents(self):
+        self.show_recents = not self.show_recents
 
     def toggle_group(self, camera):
         self.motion_anchor = None
@@ -767,7 +771,9 @@ class Wall:
         total_clips = len(self.clips)
         group_sizes = {}
         if not self.motion_camera:
-            self.clips, group_sizes = grouped_clips(self.clips, self.expanded_cameras, time.time())
+            self.clips, group_sizes = grouped_clips(
+                self.clips, self.expanded_cameras, time.time(), self.show_recents
+            )
         boundary = self.panel_boundary = int(h * 0.68)
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
@@ -794,6 +800,16 @@ class Wall:
             f"Motion clips   {total_clips}",
             accent,
         )
+        if not self.motion_camera:
+            marker = "▾" if self.show_recents else "▸"
+            label = f"{marker} Recents · 15m"
+            left = w - pad - int(d.textlength(label, font=font))
+            # Keep the control usable when the sidebar is narrow.
+            if left <= split + 2 * pad + d.textlength(f"Motion clips   {total_clips}", font=font):
+                label = f"{marker} 15m"
+                left = w - pad - int(d.textlength(label, font=font))
+            text(left, pad, label, accent)
+            self.targets.append(((left - pad, 0, w, line + pad), self.toggle_recents, ()))
         text(
             split + pad,
             boundary + pad,

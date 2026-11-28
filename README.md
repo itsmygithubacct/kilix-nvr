@@ -245,6 +245,7 @@ existing footage. These controls manage cameras on the selected Kilix recorder.
 On the camera wall, **Motion clips** groups retained detections
 by camera. Cameras with the newest activity appear first. Each collapsed
 group shows its latest clip plus any others from the last 15 minutes. Click
+**Recents · 15m** to hide or show those extra clips across collapsed cameras. Click
 the camera name beside the triangle to expand or collapse the group. Click
 a thumbnail or timestamp to open camera history at that detection.
 The **Camera recordings** panel starts with one collapsed row per camera.
