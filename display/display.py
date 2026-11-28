@@ -1114,6 +1114,44 @@ class Wall:
         self.export_job = self.pool.submit(copy_media, item, self.export_path, self.sources)
 
 
+def drag_guide(t, wall, pixels):
+    """Track the pointer on the last presented frame until release."""
+    w, h = wall.wall_size
+    work = (C.c_ubyte * len(pixels)).from_buffer_copy(pixels)
+    x, y, v, width, height = (C.c_int() for _ in range(5))
+    divider = wall.drag_divider
+    drawn = -1
+    previous_layout = wall.layout[:]
+    while wall.drag_divider is not None:
+        started = time.monotonic()
+        # Drain queued motion before presenting. Stop at release so the next
+        # click is handled against the freshly laid-out hit targets.
+        for _ in range(256):
+            kind = t.display_input(C.byref(x), C.byref(y), C.byref(v))
+            if not kind:
+                break
+            if kind == 3 and v.value == 27:
+                wall.layout = previous_layout
+                wall.drag_divider = None
+                return True
+            wall.input(kind, x.value, y.value, v.value)
+            if wall.drag_divider is None:
+                return True
+        t.display_size(C.byref(width), C.byref(height))
+        if (width.value, height.value) != (w, h):
+            wall.drag_divider = None
+            wall.layout = previous_layout
+            return True
+        position = round(wall.layout[divider] * (h if divider else w))
+        if position != drawn:
+            if not t.display_guide(pixels, work, w, h, divider, wall.split,
+                                   drawn, position, max(1, wall.grip_radius // 2)):
+                return False
+            drawn = position
+        time.sleep(max(0, 1 / 60 - (time.monotonic() - started)))
+    return True
+
+
 def run(sources, config_path=CONFIG):
     from PIL import ImageFont
 
@@ -1167,15 +1205,19 @@ def run(sources, config_path=CONFIG):
             size = max(12, min(44, w.value // 85))
             font = ImageFont.truetype("DejaVuSans.ttf", size)
             frame = wall.draw(w.value, h.value, font)
-            if not t.display_frame(frame.tobytes(), w.value, h.value):
+            pixels = frame.tobytes()
+            del frame
+            if not t.display_frame(pixels, w.value, h.value):
                 break
             until = time.monotonic() + (0.13 if wall.camera else 0.40)
             while running and time.monotonic() < until:
                 kind = t.display_input(C.byref(x), C.byref(y), C.byref(v))
                 if kind:
                     running = wall.input(kind, x.value, y.value, v.value)
+                    if wall.drag_divider is not None:
+                        running = drag_guide(t, wall, pixels)
                     break
-                time.sleep(0.02)
+                time.sleep(0.008)
     finally:
         t.display_stop()
         wall.player.stop()

@@ -197,6 +197,30 @@ class DisplayTests(unittest.TestCase):
             restored.pool.shutdown()
             wall.pool.shutdown()
 
+    def test_drag_guide_coalesces_moves_and_commits_release(self):
+        wall = display.Wall(Mock())
+        wall.names = wall.events = []
+        frame = wall.draw(800, 460, ImageFont.truetype("DejaVuSans.ttf", 16))
+        wall.input(1, wall.split, 90, 0)
+        terminal = Mock()
+        reports = iter([(5, 410), (5, 420), (5, 430), (0, 0), (6, 440)])
+        def read(x, y, value):
+            kind, pos = next(reports)
+            x._obj.value, y._obj.value = pos, 90
+            return kind
+        def size(w, h):
+            w._obj.value, h._obj.value = frame.size
+        terminal.display_input.side_effect = read
+        terminal.display_size.side_effect = size
+        try:
+            self.assertTrue(display.drag_guide(terminal, wall, frame.tobytes()))
+            terminal.display_guide.assert_called_once()
+            self.assertEqual(terminal.display_guide.call_args.args[-2], 430)
+            self.assertIsNone(wall.drag_divider)
+            self.assertEqual(wall.layout[0], 440 / 800)
+        finally:
+            wall.pool.shutdown()
+
     def test_recording_neighbors_stay_in_sequence(self):
         wall = display.Wall(Mock())
         try:
