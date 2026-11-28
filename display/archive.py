@@ -113,8 +113,7 @@ def read_archive(action, camera="", stamp=""):
                         """
                     SELECT e.camera,e.started,e.best_label,e.best_label='person' OR EXISTS
                     (SELECT 1 FROM detection d WHERE d.event=e.id AND d.label='person')
-                    FROM event e WHERE e.started>=? AND EXISTS (SELECT 1 FROM media m WHERE m.event=e.id AND m.kind='clip')""",
-                        (time.time() - 86400,),
+                    FROM event e WHERE EXISTS (SELECT 1 FROM media m WHERE m.event=e.id AND m.kind='clip')""",
                     )
                 ]
             for start, end, path in con.execute(

@@ -175,8 +175,9 @@ class DisplayTests(unittest.TestCase):
             self.fail("timed out waiting for display data")
 
         try:
-            wait_for(lambda: len(wall.events) == 3 and bool(wall.recordings))
-            self.assertEqual([e[2] for e in wall.events], ["motion", "person", "person"])
+            wait_for(lambda: len(wall.events) == 4 and bool(wall.record_rows))
+            self.assertEqual(wall.record_rows, [(camera, None)])
+            self.assertEqual([e[2] for e in wall.events], ["motion", "person", "person", "motion"])
             wall.draw(800, 460, font)
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
@@ -191,8 +192,13 @@ class DisplayTests(unittest.TestCase):
             self.assertTrue(wall.manager_requested)
             self.assertIsNone(wall.camera)
             self.assertGreater(wall.panel_boundary, 460 * 0.6)
+            header = next(box for box, action, _ in wall.targets if action == wall.toggle_recordings)
+            wall.input(1, header[0], header[1], 0)
+            wait_for(lambda: (camera, old) in wall.record_rows)
+            wall.input(1, header[0], header[1], 0)
+            wait_for(lambda: wall.record_rows == [(camera, None)])
             wall.clips *= 30
-            wall.recordings *= 30
+            wall.record_rows *= 30
             wall.input(2, 600, 60, 1)
             self.assertEqual((wall.events_offset, wall.record_scroll), (3, 0))
             wall.input(2, 600, 400, 1)
@@ -221,7 +227,8 @@ class DisplayTests(unittest.TestCase):
             self.assertIsNone(wall.camera)
             wait_for(lambda: bool(wall.recordings))
             wall.draw(800, 460, font)
-            wall.input(1, 550, wall.panel_boundary + 45, 0)
+            recording = next(box for box, action, _ in wall.targets if action == wall.open_recording)
+            wall.input(1, recording[0] + 1, recording[1] + 1, 0)
             self.assertEqual(wall.selected, old)
             self.assertEqual(wall.camera, camera)
         finally:

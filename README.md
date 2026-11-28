@@ -183,8 +183,7 @@ MIT. See `LICENSE`.
 
 Run `kilix nvr display` in a Kilix pane to open a Camera wall tab. The left
 side refreshes live previews two cameras across. The right side shows the
-last 24 hours of activity, with the latest person detection pinned first and the
-remaining clips ordered newest first. Motion-only cameras contribute motion
+retained activity grouped by camera, with the most recently active camera first. Motion-only cameras contribute motion
 events. The display reads the existing recorders; opening it does not start
 recording or inference.
 
@@ -243,11 +242,14 @@ recorder so all cameras pick up the changes. A stopped recorder picks them
 up on its next start. **Remove** unregisters a camera and preserves its
 existing footage. These controls manage cameras on the selected Kilix recorder.
 
-On the camera wall, **Motion clips** groups the last 24 hours of detections
+On the camera wall, **Motion clips** groups retained detections
 by camera. Cameras with the newest activity appear first. Each collapsed
 group shows its latest clip plus any others from the last 15 minutes. Click
 the camera name beside the triangle to expand or collapse the group. Click
 a thumbnail or timestamp to open camera history at that detection.
+The **Camera recordings** panel starts with one collapsed row per camera.
+Click a camera name to load its retained recordings, newest first; click a
+timestamp to play, or click the camera name again to collapse the list.
 
 Right-click a live camera tile to open its recorder options. Choose **Paint
 motion mask** to draw over a fresh frame. Paint region **1** over areas the
