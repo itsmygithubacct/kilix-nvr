@@ -99,7 +99,7 @@ class DisplayTests(unittest.TestCase):
         camera = "front"
         src = Mock(api="http://example.invalid")
         src.frigate_cameras.return_value = {camera: 5}
-        src.objects.return_value = [(camera, now - 30, "person")]
+        src.objects.return_value = [(camera, now - 30, "person"), (camera, now - 60, "person")]
         src.motion.return_value = [(camera, now - 86401, "motion")]
         src.archive.side_effect = lambda action: (
             [camera] if action == "cameras" else [(camera, now - 10, "motion")]
@@ -125,8 +125,8 @@ class DisplayTests(unittest.TestCase):
             self.fail("timed out waiting for display data")
 
         try:
-            wait_for(lambda: len(wall.events) == 2 and bool(wall.recordings))
-            self.assertEqual([e[2] for e in wall.events], ["person", "motion"])
+            wait_for(lambda: len(wall.events) == 3 and bool(wall.recordings))
+            self.assertEqual([e[2] for e in wall.events], ["person", "motion", "person"])
             wall.draw(800, 460, font)
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:

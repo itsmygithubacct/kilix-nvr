@@ -183,8 +183,8 @@ MIT. See `LICENSE`.
 
 Run `kilix nvr display` in a Kilix pane to open a Camera wall tab. The left
 side refreshes live previews two cameras across. The right side shows the
-last 24 hours of activity, with reported person detections first and the
-newest entries first within each group. Motion-only cameras contribute motion
+last 24 hours of activity, with the latest person detection pinned first and the
+remaining clips ordered newest first. Motion-only cameras contribute motion
 events. The display reads the existing recorders; opening it does not start
 recording or inference.
 

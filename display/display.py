@@ -361,8 +361,13 @@ class Wall:
                 for cam, stamp, label in data
                 if stamp >= cutoff and cam in self.names
             },
-            key=lambda r: (r[2] != "person", -r[1], r[0]),
+            key=lambda r: (-r[1], r[0], r[2]),
         )
+        # Reserve one row for the latest person without burying newer motion.
+        for index, event in enumerate(self.events):
+            if event[2] == "person":
+                self.events.insert(0, self.events.pop(index))
+                break
         inputs = []
         ready = True
         for cam in [self.camera] if self.camera else self.names:
