@@ -594,7 +594,7 @@ class Wall:
             self.local_events.update(older)
             self.clips.extend(older)
         boundary = self.panel_boundary = int(h * 0.68)
-        thumb_h = max(24, min(64, (boundary - line - pad) // 3 - 3))
+        thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
         clip_step = thumb_h + pad
         self.clip_page = max(1, (boundary - line - pad) // clip_step)
@@ -674,7 +674,7 @@ def run(sources):
         while running:
             t.display_size(C.byref(w), C.byref(h))
             wall.tick()
-            size = max(12, min(20, w.value // 85))
+            size = max(12, min(44, w.value // 85))
             font = ImageFont.truetype("DejaVuSans.ttf", size)
             frame = wall.draw(w.value, h.value, font)
             if not t.display_frame(frame.tobytes(), w.value, h.value):

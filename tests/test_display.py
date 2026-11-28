@@ -46,7 +46,7 @@ class DisplayTests(unittest.TestCase):
                 "KITTYFB_TRANSPORT": "inline",
             }
             fcntl.ioctl(
-                slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480)
+                slave, termios.TIOCSWINSZ, struct.pack("HHHH", 120, 384, 3840, 2160)
             )
             proc = subprocess.Popen(
                 [
@@ -67,11 +67,11 @@ class DisplayTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     if select.select([master], [], [], 0.1)[0]:
                         out.extend(os.read(master, 65536))
-                        if b"s=800,v=460" in out:
+                        if b"s=3840,v=2142" in out:
                             break
                     if proc.poll() is not None:
                         break
-                self.assertIn(b"s=800,v=460", out[:100000])
+                self.assertIn(b"s=3840,v=2142", out[:100000])
                 os.write(master, b"q")
                 while proc.poll() is None and time.monotonic() < deadline:
                     if select.select([master], [], [], 0.1)[0]:

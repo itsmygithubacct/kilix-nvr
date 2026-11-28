@@ -17,6 +17,9 @@ int display_start(void)
     kittyts_options options;
     kittyts_session_init(&session);
     kittyts_options_init(&options);
+    /* The wall occupies the pane, including on UHD and portrait monitors. */
+    options.framebuffer.max_width = 8192;
+    options.framebuffer.max_height = 8192;
     options.mouse_tracking = KITTYIN_MOUSE_TRACKING_DRAG;
     options.pixel_mouse = true;
     return kittyts_start(&session, STDIN_FILENO, STDOUT_FILENO, &options);
