@@ -157,6 +157,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT)
 	python3 tests/test_view_resize.py "$(COMMAND)"; \
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	python3 tests/test_display.py "$(COMMAND)"; \
+	python3 tests/test_archive.py; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'
 

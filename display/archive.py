@@ -57,7 +57,10 @@ def private_input(url):
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise PermissionError(f"{folder} must be private")
     scheme, rest = url.split("://", 1)
-    userinfo, host = rest.split("@", 1) if "@" in rest else ("", rest)
+    authority, slash, path = rest.partition("/")
+    # The last '@' ends the userinfo, so a password may contain '@'.
+    userinfo, _, hostport = authority.rpartition("@")
+    host = hostport + slash + path
     user, _, password = userinfo.partition(":")
     safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
     fd, name = tempfile.mkstemp(dir=folder, suffix=".ffconcat")
@@ -107,7 +110,20 @@ def read_archive(action, camera="", stamp=""):
     if db.exists():
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
             if action == "thumbnail":
-                row = con.execute(
+                row = None
+                # Prefer the event's snapshot: the boxed best detection
+                # says more than whatever the clip's first frame shows.
+                try:
+                    row = con.execute(
+                        """SELECT s.path FROM snapshot s JOIN event e ON e.id=s.event
+                        WHERE e.camera=? AND e.started=? LIMIT 1""",
+                        (camera, float(stamp)),
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    row = None  # a store from before snapshots existed
+                if row and not Path(row[0]).is_file():
+                    row = None
+                row = row or con.execute(
                     """SELECT m.path FROM media m JOIN event e ON e.id=m.event
                     WHERE e.camera=? AND e.started=? AND m.kind='clip' LIMIT 1""",
                     (camera, float(stamp)),
