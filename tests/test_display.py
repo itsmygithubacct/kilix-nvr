@@ -228,13 +228,24 @@ class DisplayTests(unittest.TestCase):
             wall.input(1, header[0], header[1], 0)
             self.assertIn(camera, wall.expanded_cameras)
             wall.draw(800, 460, font)
-            clip = next(box for box, action, args in wall.targets
-                        if action == wall.open and args == (camera, now - 30))
+            wall.events_offset = 1
+            wall.draw(800, 460, font)
+            def clicked_box():
+                return next(box for box, action, args in wall.targets
+                            if action == wall.open_clip and args[0][1] == now - 30)
+            clip = clicked_box()
+            before = wall.clips[:]
+
             wall.input(1, clip[0] + 1, clip[1] + 1, 0)
             wait_for(lambda: wall.selected == hit)
             self.assertEqual(wall.history, [hit, old])
             wall.player.play.assert_called_with(hit, 5)
             wall.draw(800, 460, font)
+            self.assertEqual(wall.clips, before)
+            self.assertEqual(clicked_box(), clip)
+            wall.events.insert(0, (camera, now, "motion"))
+            wall.draw(800, 460, font)
+            self.assertEqual(clicked_box(), clip)
             for control, args in ((wall.player.toggle_pause, ()), (wall.player.rewind, ()),
                                   (wall.player.set_speed, (0.25,)), (wall.player.set_speed, (4,))):
                 box = next(box for box, action, values in wall.targets if action == control and values == args)

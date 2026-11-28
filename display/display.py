@@ -365,6 +365,8 @@ class Wall:
         self.camera = None
         self.anchor = 0
         self.events_offset = 0
+        self.motion_camera = None
+        self.motion_anchor = None
         self.selected = None
         self.targets = []
         self.scrubber = None
@@ -519,19 +521,30 @@ class Wall:
             row, max(0, self.anchor - row[0]) if row[0] <= self.anchor < row[1] else 0
         )
 
-    def open(self, cam, stamp):
+    def open_clip(self, event, visible_row):
+        self.motion_anchor = (event, visible_row)
+        self.open(event[0], event[1], keep_motion_list=True)
+
+    def open(self, cam, stamp, keep_motion_list=False):
         self.player.stop()
+        if cam != self.camera:
+            self.history = []
+        if not keep_motion_list:
+            self.motion_camera = cam
+            self.motion_anchor = None
+            self.events_offset = 0
         self.camera, self.anchor, self.selected = cam, stamp, None
         self.expanded_recordings.add(cam)
-        self.history = []
-        self.events_offset = self.record_scroll = 0
+        self.record_scroll = 0
         self.history_signature = None
 
     def toggle_group(self, camera):
+        self.motion_anchor = None
         self.expanded_cameras.symmetric_difference_update({camera})
 
     def scroll(self, step):
         if self.focus_panel == "clips":
+            self.motion_anchor = None
             self.events_offset = max(
                 0, min(self.events_offset + step, len(self.clips) - self.clip_page)
             )
@@ -592,6 +605,9 @@ class Wall:
             if self.camera:
                 self.player.stop()
                 self.camera = None
+                if self.motion_camera:
+                    self.motion_camera = self.motion_anchor = None
+                    self.events_offset = 0
             else:
                 return False
         if (
@@ -738,11 +754,11 @@ class Wall:
                 )
                 if frame and th > line + pad:
                     picture(frame, (x, y + line, box[2], box[3]))
-        self.clips = [r for r in self.events if not self.camera or r[0] == self.camera]
-        if self.camera:
+        self.clips = [r for r in self.events if not self.motion_camera or r[0] == self.motion_camera]
+        if self.motion_camera:
             known = {event[1] for event in self.clips}
             older = [
-                (self.camera, row[0], "motion")
+                (self.motion_camera, row[0], "motion")
                 for row in self.history
                 if row[2] == "Motion clip" and row[0] not in known
             ]
@@ -750,7 +766,7 @@ class Wall:
             self.clips.extend(older)
         total_clips = len(self.clips)
         group_sizes = {}
-        if not self.camera:
+        if not self.motion_camera:
             self.clips, group_sizes = grouped_clips(self.clips, self.expanded_cameras, time.time())
         boundary = self.panel_boundary = int(h * 0.68)
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
@@ -758,6 +774,12 @@ class Wall:
         clip_step = thumb_h + pad
         self.clip_page = max(1, (boundary - line - pad) // clip_step)
         self.record_page = max(1, (h - boundary - line - pad) // line)
+        if self.motion_anchor:
+            event, visible_row = self.motion_anchor
+            try:
+                self.events_offset = self.clips.index(event) - visible_row
+            except ValueError:
+                self.motion_anchor = None
         self.events_offset = max(
             0, min(self.events_offset, len(self.clips) - self.clip_page)
         )
@@ -786,7 +808,7 @@ class Wall:
             cam, stamp, label = event
             y = line + pad + i * clip_step
             self.media_targets.append(((split, y, w, min(boundary, y + clip_step)), cam, ("event", event)))
-            inset = pad * 2 if not self.camera and event not in group_sizes else 0
+            inset = pad * 2 if not self.motion_camera and event not in group_sizes else 0
             thumb = (split + pad + inset, y, split + pad + inset + thumb_w, y + thumb_h)
             d.rectangle(thumb, fill="#253239")
             image = self.cached_thumbnail(event)
@@ -810,7 +832,7 @@ class Wall:
                 muted,
             )
             self.targets.append(
-                ((split, y, w, min(boundary, y + clip_step)), self.open, (cam, stamp))
+                ((split, y, w, min(boundary, y + clip_step)), self.open_clip, (event, i))
             )
         if not self.names:
             text(split + pad, boundary + line + pad, "No cameras available", muted)
