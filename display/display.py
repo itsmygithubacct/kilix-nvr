@@ -292,6 +292,18 @@ class Player:
                     self.status = "Footage unavailable"
 
 
+def grouped_clips(events, expanded, now):
+    """Return visible detections and the size of each camera group, newest first."""
+    groups = {}
+    for event in events:  # tick supplies newest-first events, including stable ties
+        groups.setdefault(event[0], []).append(event)
+    visible = []
+    for camera, detections in groups.items():
+        visible.extend(event for index, event in enumerate(detections)
+                       if index == 0 or camera in expanded or event[1] >= now - 900)
+    return visible, {rows[0]: len(rows) for rows in groups.values()}
+
+
 class Wall:
     def __init__(self, sources):
         self.sources = sources
@@ -305,6 +317,7 @@ class Wall:
         self.targets = []
         self.scrubber = None
         self.clip_page = self.record_page = 1
+        self.expanded_cameras = set()
         self.manager_requested = False
         self.focus_panel = "clips"
         self.thumbnails = OrderedDict()
@@ -364,11 +377,6 @@ class Wall:
             },
             key=lambda r: (-r[1], r[0], r[2]),
         )
-        # Reserve one row for the latest person without burying newer motion.
-        for index, event in enumerate(self.events):
-            if event[2] == "person":
-                self.events.insert(0, self.events.pop(index))
-                break
         inputs = []
         ready = True
         for cam in [self.camera] if self.camera else self.names:
@@ -436,6 +444,9 @@ class Wall:
         self.history = []
         self.events_offset = self.record_scroll = 0
         self.history_signature = None
+
+    def toggle_group(self, camera):
+        self.expanded_cameras.symmetric_difference_update({camera})
 
     def scroll(self, step):
         if self.focus_panel == "clips":
@@ -611,6 +622,10 @@ class Wall:
             ]
             self.local_events.update(older)
             self.clips.extend(older)
+        total_clips = len(self.clips)
+        group_sizes = {}
+        if not self.camera:
+            self.clips, group_sizes = grouped_clips(self.clips, self.expanded_cameras, time.time())
         boundary = self.panel_boundary = int(h * 0.68)
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
@@ -628,7 +643,7 @@ class Wall:
         text(
             split + pad,
             pad,
-            f"Motion clips{'' if self.camera else ' · 24h'}   {len(self.clips)}",
+            f"Motion clips{'' if self.camera else ' · 24h'}   {total_clips}",
             accent,
         )
         text(
@@ -650,11 +665,20 @@ class Wall:
             if image is not None:
                 picture(image, thumb)
             tx = thumb[2] + pad
-            text(tx, y, cam + " · " + label, accent if label == "person" else ink)
+            if event in group_sizes:
+                marker = "▾" if cam in self.expanded_cameras else "▸"
+                text(tx, y, f"{marker} {cam} ({group_sizes[event]})", ink)
+                self.targets.append(
+                    ((tx, y, w, y + unit + 2), self.toggle_group, (cam,))
+                )
+            else:
+                text(tx, y, cam + " · " + label,
+                     accent if label == "person" else ink)
             text(
                 tx,
                 y + unit + 2,
-                dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"),
+                dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
+                + (" · " + label if event in group_sizes else ""),
                 muted,
             )
             self.targets.append(

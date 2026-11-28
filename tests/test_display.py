@@ -94,6 +94,15 @@ class DisplayTests(unittest.TestCase):
             (row,) = source.history("front", "Frigate")
         self.assertTrue(row[3].endswith("/start/100.0/end/109.125/clip.mp4"))
 
+    def test_camera_groups_and_recent_window(self):
+        events = [("b", 2000, "motion"), ("a", 1900, "person"), ("b", 1100, "motion"),
+                  ("b", 1099, "person"), ("a", 900, "motion"), ("c", 100, "motion")]
+        visible, headers = display.grouped_clips(events, set(), 2000)
+        self.assertEqual(visible, [events[i] for i in (0, 2, 1, 5)])
+        self.assertEqual(headers, {events[0]: 3, events[1]: 2, events[5]: 1})
+        visible, _ = display.grouped_clips(events, {"a"}, 2001)
+        self.assertEqual(visible, [events[i] for i in (0, 1, 4, 5)])
+
     def test_click_opens_full_history_across_recorders(self):
         now = time.time()
         camera = "front"
@@ -126,7 +135,7 @@ class DisplayTests(unittest.TestCase):
 
         try:
             wait_for(lambda: len(wall.events) == 3 and bool(wall.recordings))
-            self.assertEqual([e[2] for e in wall.events], ["person", "motion", "person"])
+            self.assertEqual([e[2] for e in wall.events], ["motion", "person", "person"])
             wall.draw(800, 460, font)
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
@@ -144,7 +153,13 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual((wall.events_offset, wall.record_scroll), (3, 3))
             wall.events_offset = wall.record_scroll = 0
             wall.draw(800, 460, font)
-            wall.input(1, 550, 45, 0)
+            header = next(box for box, action, _ in wall.targets if action == wall.toggle_group)
+            wall.input(1, header[0], header[1], 0)
+            self.assertIn(camera, wall.expanded_cameras)
+            wall.draw(800, 460, font)
+            clip = next(box for box, action, args in wall.targets
+                        if action == wall.open and args == (camera, now - 30))
+            wall.input(1, clip[0] + 1, clip[1] + 1, 0)
             wait_for(lambda: wall.selected == hit)
             self.assertEqual(wall.history, [hit, old])
             wall.player.play.assert_called_with(hit, 5)

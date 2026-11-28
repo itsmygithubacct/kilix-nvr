@@ -242,3 +242,9 @@ Changes are saved immediately. **Apply** briefly restarts the active shared
 recorder so all cameras pick up the changes. A stopped recorder picks them
 up on its next start. **Remove** unregisters a camera and preserves its
 existing footage. These controls manage cameras on the selected Kilix recorder.
+
+On the camera wall, **Motion clips** groups the last 24 hours of detections
+by camera. Cameras with the newest activity appear first. Each collapsed
+group shows its latest clip plus any others from the last 15 minutes. Click
+the camera name beside the triangle to expand or collapse the group. Click
+a thumbnail or timestamp to open camera history at that detection.
