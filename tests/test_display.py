@@ -135,6 +135,21 @@ class DisplayTests(unittest.TestCase):
             finally:
                 player.stop()
 
+    def test_export_preserves_original_and_destination_on_failure(self):
+        from export_media import copy_media
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / "original.mkv"
+            chosen = Path(tmp) / "chosen copy.mkv"
+            original.write_bytes(b"fixture video")
+            source = Mock(host=None)
+            copy_media(("Kilix", original, ".mkv"), chosen, source)
+            self.assertEqual(original.read_bytes(), chosen.read_bytes())
+            with self.assertRaises(FileNotFoundError):
+                copy_media(("Kilix", Path(tmp) / "expired", ".mkv"), chosen, source)
+            self.assertEqual(chosen.read_bytes(), b"fixture video")
+            with self.assertRaises(ValueError):
+                copy_media(("Kilix", original, ".mkv"), original, source)
+
     def test_camera_groups_and_recent_window(self):
         events = [("b", 2000, "motion"), ("a", 1900, "person"), ("b", 1100, "motion"),
                   ("b", 1099, "person"), ("a", 900, "motion"), ("c", 100, "motion")]
@@ -188,8 +203,12 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(frame.getpixel((545, 60))[:3], (255, 0, 0))
             box, name = wall.camera_tiles[0]
             wall.input(4, box[0] + 2, box[1] + 2, 0)
-            self.assertEqual(wall.menu_camera, name)
-            self.assertTrue(wall.manager_requested)
+            self.assertEqual(wall.context[2], name)
+            wall.draw(800, 460, font)
+            box = next(b for b, action in wall.context_targets if action == "Save as…")
+            wall.input(1, box[0]+1, box[1]+1, 0)
+            self.assertEqual(wall.command[:2], ("Save as…", name))
+            self.assertIsNone(wall.context)
             self.assertIsNone(wall.camera)
             self.assertGreater(wall.panel_boundary, 460 * 0.6)
             header = next(box for box, action, _ in wall.targets if action == wall.toggle_recordings)

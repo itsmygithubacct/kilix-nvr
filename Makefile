@@ -94,7 +94,7 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 .PHONY: all test test-install sanitize install clean
 
 DISPLAY_DIR := $(BUILD_DIR)/display
-DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py
+DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
 MASK_EDITOR := $(DISPLAY_DIR)/kilix-mask
 all: $(COMMAND) $(DISPLAY_OUTPUT) $(MASK_EDITOR)

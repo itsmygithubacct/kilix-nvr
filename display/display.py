@@ -22,6 +22,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from archive import read_archive
+from export_media import copy_media, media_item, suggested_name
 
 HERE = Path(__file__).resolve().parent
 CONFIG = (
@@ -372,7 +373,13 @@ class Wall:
         self.expanded_recordings = set()
         self.record_rows = []
         self.camera_tiles = []
-        self.menu_camera = None
+        self.context = None
+        self.context_targets = []
+        self.media_targets = []
+        self.command = None
+        self.export_job = None
+        self.feedback = ""
+        self.feedback_until = 0
         self.manager_requested = False
         self.focus_panel = "clips"
         self.thumbnails = OrderedDict()
@@ -561,11 +568,22 @@ class Wall:
 
     def input(self, kind, x, y, value):
         if kind == 4:
-            for (left, top, right, bottom), camera in self.camera_tiles:
+            self.context = None
+            self.context_targets = []
+            for (left, top, right, bottom), camera, selection in self.media_targets:
                 if left <= x < right and top <= y < bottom:
-                    self.menu_camera = camera
-                    self.request_manager()
+                    self.context = (x, y, camera, selection)
                     break
+            return True
+        if self.context:
+            if kind == 1:
+                for (left, top, right, bottom), action in self.context_targets:
+                    if left <= x < right and top <= y < bottom:
+                        self.command = (action, *self.context[2:])
+                        break
+                self.context = None
+            elif kind == 3 and value in (27, ord("q")):
+                self.context = None
             return True
         if kind == 3 and value in (ord("m"), ord("M")):
             self.request_manager()
@@ -624,6 +642,7 @@ class Wall:
         ink, muted, accent = "#edf4f3", "#a4b4bd", "#8fe3bc"
         self.targets = []
         self.camera_tiles = []
+        self.media_targets = []
         self.scrubber = None
 
         def text(x, y, s, color=ink):
@@ -646,6 +665,8 @@ class Wall:
             self.targets.append(((0, 0, split, line + pad), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
             self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 4), self.camera))
+            if self.selected:
+                self.media_targets.append((*self.camera_tiles[-1], ("row", self.selected)))
             if self.player.frame:
                 picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
             text(pad, h - line * 4, self.player.status, muted)
@@ -705,6 +726,7 @@ class Wall:
                 self.camera_tiles.append((box, name))
                 self.targets.append((box, self.open, (name, time.time())))
                 frame = self.results.get(("frame", name))
+                self.media_targets.append((box, name, ("snapshot", frame)))
                 failed = ("frame", name) in self.errors or self.frigate.get(
                     name, 1
                 ) == 0
@@ -763,6 +785,7 @@ class Wall:
         ):
             cam, stamp, label = event
             y = line + pad + i * clip_step
+            self.media_targets.append(((split, y, w, min(boundary, y + clip_step)), cam, ("event", event)))
             inset = pad * 2 if not self.camera and event not in group_sizes else 0
             thumb = (split + pad + inset, y, split + pad + inset + thumb_w, y + thumb_h)
             d.rectangle(thumb, fill="#253239")
@@ -803,6 +826,7 @@ class Wall:
             if isinstance(row, str):
                 text(split + 3 * pad, y, row, muted)
                 continue
+            self.media_targets.append(((split, y, w, y + line), cam, ("row", row)))
             stamp = dt.datetime.fromtimestamp(row[0]).strftime("%m/%d %H:%M:%S")
             text(
                 split + pad,
@@ -813,7 +837,62 @@ class Wall:
             self.targets.append(
                 ((split, y, w, y + line), self.open_recording, (cam, row))
             )
+        if self.export_job and self.export_job.done():
+            try:
+                self.export_job.result()
+                self.message("Saved to " + self.export_path)
+            except Exception as exc:
+                self.message("Save failed: " + str(exc))
+            self.export_job = None
+        if self.feedback_until > time.monotonic() or self.export_job:
+            d.rectangle((0, h-line-pad, w, h), fill="#253239")
+            text(pad, h-line, self.feedback, accent)
+        if self.context:
+            x, y, camera, selection = self.context
+            options = []
+            if selection[1] is not None:
+                options.append("Save as…")
+            if camera in self.local:
+                options += ["Paint motion mask", "Configure", "Edit streams", "Check video",
+                            "List zones", "Add zone", "Paint zones", "Remove zone",
+                            "Apply changes", "Remove"]
+            options.append("Cancel")
+            step = min(line + pad, max(1, h // (len(options) + 1)))
+            width = min(w, int(max(d.textlength(label, font=font) for label in [camera, *options])) + 4 * pad)
+            left = max(0, min(x, w-width))
+            top = max(0, min(y, h - (len(options)+1)*step))
+            d.rectangle((left, top, left+width-1, top+(len(options)+1)*step-1),
+                        fill="#233139", outline="#8ca5ad", width=2)
+            text(left+pad, top+2, camera, accent)
+            self.context_targets = []
+            for i, action in enumerate(options, 1):
+                yy = top + i * step
+                text(left+pad, yy+2, action)
+                if action != "Cancel":
+                    self.context_targets.append(((left, yy, left+width, yy+step), action))
         return im.convert("RGBA")
+
+
+    def message(self, message):
+        self.feedback = message
+        self.feedback_until = time.monotonic() + 8
+
+    def save_as(self, camera, selection):
+        if self.export_job is not None:
+            self.message("An export is already in progress.")
+            return
+        item = media_item(self.sources, camera, selection, self.local_events)
+        kind, value = selection
+        stamp = time.time() if kind == "snapshot" else value[1] if kind == "event" else value[0]
+        filename = suggested_name(camera, stamp, item[2])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "destination"
+            subprocess.run([sys.executable, str(HERE / "save_picker.py"), filename, str(result)], check=True)
+            if not result.exists():
+                return
+            self.export_path = result.read_text()
+        self.message("Saving to " + self.export_path)
+        self.export_job = self.pool.submit(copy_media, item, self.export_path, self.sources)
 
 
 def run(sources):
@@ -828,18 +907,21 @@ def run(sources):
     try:
         running = True
         while running:
-            if wall.manager_requested:
+            if wall.manager_requested or wall.command:
                 wall.manager_requested = False
                 binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
-                menu_camera, wall.menu_camera = wall.menu_camera, None
-                if not menu_camera and not sources.host and os.environ.get("DISPLAY"):
+                command, wall.command = wall.command, None
+                if not command and not sources.host and os.environ.get("DISPLAY"):
                     if editor is None or editor.poll() is not None:
                         editor = subprocess.Popen([binary, "camera", "gui"])
                 else:
                     # Give the manager a real terminal, including over SSH.
                     t.display_stop()
                     try:
-                        args = ["camera", "tui"] + ([menu_camera] if menu_camera else [])
+                        if command and command[0] == "Save as…":
+                            wall.save_as(command[1], command[2])
+                            continue
+                        args = ["camera", "tui"] + ([command[1], "--action", command[0]] if command else [])
                         cmd = (
                             [
                                 "ssh",
@@ -852,7 +934,10 @@ def run(sources):
                             if sources.host
                             else [binary, *args]
                         )
-                        subprocess.run(cmd, check=False)
+                        if subprocess.run(cmd).returncode:
+                            wall.message("Camera action could not be completed.")
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        wall.message("Camera action failed: " + str(exc))
                     finally:
                         if t.display_start():
                             raise SystemExit(

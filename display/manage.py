@@ -39,6 +39,9 @@ def main():
         sub = subs.add_parser(action, help=helptext)
         if action == "tui":
             sub.add_argument("name", nargs="?", help="Open options for this camera")
+            sub.add_argument("--action", dest="menu_action", choices=[
+                "Configure", "Edit streams", "Check video", "Remove", "Paint motion mask",
+                "List zones", "Add zone", "Paint zones", "Remove zone", "Apply changes", "Adopt"])
         if action == "list":
             sub.add_argument("--json", action="store_true")
     for action, helptext in (
@@ -78,7 +81,7 @@ def main():
     if action in ("tui", "gui"):
         from manage_ui import interface
 
-        return interface(mgr, action, getattr(args, "name", None))
+        return interface(mgr, action, getattr(args, "name", None), getattr(args, "menu_action", None))
     if action == "list":
         rows = mgr.list()
         if getattr(args, "json", False):

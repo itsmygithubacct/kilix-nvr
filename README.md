@@ -267,3 +267,11 @@ Motion clips and camera recordings share the same playback controls. Click
 **Pause** or **Resume**, jump back ten seconds, or select **¼×**, **½×**,
 **1×**, **2×** or **4×**. Click the timeline to seek, including while paused.
 At the end, **Replay** starts the same footage from the beginning.
+
+Right-click a live tile, playback picture, motion clip or recording to open the
+camera's graphical menu. **Save as…** opens the Kilix desktop file picker in
+the viewing user's Downloads folder. Choose a different folder or filename to
+save there. Live tiles export the displayed frame as JPEG. Playback and
+archive entries export the video file. Motion-only Frigate entries use the
+recording segment covering the detection. The wall reports completion after
+the entire copy is written.

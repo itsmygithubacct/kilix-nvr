@@ -108,7 +108,6 @@ class Terminal:
                 values[key] = self.entry(name, title, initial=values[key])
 
     def camera_menu(self, mgr, name):
-        editor = Path(__file__).resolve().with_name("kilix-mask")
         while True:
             rows = mgr.list()
             if name not in rows:
@@ -124,41 +123,9 @@ class Terminal:
             except Cancel:
                 return
             try:
-                if action == "Paint motion mask":
-                    with tempfile.TemporaryDirectory() as temp:
-                        frame = Path(temp) / "frame.ppm"
-                        info = mgr.native("mask-frame", name, frame).splitlines()
-                        directory = Path(info[0])
-                        filename = info[1] if len(info) > 1 else name + ".png"
-                        if Path(filename).name != filename:
-                            raise Problem("The configured mask must be a filename in the mask directory.")
-                        target = directory / filename
-                        with tempfile.TemporaryDirectory(dir=directory) as staging:
-                            draft = Path(staging) / "mask.png"
-                            if target.exists():
-                                shutil.copyfile(target, draft)
-                            before = draft.read_bytes() if draft.exists() else None
-                            subprocess.run([editor, "--image", frame, draft], check=True)
-                            if draft.exists() and draft.read_bytes() != before:
-                                os.replace(draft, target)
-                                self.notice(name, mgr.configure(name, ["mask=" + filename]))
-                elif action == "List zones":
-                    self.notice(name, mgr.native("zones", name))
-                elif action in ("Add zone", "Remove zone"):
-                    zone = self.entry(name, "Zone name")
-                    if action == "Remove zone":
-                        self.confirm(name, f"Remove zone {zone}?")
-                        self.notice(name, mgr.native("zone", "remove", name, zone))
-                    else:
-                        settings = self.entry(name, "Optional: inertia=N preclusive=yes loiter=S")
-                        self.notice(name, mgr.native("zone", "add", name, zone, *settings.split()))
-                elif action == "Paint zones":
-                    env = dict(os.environ, PATH=str(editor.parent) + os.pathsep + os.environ["PATH"])
-                    subprocess.run([mgr.binary, "zone", "paint", name], env=env, check=True)
-                else:
-                    perform(mgr, self, "Apply" if action == "Apply changes" else action, name, rows)
-                    if action == "Remove":
-                        return
+                camera_action(mgr, self, action, name, rows)
+                if action == "Remove":
+                    return
             except Cancel:
                 continue
             except (Problem, OSError, subprocess.SubprocessError) as exc:
@@ -196,6 +163,43 @@ class Terminal:
                 continue
             except (Problem, OSError, subprocess.SubprocessError) as exc:
                 self.notice("Camera manager", str(exc))
+
+
+def camera_action(mgr, ui, action, name, rows):
+    editor = Path(__file__).resolve().with_name("kilix-mask")
+    if action == "Paint motion mask":
+        with tempfile.TemporaryDirectory() as temp:
+            frame = Path(temp) / "frame.ppm"
+            info = mgr.native("mask-frame", name, frame).splitlines()
+            directory = Path(info[0])
+            filename = info[1] if len(info) > 1 else name + ".png"
+            if Path(filename).name != filename:
+                raise Problem("The configured mask must be a filename in the mask directory.")
+            target = directory / filename
+            with tempfile.TemporaryDirectory(dir=directory) as staging:
+                draft = Path(staging) / "mask.png"
+                if target.exists():
+                    shutil.copyfile(target, draft)
+                before = draft.read_bytes() if draft.exists() else None
+                subprocess.run([editor, "--image", frame, draft], check=True)
+                if draft.exists() and draft.read_bytes() != before:
+                    os.replace(draft, target)
+                    ui.notice(name, mgr.configure(name, ["mask=" + filename]))
+    elif action == "List zones":
+        ui.notice(name, mgr.native("zones", name))
+    elif action in ("Add zone", "Remove zone"):
+        zone = ui.entry(name, "Zone name")
+        if action == "Remove zone":
+            ui.confirm(name, f"Remove zone {zone}?")
+            ui.notice(name, mgr.native("zone", "remove", name, zone))
+        else:
+            settings = ui.entry(name, "Optional: inertia=N preclusive=yes loiter=S")
+            ui.notice(name, mgr.native("zone", "add", name, zone, *settings.split()))
+    elif action == "Paint zones":
+        env = dict(os.environ, PATH=str(editor.parent) + os.pathsep + os.environ["PATH"])
+        subprocess.run([mgr.binary, "zone", "paint", name], env=env, check=True)
+    else:
+        perform(mgr, ui, "Apply" if action == "Apply changes" else action, name, rows)
 
 
 def actions(row):
@@ -327,7 +331,8 @@ class Graphical:
         tk, ttk = self.tk, self.ttk
         win = tk.Toplevel(self.root)
         win.title("Configure " + name)
-        win.transient(self.root)
+        if self.root.state() != "withdrawn":
+            win.transient(self.root)
         body = ttk.Frame(win, padding=14)
         body.pack(fill="both", expand=True)
         values = {}
@@ -421,7 +426,27 @@ class Graphical:
             self.box.showerror("Camera manager", str(exc), parent=self.root)
 
 
-def interface(mgr, mode, name=None):
+def interface(mgr, mode, name=None, action=None):
+    if action:
+        rows = mgr.list()
+        if name not in rows:
+            raise Problem("This camera is not managed by the Kilix recorder.")
+        ui = Terminal()
+        if os.environ.get("DISPLAY"):
+            ui = Graphical(mgr)
+            ui.root.title(name)
+            ui.root.withdraw()
+            ui.notice = lambda title, message: ui.box.showinfo(title, message, parent=ui.root)
+        try:
+            if action == "Configure" and not rows[name]["policy"]:
+                action = "Adopt"
+            camera_action(mgr, ui, action, name, rows)
+        except Cancel:
+            pass
+        finally:
+            if isinstance(ui, Graphical):
+                ui.root.destroy()
+        return
     if mode == "tui":
         if not sys.stdin.isatty():
             raise Problem("The terminal manager needs a terminal. For SSH, use ssh -t.")
