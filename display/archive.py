@@ -8,8 +8,10 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(
     os.environ.get("KILIX_NVR_HOME", "~/.local/gpu_terminal/kilix-nvr")
@@ -38,37 +40,67 @@ def cameras():
     }
 
 
+def private_input(url):
+    """ffmpeg input arguments that keep a credentialed URL out of argv.
+
+    The process list is readable by every local account, so the URL goes
+    in a 0600 ffconcat manifest in the user's runtime directory instead,
+    the same way the recorder hands URLs to ffmpeg.  Returns the arguments
+    and the manifest path to remove afterwards (None when no secret).
+    """
+    if not urlsplit(url).password:
+        return ["-rtsp_transport", "tcp", "-i", url], None
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/kilix-rtsp-{os.getuid()}")
+    folder = base / "kilix-rtsp" if os.environ.get("XDG_RUNTIME_DIR") else base
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = folder.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError(f"{folder} must be private")
+    scheme, rest = url.split("://", 1)
+    userinfo, host = rest.split("@", 1) if "@" in rest else ("", rest)
+    user, _, password = userinfo.partition(":")
+    safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
+    fd, name = tempfile.mkstemp(dir=folder, suffix=".ffconcat")
+    with os.fdopen(fd, "w") as manifest:
+        manifest.write("ffconcat version 1.0\nfile '" + safe.replace("'", "'\\''")
+                       + "'\noption rtsp_transport tcp\noption timeout 8000000\n")
+    return ["-f", "concat", "-safe", "0", "-protocol_whitelist",
+            "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto", "-i", name], name
+
+
 def read_archive(action, camera="", stamp=""):
     urls = cameras()
     if action == "cameras":
         return list(urls)
     if action == "snapshot":
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-rtsp_transport",
-                "tcp",
-                "-i",
-                urls[camera],
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=480:-2",
-                "-c:v",
-                "mjpeg",
-                "-threads",
-                "1",
-                "-f",
-                "image2pipe",
-                "pipe:1",
-            ],
-            timeout=8,
-            stderr=subprocess.DEVNULL,
-            check=True,
-        )
+        source, manifest = private_input(urls[camera])
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    *source,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-c:v",
+                    "mjpeg",
+                    "-threads",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "pipe:1",
+                ],
+                timeout=8,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+        finally:
+            if manifest:
+                os.unlink(manifest)
         return
     db = ROOT / "state/events.db"
     rows = []

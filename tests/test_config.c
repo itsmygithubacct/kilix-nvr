@@ -42,9 +42,39 @@ test_a_new_camera_does_nothing(void)
     CHECK(!camera.motion);
     CHECK(!camera.audio);
     CHECK(!camera.sound_events);
-    CHECK(camera.retain_days == 0);
+    /* Retention limits what is kept; with recording off it keeps nothing,
+     * so a default of two weeks does not make a new camera do anything. */
+    CHECK(camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
+    CHECK(camera.retain_days == 14);
+    CHECK(camera.snapshot_days == KNVR_DEFAULT_SNAPSHOT_DAYS);
+    CHECK(camera.min_score > 0.49 && camera.min_score < 0.51);
+    CHECK(camera.threshold > 0.69 && camera.threshold < 0.71);
+    CHECK(strcmp(camera.objects, KNVR_DEFAULT_OBJECTS) == 0);
+    CHECK(knvr_camera_keeps(&camera, "person"));
+    CHECK(!knvr_camera_keeps(&camera, "truck"));
     CHECK(camera.mask[0] == '\0');
     CHECK(strcmp(camera.name, "hallway") == 0);
+    {
+        const char *reason = NULL;
+
+        CHECK(knvr_camera_set(&camera, "min_score=0.65", &reason));
+        CHECK(knvr_camera_set(&camera, "objects=person,car", &reason));
+        CHECK(knvr_camera_set(&camera, "snapshot_days=45", &reason));
+        CHECK(!knvr_camera_set(&camera, "min_score=1.5", &reason));
+        CHECK(knvr_camera_set(&camera, "threshold=0.8", &reason));
+        CHECK(!knvr_camera_set(&camera, "threshold=x", &reason));
+        CHECK(!knvr_camera_set(&camera, "objects=person,toaster", &reason));
+        CHECK(knvr_config_put(config, &camera));
+        CHECK(knvr_config_get(config, "hallway", &camera));
+        CHECK(camera.min_score > 0.64 && camera.min_score < 0.66);
+        CHECK(strcmp(camera.objects, "person,car") == 0);
+        CHECK(camera.snapshot_days == 45);
+        CHECK(camera.threshold > 0.79 && camera.threshold < 0.81);
+        CHECK(knvr_camera_keeps(&camera, "car"));
+        CHECK(!knvr_camera_keeps(&camera, "dog"));
+        CHECK(knvr_camera_set(&camera, "objects=", &reason));
+        CHECK(knvr_camera_keeps(&camera, "dog"));
+    }
 
     knvr_config_close(config);
     return true;

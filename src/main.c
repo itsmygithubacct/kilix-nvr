@@ -66,7 +66,16 @@ static int usage(FILE *stream)
         "  objects <event>         the things it was, not the frames\n"
         "  zones <name>            a camera's zones and what they do\n"
         "  zone add <name> <zone> [inertia=N] [preclusive=yes] [loiter=S]\n"
+        "           [required=yes] [polygon=x,y,x,y,...]\n"
+        "                          polygon is Frigate's normalised notation\n"
+        "  zone require <name> <zone> yes|no\n"
+        "  zone polygon <name> <zone> x,y,x,y,...\n"
         "  zone remove <name> <zone>\n"
+        "  mask-polygon <name> x,y,x,y,... [x,y,...]\n"
+        "                          add polygons to the motion mask\n"
+        "  snapshots [name] [--limit N]\n"
+        "                          each event's best detection, boxed\n"
+        "  snapshot <event>        print that event's snapshot path\n"
         "  zone paint <name>       grab a frame and paint its zones\n"
         "  view [name] [--replay]  watch the cameras: the picture, what the\n"
         "                          models make of it, and motion and sound\n"
@@ -84,7 +93,10 @@ static int usage(FILE *stream)
         "\n"
         "Capabilities: record=off|stills|clips|continuous,\n"
         "detect=off|always|on-view, motion=on|off, audio=on|off,\n"
-        "sound_events=on|off, retain_days=N, mask=PATH, zones=PATH\n"
+        "sound_events=on|off, retain_days=N (default 14), snapshot_days=N\n"
+        "(default 30), min_score=0..1 (default 0.5), threshold=0..1 (default\n"
+        "0.7), objects=person,dog,...,\n"
+        "mask=PATH, zones=PATH\n"
         "\n"
         "Cameras and their URLs come from kilix-rtsp's cameras.conf; this\n"
         "stores only what to do with them.  Data lives under\n"
@@ -295,10 +307,11 @@ static int command_cameras(knvr_config *config, bool settings)
     if (settings) {
         for (size_t i = 0; i < count && i < KNVR_CAMERA_MAX; i++) {
             const knvr_camera *c = &cameras[i];
-            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\n", c->name,
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\n", c->name,
                    knvr_record_mode_name(c->record), knvr_detect_policy_name(c->detect),
                    c->motion ? "on" : "off", c->audio ? "on" : "off",
-                   c->sound_events ? "on" : "off", c->retain_days);
+                   c->sound_events ? "on" : "off", c->retain_days,
+                   c->snapshot_days, c->min_score, c->threshold, c->objects);
         }
         return count <= KNVR_CAMERA_MAX ? 0 : 1;
     }
@@ -306,8 +319,9 @@ static int command_cameras(knvr_config *config, bool settings)
         (void)printf("no cameras yet; add one with `kilix-nvr add <name>`\n");
         return 0;
     }
-    (void)printf("%-16s %-11s %-8s %-7s %-6s %s\n", "CAMERA", "RECORD",
-                 "DETECT", "MOTION", "AUDIO", "RETAIN");
+    (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %s\n", "CAMERA",
+                 "RECORD", "DETECT", "MOTION", "AUDIO", "RETAIN", "SNAPS",
+                 "SCORE", "OBJECTS");
     for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
         const knvr_camera *camera = &cameras[i];
         char retain[16];
@@ -318,11 +332,23 @@ static int command_cameras(knvr_config *config, bool settings)
         } else {
             (void)snprintf(retain, sizeof(retain), "-");
         }
-        (void)printf("%-16s %-11s %-8s %-7s %-6s %s", camera->name,
-                     knvr_record_mode_name(camera->record),
-                     knvr_detect_policy_name(camera->detect),
-                     camera->motion ? "on" : "off",
-                     camera->audio ? "on" : "off", retain);
+        {
+            char snaps[16];
+
+            if (camera->snapshot_days > 0) {
+                (void)snprintf(snaps, sizeof(snaps), "%dd",
+                               camera->snapshot_days);
+            } else {
+                (void)snprintf(snaps, sizeof(snaps), "-");
+            }
+            (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6.2f %s",
+                         camera->name, knvr_record_mode_name(camera->record),
+                         knvr_detect_policy_name(camera->detect),
+                         camera->motion ? "on" : "off",
+                         camera->audio ? "on" : "off", retain, snaps,
+                         camera->min_score,
+                         camera->objects[0] != '\0' ? camera->objects : "all");
+        }
         /* The one place on-view blindness is reported.  A warning on every
          * frame would train people to ignore it. */
         if (knvr_camera_is_blind(camera, false)) {
@@ -373,7 +399,7 @@ static int selftest(void)
          camera.record == KNVR_RECORD_OFF &&
              camera.detect == KNVR_DETECT_OFF && !camera.motion &&
              !camera.audio && !camera.sound_events &&
-             camera.retain_days == 0);
+             camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
 
     TEST("capabilities parse",
          knvr_camera_set(&camera, "record=continuous", &reason) &&
@@ -477,6 +503,13 @@ static int command_objects(int argc, char **argv);
 static bool grab_frame(const char *, const char *, int *, int *);
 static int command_zones(knvr_config *config, int argc, char **argv);
 static int command_zone(knvr_config *config, int argc, char **argv);
+static int command_mask_polygon(knvr_config *config, int argc, char **argv);
+static int command_snapshots(int argc, char **argv);
+
+#define ZONE_POLYGON_MAX 64
+#define KNVR_MOTION_WIDTH 640
+#define KNVR_MOTION_HEIGHT 360
+static float polygon_xy[ZONE_POLYGON_MAX * 2];
 
 int main(int argc, char **argv)
 {
@@ -609,6 +642,13 @@ int main(int argc, char **argv)
         status = command_objects(argc - 2, argv + 2);
     } else if (strcmp(command, "zones") == 0) {
         status = command_zones(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "mask-polygon") == 0) {
+        status = command_mask_polygon(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "snapshots") == 0) {
+        status = command_snapshots(argc - 2, argv + 2);
+    } else if (strcmp(command, "snapshot") == 0 && argc == 3) {
+        char *event_argv[] = {(char *)"--event", argv[2]};
+        status = command_snapshots(2, event_argv);
     } else if (strcmp(command, "zone") == 0) {
         status = command_zone(config, argc - 2, argv + 2);
     } else if (strcmp(command, "prune") == 0) {
@@ -860,6 +900,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     size_t count = 0u;
     size_t events_removed = 0u;
     size_t segments_removed = 0u;
+    size_t snapshots_removed = 0u;
     uint64_t bytes_freed = 0u;
     uint64_t cap_bytes = 0u;
     bool dry_run = false;
@@ -918,6 +959,16 @@ static int command_prune(knvr_config *config, int argc, char **argv)
             bytes_freed += result.bytes_freed;
         }
     }
+    /* Snapshots on their own clock: they outlive the clips on purpose. */
+    for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+        if (knvr_store_prune_snapshots(store, cameras[i].name,
+                                       cameras[i].snapshot_days,
+                                       (int64_t)time(NULL), dry_run,
+                                       &result)) {
+            snapshots_removed += result.media_removed;
+            bytes_freed += result.bytes_freed;
+        }
+    }
     if (cap_bytes > 0u &&
         knvr_store_prune_size(store, cap_bytes, dry_run, &result)) {
         events_removed += result.events_removed;
@@ -939,9 +990,11 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         segments_removed = result.media_removed;
         bytes_freed += result.bytes_freed;
     }
-    (void)printf("%s %zu event%s and %zu segment%s, %.1f MB\n",
+    (void)printf("%s %zu event%s, %zu snapshot%s and %zu segment%s, "
+                 "%.1f MB\n",
                  dry_run ? "would remove" : "removed", events_removed,
-                 events_removed == 1u ? "" : "s", segments_removed,
+                 events_removed == 1u ? "" : "s", snapshots_removed,
+                 snapshots_removed == 1u ? "" : "s", segments_removed,
                  segments_removed == 1u ? "" : "s",
                  (double)bytes_freed / (1024.0 * 1024.0));
     knvr_store_close(store);
@@ -1355,8 +1408,8 @@ static int command_zones(knvr_config *config, int argc, char **argv)
         (void)printf("note: %s has a zone map but zones= is unset, so "
                      "nothing reads it\n", argv[0]);
     }
-    (void)printf("%-3s %-16s %-8s %-11s %-8s %s\n", "ID", "ZONE", "INERTIA",
-                 "PRECLUSIVE", "LOITER", "CELLS");
+    (void)printf("%-3s %-16s %-8s %-11s %-9s %-8s %s\n", "ID", "ZONE",
+                 "INERTIA", "PRECLUSIVE", "REQUIRED", "LOITER", "CELLS");
     for (size_t i = 0u; i < knvr_zones_count(zones); i++) {
         const knvr_zone *zone = knvr_zones_at(zones, i);
         char loiter[16];
@@ -1367,9 +1420,10 @@ static int command_zones(knvr_config *config, int argc, char **argv)
         } else {
             (void)snprintf(loiter, sizeof(loiter), "-");
         }
-        (void)printf("%-3u %-16s %-8d %-11s %-8s %zu\n", zone->region,
+        (void)printf("%-3u %-16s %-8d %-11s %-9s %-8s %zu\n", zone->region,
                      zone->name, zone->inertia,
-                     zone->preclusive ? "yes" : "no", loiter, zone->cells);
+                     zone->preclusive ? "yes" : "no",
+                     zone->required ? "yes" : "no", loiter, zone->cells);
         if (zone->cells == 0u) {
             (void)printf("    nothing painted yet: `kilix-nvr zone paint "
                          "%s`, then press %u\n", argv[0], zone->region);
@@ -1453,12 +1507,20 @@ static int command_zone(knvr_config *config, int argc, char **argv)
         int width = 0;
         int height = 0;
         struct stat existing;
+        bool required = false;
+        const char *polygon = NULL;
 
         if (argc < 3) {
             return usage(stderr);
         }
         for (int i = 3; i < argc; i++) {
-            if (strncmp(argv[i], "inertia=", 8) == 0) {
+            if (strcmp(argv[i], "required=yes") == 0) {
+                required = true;
+            } else if (strcmp(argv[i], "required=no") == 0) {
+                required = false;
+            } else if (strncmp(argv[i], "polygon=", 8) == 0) {
+                polygon = argv[i] + 8;
+            } else if (strncmp(argv[i], "inertia=", 8) == 0) {
                 inertia = atoi(argv[i] + 8);
             } else if (strncmp(argv[i], "loiter=", 7) == 0) {
                 loiter = atoi(argv[i] + 7);
@@ -1472,6 +1534,13 @@ static int command_zone(knvr_config *config, int argc, char **argv)
                 return 1;
             }
         }
+        if (polygon != NULL &&
+            knvr_polygon_parse(polygon, polygon_xy, ZONE_POLYGON_MAX) == 0u) {
+            (void)fprintf(stderr,
+                          "kilix-nvr: polygon is x,y pairs from 0 to 1, at "
+                          "least three points\n");
+            return 1;
+        }
         if (inertia < 1 || inertia > 1000 || loiter < 0 || loiter > 86400) {
             (void)fprintf(stderr,
                           "kilix-nvr: inertia is 1 to 1000, loiter 0 to "
@@ -1480,9 +1549,17 @@ static int command_zone(knvr_config *config, int argc, char **argv)
         }
         /* A new map has to be the size of what it describes, and only the
          * camera can say what that is. */
-        if (stat(path, &existing) != 0 &&
-            !grab_frame(name, NULL, &width, &height)) {
-            return 1;
+        if (stat(path, &existing) != 0) {
+            if (polygon != NULL) {
+                /* A normalised polygon needs no frame: the map is made at
+                 * the motion geometry, which is what it is consulted at,
+                 * and no extra stream is opened on a camera that may
+                 * refuse one. */
+                width = KNVR_MOTION_WIDTH;
+                height = KNVR_MOTION_HEIGHT;
+            } else if (!grab_frame(name, NULL, &width, &height)) {
+                return 1;
+            }
         }
         if (!knvr_zones_define(path, argv[2], width, height, inertia,
                                preclusive, loiter, &region, &reason)) {
@@ -1502,10 +1579,196 @@ static int command_zone(knvr_config *config, int argc, char **argv)
                 return 1;
             }
         }
+        if (required && !knvr_zones_set_required(path, argv[2], true, &reason)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          reason != NULL ? reason : "cannot mark it required");
+            return 1;
+        }
+        if (polygon != NULL) {
+            const size_t points =
+                knvr_polygon_parse(polygon, polygon_xy, ZONE_POLYGON_MAX);
+            size_t painted = 0u;
+
+            if (!knvr_mask_paint_polygon(path, region, polygon_xy, points,
+                                         false, 0, 0, 0, &painted, &reason)) {
+                (void)fprintf(stderr, "kilix-nvr: %s\n",
+                              reason != NULL ? reason : "cannot paint it");
+                return 1;
+            }
+            (void)printf("%s: zone %s is region %u, %zu cells%s\n", name,
+                         argv[2], region, painted,
+                         required ? ", required" : "");
+            return 0;
+        }
         (void)printf("%s: zone %s is region %u; paint it with "
                      "`kilix-nvr zone paint %s` and press %u\n", name,
                      argv[2], region, name, region);
         return 0;
     }
+
+    if (strcmp(action, "require") == 0) {
+        const char *reason = NULL;
+
+        if (argc != 4 || (strcmp(argv[3], "yes") != 0 &&
+                          strcmp(argv[3], "no") != 0)) {
+            return usage(stderr);
+        }
+        if (!knvr_zones_set_required(path, argv[2],
+                                     strcmp(argv[3], "yes") == 0, &reason)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          reason != NULL ? reason : "cannot change that zone");
+            return 1;
+        }
+        (void)printf("%s: zone %s %s required\n", name, argv[2],
+                     strcmp(argv[3], "yes") == 0 ? "is" : "is not");
+        return 0;
+    }
+
+    if (strcmp(action, "polygon") == 0) {
+        const char *reason = NULL;
+        uint8_t region;
+        size_t points;
+        size_t painted = 0u;
+
+        if (argc != 4) {
+            return usage(stderr);
+        }
+        region = knvr_zones_region_named(path, argv[2]);
+        points = knvr_polygon_parse(argv[3], polygon_xy, ZONE_POLYGON_MAX);
+        if (region == 0u || points == 0u) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          region == 0u ? "no zone with that name"
+                                       : "polygon is x,y pairs from 0 to 1");
+            return 1;
+        }
+        if (!knvr_mask_paint_polygon(path, region, polygon_xy, points, false,
+                                     0, 0, 0, &painted, &reason)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          reason != NULL ? reason : "cannot paint it");
+            return 1;
+        }
+        (void)printf("%s: painted %zu cells into zone %s\n", name, painted,
+                     argv[2]);
+        return 0;
+    }
     return usage(stderr);
+}
+
+/*
+ * Frigate-notation polygons into the motion mask.  The mask has to be
+ * the motion detector's own frame size exactly - the watch refuses any
+ * other - so a new one is made at that size with one cell per pixel.
+ */
+static int command_mask_polygon(knvr_config *config, int argc, char **argv)
+{
+    knvr_camera camera;
+    char directory[KNVR_PATH_MAX];
+    char path[KNVR_PATH_MAX];
+    size_t total = 0u;
+
+    if (argc < 2) {
+        return usage(stderr);
+    }
+    if (!knvr_config_get(config, argv[0], &camera)) {
+        (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", argv[0]);
+        return 1;
+    }
+    if (camera.mask[0] == '\0') {
+        (void)snprintf(camera.mask, sizeof(camera.mask), "%s.png", argv[0]);
+    }
+    if (!knvr_paths_subdir(directory, sizeof(directory), "masks") ||
+        snprintf(path, sizeof(path), "%s/%s", directory, camera.mask) >=
+            (int)sizeof(path)) {
+        return 1;
+    }
+    for (int i = 1; i < argc; i++) {
+        const size_t points =
+            knvr_polygon_parse(argv[i], polygon_xy, ZONE_POLYGON_MAX);
+        const char *reason = NULL;
+        size_t painted = 0u;
+
+        if (points == 0u) {
+            (void)fprintf(stderr,
+                          "kilix-nvr: %s: polygon is x,y pairs from 0 to 1\n",
+                          argv[i]);
+            return 1;
+        }
+        if (!knvr_mask_paint_polygon(path, 1u, polygon_xy, points, true,
+                                     KNVR_MOTION_WIDTH, KNVR_MOTION_HEIGHT, 1,
+                                     &painted, &reason)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          reason != NULL ? reason : "cannot paint the mask");
+            return 1;
+        }
+        total += painted;
+    }
+    if (!knvr_config_put(config, &camera)) {
+        (void)fprintf(stderr, "kilix-nvr: mask painted but %s could not be "
+                              "pointed at it\n", argv[0]);
+        return 1;
+    }
+    (void)printf("%s: masked %zu pixels of %dx%d in %s\n", argv[0], total,
+                 KNVR_MOTION_WIDTH, KNVR_MOTION_HEIGHT, path);
+    return 0;
+}
+
+static int command_snapshots(int argc, char **argv)
+{
+    static knvr_snapshot shots[200];
+    knvr_store *store = NULL;
+    const char *camera = "";
+    size_t limit = 20u;
+    size_t count = 0u;
+    int64_t event = 0;
+    bool one = false;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
+            limit = (size_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--event") == 0 && i + 1 < argc) {
+            event = strtoll(argv[++i], NULL, 10);
+            one = true;
+        } else {
+            camera = argv[i];
+        }
+    }
+    if (limit == 0u || limit > sizeof(shots) / sizeof(shots[0])) {
+        limit = sizeof(shots) / sizeof(shots[0]);
+    }
+    if (!knvr_store_open(&store, NULL)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        return 1;
+    }
+    if (!knvr_store_snapshots(store, camera, event, shots, limit, &count)) {
+        knvr_store_close(store);
+        return 1;
+    }
+    knvr_store_close(store);
+    if (one) {
+        if (count == 0u) {
+            (void)fprintf(stderr, "kilix-nvr: event %lld has no snapshot\n",
+                          (long long)event);
+            return 1;
+        }
+        (void)printf("%s\n", shots[0].path);
+        return 0;
+    }
+    if (count == 0u) {
+        (void)printf("no snapshots yet\n");
+        return 0;
+    }
+    (void)printf("%-7s %-14s %-20s %-10s %-6s %s\n", "EVENT", "CAMERA",
+                 "AT", "LABEL", "SCORE", "PATH");
+    for (size_t i = 0u; i < count; i++) {
+        char when[32];
+        const time_t at = (time_t)shots[i].at;
+        struct tm local;
+
+        (void)localtime_r(&at, &local);
+        (void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &local);
+        (void)printf("%-7lld %-14s %-20s %-10s %-6.2f %s\n",
+                     (long long)shots[i].event, shots[i].camera, when,
+                     shots[i].label, shots[i].score, shots[i].path);
+    }
+    return 0;
 }

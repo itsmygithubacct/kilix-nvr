@@ -67,6 +67,7 @@ VENDOR_LDLIBS := -lz
 
 OBJECTS := \
 	$(BUILD_DIR)/knvr_paths.o \
+	$(BUILD_DIR)/knvr_png.o \
 	$(BUILD_DIR)/knvr_clip.o \
 	$(BUILD_DIR)/knvr_command.o \
 	$(BUILD_DIR)/knvr_config.o \

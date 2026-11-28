@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 
-from camera_config import FIELDS, Problem
+from camera_config import DAY_FIELDS, FIELDS, Problem
 
 
 class Cancel(Exception):
@@ -25,6 +25,10 @@ def camera_label(row):
         policy["retain_days"] + " days"
         if policy["retain_days"] != "0"
         else "unlimited retention"
+    ) + (
+        f" · snapshots {policy['snapshot_days']}d"
+        if policy.get("snapshot_days", "0") != "0"
+        else ""
     )
 
 
@@ -343,11 +347,12 @@ class Graphical:
             )
             var = tk.StringVar(value=current[k])
             values[k] = var
-            widget = (
-                ttk.Combobox(body, state="readonly", values=choices, textvariable=var)
-                if choices
-                else ttk.Spinbox(body, from_=0, to=3650, textvariable=var)
-            )
+            if choices:
+                widget = ttk.Combobox(body, state="readonly", values=choices, textvariable=var)
+            elif k in DAY_FIELDS:
+                widget = ttk.Spinbox(body, from_=0, to=3650, textvariable=var)
+            else:
+                widget = ttk.Entry(body, textvariable=var, width=40)
             widget.grid(row=i, column=1, sticky="ew")
 
         def save():

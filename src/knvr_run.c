@@ -22,6 +22,7 @@
 #include "knvr_track.h"
 #include "knvr_watch.h"
 #include "knvr_zone.h"
+#include "knvr_png.h"
 
 #include "kilix_object_detect.h"
 #include "kilix_rtsp.h"
@@ -138,11 +139,15 @@ typedef struct camera_run {
     size_t live_count;
     time_t last_motion;
     uint64_t suppressed;
+    uint64_t filtered;     /* detections under min_score or not wanted */
+    uint64_t outside;      /* motion outside every required zone */
     int64_t second;
     float motion_peak;
     float sound_peak;
     bool still_saved;
     bool rendered;
+    /* Best kept score this event has a snapshot for; 0 before the first. */
+    double snapshot_score;
 
     /*
      * A clip being cut, and the events waiting their turn.
@@ -539,6 +544,64 @@ static void save_still(knvr_store *store, camera_run *run,
     }
 }
 
+/*
+ * Frigate's snapshot, here: the frame of the event's best detection with
+ * every kept box drawn on it, as a PNG.  Rewritten only when a detection
+ * beats the one already pictured, so the file is always the clearest look
+ * the event got.
+ */
+static void save_snapshot(knvr_store *store, camera_run *run,
+                          const kod_box *seen, size_t detections, int64_t at)
+{
+    const int width = knvr_watch_width(run->watch);
+    const int height = knvr_watch_height(run->watch);
+    char directory[KNVR_PATH_MAX];
+    knvr_snapshot shot;
+    size_t best = 0u;
+    uint8_t *copy;
+
+    if (run->event_id == 0 || run->offered == NULL || detections == 0u) {
+        return;
+    }
+    for (size_t i = 1u; i < detections; i++) {
+        if (seen[i].score > seen[best].score) {
+            best = i;
+        }
+    }
+    if ((double)seen[best].score <= run->snapshot_score) {
+        return;
+    }
+    if (!knvr_paths_subdir(directory, sizeof(directory), "snapshots")) {
+        return;
+    }
+    copy = malloc((size_t)width * (size_t)height * 4u);
+    if (copy == NULL) {
+        return;
+    }
+    (void)memcpy(copy, run->offered, (size_t)width * (size_t)height * 4u);
+    for (size_t i = 0u; i < detections; i++) {
+        const knvr_detection_box box = knvr_detect_from(&seen[i]);
+
+        knvr_png_draw_rect(copy, width, height, box.x, box.y, box.w, box.h,
+                           2, i == best ? 0x30e070u : 0xe0c030u);
+    }
+    (void)memset(&shot, 0, sizeof(shot));
+    shot.event = run->event_id;
+    shot.at = at;
+    shot.score = (double)seen[best].score;
+    (void)snprintf(shot.camera, sizeof(shot.camera), "%s", run->name);
+    (void)snprintf(shot.label, sizeof(shot.label), "%s",
+                   kod_label(seen[best].class_id));
+    if (snprintf(shot.path, sizeof(shot.path), "%s/%s-%lld.png", directory,
+                 run->name, (long long)run->event_id) <
+            (int)sizeof(shot.path) &&
+        knvr_png_write_bgra(shot.path, copy, width, height) &&
+        knvr_store_put_snapshot(store, &shot)) {
+        run->snapshot_score = shot.score;
+    }
+    free(copy);
+}
+
 static int64_t monotonic_ms(void)
 {
     struct timespec now;
@@ -621,6 +684,25 @@ static bool offer_detections(camera_run *run, kod_detector *detector,
     return true;
 }
 
+/* Whether a track's best score has reached the camera's threshold. */
+static bool track_counts(const camera_run *run, int64_t track_id)
+{
+    if (track_id == 0) {
+        return false;
+    }
+    for (size_t t = 0u; t < KNVR_TRACK_MAX; t++) {
+        const knvr_track *object = knvr_tracker_at(run->tracker, t);
+
+        if (object == NULL) {
+            break;
+        }
+        if (object->id == track_id) {
+            return (double)object->score >= run->policy.threshold;
+        }
+    }
+    return false;
+}
+
 static void apply_detections(camera_run *run, knvr_store *store,
                              const kod_box *seen, size_t detections,
                              int64_t at, bool verbose)
@@ -629,6 +711,23 @@ static void apply_detections(camera_run *run, knvr_store *store,
     int64_t zone_track[KNVR_TRACK_MAX];
     size_t zone_count = 0u;
 
+    kod_box kept[KOD_BOX_MAX];
+    size_t kept_count = 0u;
+    kod_box counted[KOD_BOX_MAX];
+    size_t counted_count = 0u;
+
+    /* The camera's own bar, before anything is tracked or stored: what
+     * fails it did not happen as far as this camera is concerned. */
+    for (size_t i = 0u; i < detections && kept_count < KOD_BOX_MAX; i++) {
+        if ((double)seen[i].score < run->policy.min_score ||
+            !knvr_camera_keeps(&run->policy, kod_label(seen[i].class_id))) {
+            run->filtered++;
+            continue;
+        }
+        kept[kept_count++] = seen[i];
+    }
+    seen = kept;
+    detections = kept_count;
     {
         knvr_detection_box found[KOD_BOX_MAX];
 
@@ -692,7 +791,8 @@ static void apply_detections(camera_run *run, knvr_store *store,
             }
         }
         zone_count++;
-        if (!object->confirmed) {
+        if (!object->confirmed ||
+            (double)object->score < run->policy.threshold) {
             continue;
         }
         (void)memset(&row, 0, sizeof(row));
@@ -714,6 +814,12 @@ static void apply_detections(camera_run *run, knvr_store *store,
         knvr_detection record;
         const knvr_detection_box box = knvr_detect_from(&seen[d]);
 
+        /* Only detections whose object has earned the threshold are
+         * evidence; the rest stay in the tracker and nowhere else. */
+        if (!track_counts(run, knvr_tracker_assigned(run->tracker, d))) {
+            continue;
+        }
+        counted[counted_count++] = seen[d];
         (void)memset(&record, 0, sizeof(record));
         record.event = run->event_id;
         record.at = at;
@@ -740,8 +846,9 @@ static void apply_detections(camera_run *run, knvr_store *store,
                          (long long)record.track);
         }
     }
-    if (detections > 0u && run->policy.record != KNVR_RECORD_OFF) {
+    if (counted_count > 0u && run->policy.record != KNVR_RECORD_OFF) {
         save_still(store, run, run->offered);
+        save_snapshot(store, run, counted, counted_count, at);
     }
 }
 
@@ -953,11 +1060,34 @@ static void camera_step(camera_run *run, kod_detector *detector,
         }
         count = kept;
     }
+    /*
+     * Required zones, Frigate's required_zones: when a camera marks any
+     * zone required, movement only counts where it touches the ground
+     * inside one of them.  A tree tossing above the drive is still seen
+     * by the motion detector; it just is not an event.
+     */
+    if (run->zones != NULL && count > 0u && knvr_zones_any_required(run->zones)) {
+        size_t kept = 0u;
+
+        for (size_t b = 0u; b < count; b++) {
+            const uint8_t region = knvr_zones_at_point(
+                run->zones, boxes[b].x + boxes[b].w / 2,
+                boxes[b].y + boxes[b].h - 1);
+
+            if (!knvr_zone_is_required(run->zones, region)) {
+                run->outside++;
+                continue;
+            }
+            boxes[kept++] = boxes[b];
+        }
+        count = kept;
+    }
     if (count > 0u) {
         if (run->event_id == 0) {
             if (knvr_store_event_open(store, run->name, KNVR_TRIGGER_MOTION,
                                       now, &run->event_id)) {
                 run->still_saved = false;
+                run->snapshot_score = 0.0;
                 if (options->verbose) {
                     (void)printf("  %s: event %lld opened\n", run->name,
                                  (long long)run->event_id);

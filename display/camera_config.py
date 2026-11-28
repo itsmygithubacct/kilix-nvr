@@ -20,8 +20,14 @@ FIELDS = {
     "motion": ("Motion detection", ("off", "on")),
     "audio": ("Record audio", ("off", "on")),
     "sound_events": ("Sound detection", ("off", "on")),
-    "retain_days": ("Retention days (0 = unlimited)", ()),
+    "retain_days": ("Clip retention days (0 = unlimited)", ()),
+    "snapshot_days": ("Snapshot retention days (0 = unlimited)", ()),
+    "min_score": ("Minimum detection score (0-1)", ()),
+    "threshold": ("Object threshold (0-1)", ()),
+    "objects": ("Objects to keep (comma list, empty = all)", ()),
 }
+# Free-text fields that are whole numbers of days, for a spin box.
+DAY_FIELDS = ("retain_days", "snapshot_days")
 CONFIG_MESSAGE = "Saved. Apply changes to reload an active recorder."
 
 

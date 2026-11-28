@@ -237,6 +237,58 @@ static bool test_defining_and_removing(void)
     return true;
 }
 
+static bool test_polygons_and_required_zones(void)
+{
+    const char *reason = NULL;
+    knvr_zones *zones = NULL;
+    float xy[16];
+    uint8_t region = 0u;
+    size_t painted = 0u;
+
+    CHECK(knvr_polygon_parse("0,0.5,1,0.5,1,1,0,1", xy, 8u) == 4u);
+    CHECK(knvr_polygon_parse("0,0,1,1", xy, 8u) == 0u);
+    CHECK(knvr_polygon_parse("0,0,1.5,0,1,1", xy, 8u) == 0u);
+    CHECK(knvr_polygon_parse("0,0,1,0,1", xy, 8u) == 0u);
+
+    (void)remove(MAP);
+    CHECK(knvr_zones_define(MAP, "drive", 640, 360, 1, false, 0, &region,
+                            &reason));
+    CHECK(knvr_polygon_parse("0,0.5,1,0.5,1,1,0,1", xy, 8u) == 4u);
+    CHECK(knvr_mask_paint_polygon(MAP, region, xy, 4u, false, 0, 0, 0,
+                                  &painted, &reason));
+    CHECK(painted > 0u);
+    CHECK(knvr_zones_load(&zones, MAP, 640, 360));
+    CHECK(!knvr_zones_any_required(zones));
+    CHECK(knvr_zones_at_point(zones, 320, 300) == region);
+    CHECK(knvr_zones_at_point(zones, 320, 50) == 0u);
+    knvr_zones_free(zones);
+
+    CHECK(knvr_zones_set_required(MAP, "drive", true, &reason));
+    CHECK(!knvr_zones_set_required(MAP, "nowhere", true, &reason));
+    CHECK(knvr_zones_load(&zones, MAP, 640, 360));
+    CHECK(knvr_zones_any_required(zones));
+    CHECK(knvr_zone_is_required(zones, region));
+    CHECK(!knvr_zone_is_required(zones, 0u));
+    knvr_zones_free(zones);
+
+    /* A fresh tenant of a reused id is not required. */
+    CHECK(knvr_zones_undefine(MAP, "drive", &reason));
+    CHECK(knvr_zones_define(MAP, "path", 0, 0, 1, false, 0, &region,
+                            &reason));
+    CHECK(knvr_zones_load(&zones, MAP, 640, 360));
+    CHECK(!knvr_zones_find(zones, "path")->required);
+    knvr_zones_free(zones);
+    (void)remove(MAP);
+
+    /* A motion mask is made at the exact frame size, one cell a pixel. */
+    (void)remove("build/test-mask.png");
+    CHECK(knvr_mask_paint_polygon("build/test-mask.png", 1u, xy, 4u, true,
+                                  640, 360, 1, &painted, &reason));
+    CHECK(painted > 640u * 170u && painted < 640u * 190u);
+    (void)remove("build/test-mask.png");
+    return true;
+}
+
 /* A painted region nobody named is still a zone. */
 static bool test_an_unnamed_region_is_still_a_zone(void)
 {
@@ -292,7 +344,8 @@ int main(void)
         {"defining and removing", test_defining_and_removing},
         {"an unnamed region is still a zone",
          test_an_unnamed_region_is_still_a_zone},
-        {"nonsense is refused", test_nonsense_is_refused}
+        {"nonsense is refused", test_nonsense_is_refused},
+        {"polygons and required zones", test_polygons_and_required_zones}
     };
     size_t passed = 0u;
 

@@ -69,7 +69,7 @@ def main():
                 "settings",
                 nargs="+",
                 metavar="KEY=VALUE",
-                help="record, motion, detect, audio, sound_events, retain_days, mask or zones",
+                help="record, motion, detect, audio, sound_events, retain_days, snapshot_days, min_score, threshold, objects, mask or zones",
             )
         if action == "remove":
             sub.add_argument(

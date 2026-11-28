@@ -119,7 +119,23 @@ static const char SCHEMA[] =
     "  motion REAL NOT NULL DEFAULT 0,"
     "  audio REAL NOT NULL DEFAULT 0,"
     "  PRIMARY KEY (camera, at)"
-    ") WITHOUT ROWID;";
+    ") WITHOUT ROWID;"
+    /*
+     * The best picture of each event's subject, boxed and labelled.
+     * Not a child of event on purpose: it is kept for its own number of
+     * days, so it has to survive the clip it was taken from.
+     */
+    "CREATE TABLE IF NOT EXISTS snapshot ("
+    "  event INTEGER PRIMARY KEY,"
+    "  camera TEXT NOT NULL,"
+    "  at INTEGER NOT NULL,"
+    "  label TEXT NOT NULL DEFAULT '',"
+    "  score REAL NOT NULL DEFAULT 0,"
+    "  zone TEXT NOT NULL DEFAULT '',"
+    "  path TEXT NOT NULL,"
+    "  bytes INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS snapshot_by_time ON snapshot(camera, at);";
 
 /*
  * Columns added after the first release.
@@ -1036,5 +1052,153 @@ bool knvr_store_prune_size(
             }
         }
     }
+    return true;
+}
+
+/* ------------------------------- snapshots ------------------------------ */
+
+bool knvr_store_put_snapshot(knvr_store *store, const knvr_snapshot *shot)
+{
+    sqlite3_stmt *statement = NULL;
+    struct stat info;
+    int64_t bytes = 0;
+    bool ok;
+
+    if (store == NULL || shot == NULL || shot->event <= 0) {
+        return false;
+    }
+    if (stat(shot->path, &info) == 0) {
+        bytes = (int64_t)info.st_size;
+    }
+    if (sqlite3_prepare_v2(
+            store->db,
+            "INSERT OR REPLACE INTO snapshot "
+            "(event, camera, at, label, score, zone, path, bytes) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot record a snapshot");
+    }
+    (void)sqlite3_bind_int64(statement, 1, shot->event);
+    (void)sqlite3_bind_text(statement, 2, shot->camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 3, shot->at);
+    (void)sqlite3_bind_text(statement, 4, shot->label, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_double(statement, 5, shot->score);
+    (void)sqlite3_bind_text(statement, 6, shot->zone, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 7, shot->path, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 8, bytes);
+    ok = sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    return ok;
+}
+
+static void read_snapshot(sqlite3_stmt *statement, knvr_snapshot *out)
+{
+    const unsigned char *text;
+
+    (void)memset(out, 0, sizeof(*out));
+    out->event = sqlite3_column_int64(statement, 0);
+    text = sqlite3_column_text(statement, 1);
+    (void)snprintf(out->camera, sizeof(out->camera), "%s",
+                   text != NULL ? (const char *)text : "");
+    out->at = sqlite3_column_int64(statement, 2);
+    text = sqlite3_column_text(statement, 3);
+    (void)snprintf(out->label, sizeof(out->label), "%s",
+                   text != NULL ? (const char *)text : "");
+    out->score = sqlite3_column_double(statement, 4);
+    text = sqlite3_column_text(statement, 5);
+    (void)snprintf(out->zone, sizeof(out->zone), "%s",
+                   text != NULL ? (const char *)text : "");
+    text = sqlite3_column_text(statement, 6);
+    (void)snprintf(out->path, sizeof(out->path), "%s",
+                   text != NULL ? (const char *)text : "");
+}
+
+bool knvr_store_snapshots(
+    const knvr_store *store, const char *camera, int64_t event,
+    knvr_snapshot *out, size_t capacity, size_t *count)
+{
+    knvr_store *mutable_store = (knvr_store *)store;
+    sqlite3_stmt *statement = NULL;
+    size_t found = 0u;
+
+    if (count != NULL) {
+        *count = 0u;
+    }
+    if (store == NULL || out == NULL) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(
+            store->db,
+            "SELECT event, camera, at, label, score, zone, path FROM snapshot "
+            "WHERE (?1 = '' OR camera = ?1) AND (?2 = 0 OR event = ?2) "
+            "ORDER BY at DESC LIMIT ?3;",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_store, "cannot read snapshots");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera != NULL ? camera : "", -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 2, event);
+    (void)sqlite3_bind_int64(statement, 3, (int64_t)capacity);
+    while (found < capacity && sqlite3_step(statement) == SQLITE_ROW) {
+        read_snapshot(statement, &out[found++]);
+    }
+    sqlite3_finalize(statement);
+    if (count != NULL) {
+        *count = found;
+    }
+    return true;
+}
+
+bool knvr_store_prune_snapshots(
+    knvr_store *store, const char *camera, int days, int64_t now,
+    bool dry_run, knvr_prune_result *result)
+{
+    sqlite3_stmt *statement = NULL;
+
+    if (result != NULL) {
+        (void)memset(result, 0, sizeof(*result));
+    }
+    if (store == NULL || camera == NULL) {
+        return false;
+    }
+    if (days <= 0) {
+        return true;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT path, bytes FROM snapshot "
+                           "WHERE camera = ?1 AND at < ?2;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot select expired snapshots");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        const unsigned char *path = sqlite3_column_text(statement, 0);
+        const int64_t bytes = sqlite3_column_int64(statement, 1);
+
+        if (path != NULL && !dry_run) {
+            (void)unlink((const char *)path);
+        }
+        if (result != NULL) {
+            result->media_removed++;
+            result->bytes_freed += (uint64_t)(bytes > 0 ? bytes : 0);
+        }
+    }
+    sqlite3_finalize(statement);
+    if (dry_run) {
+        return true;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "DELETE FROM snapshot WHERE camera = ?1 AND at < ?2;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot remove expired snapshots");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
+    if (sqlite3_step(statement) != SQLITE_DONE) {
+        sqlite3_finalize(statement);
+        return fail_sqlite(store, "cannot remove expired snapshots");
+    }
+    sqlite3_finalize(statement);
     return true;
 }

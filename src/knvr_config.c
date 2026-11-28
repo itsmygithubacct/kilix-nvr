@@ -14,6 +14,7 @@
 #include "knvr_config.h"
 #include "knvr_paths.h"
 #include "knvr_sqlite.h"
+#include "kilix_object_detect.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -69,9 +70,14 @@ static const char SCHEMA[] =
     "  motion INTEGER NOT NULL DEFAULT 0,"
     "  audio INTEGER NOT NULL DEFAULT 0,"
     "  sound_events INTEGER NOT NULL DEFAULT 0,"
-    "  retain_days INTEGER NOT NULL DEFAULT 0,"
+    "  retain_days INTEGER NOT NULL DEFAULT 14,"
     "  mask TEXT NOT NULL DEFAULT '',"
-    "  zones TEXT NOT NULL DEFAULT ''"
+    "  zones TEXT NOT NULL DEFAULT '',"
+    "  min_score REAL NOT NULL DEFAULT 0.5,"
+    "  objects TEXT NOT NULL DEFAULT "
+    "'" KNVR_DEFAULT_OBJECTS "',"
+    "  snapshot_days INTEGER NOT NULL DEFAULT 30,"
+    "  threshold REAL NOT NULL DEFAULT 0.7"
     ");";
 
 /* Added after the first release, so it has to reach databases that
@@ -79,7 +85,16 @@ static const char SCHEMA[] =
 static bool migrate(sqlite3 *db)
 {
     return knvr_sqlite_add_column(db, "camera", "zones",
-                                  "TEXT NOT NULL DEFAULT ''");
+                                  "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "camera", "min_score",
+                                  "REAL NOT NULL DEFAULT 0.5") &&
+           knvr_sqlite_add_column(db, "camera", "objects",
+                                  "TEXT NOT NULL DEFAULT '"
+                                  KNVR_DEFAULT_OBJECTS "'") &&
+           knvr_sqlite_add_column(db, "camera", "snapshot_days",
+                                  "INTEGER NOT NULL DEFAULT 30") &&
+           knvr_sqlite_add_column(db, "camera", "threshold",
+                                  "REAL NOT NULL DEFAULT 0.7");
 }
 
 bool knvr_config_open(knvr_config **out, const char *path)
@@ -180,11 +195,14 @@ bool knvr_config_add(knvr_config *config, const char *name)
                     "'-' or '_'");
     }
     if (sqlite3_prepare_v2(config->db,
-                           "INSERT INTO camera (name) VALUES (?1);", -1,
+                           "INSERT INTO camera (name, retain_days) VALUES (?1, ?2);", -1,
                            &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot add");
     }
     (void)sqlite3_bind_text(statement, 1, name, -1, SQLITE_TRANSIENT);
+    /* Explicit rather than left to the column default: a store created
+     * before the default changed still carries the old one in its DDL. */
+    (void)sqlite3_bind_int(statement, 2, KNVR_DEFAULT_RETAIN_DAYS);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status == SQLITE_CONSTRAINT) {
@@ -222,6 +240,7 @@ static void read_row(sqlite3_stmt *statement, knvr_camera *out)
     const unsigned char *name = sqlite3_column_text(statement, 0);
     const unsigned char *mask = sqlite3_column_text(statement, 7);
     const unsigned char *zones = sqlite3_column_text(statement, 8);
+    const unsigned char *objects = sqlite3_column_text(statement, 10);
 
     (void)memset(out, 0, sizeof(*out));
     (void)snprintf(out->name, sizeof(out->name), "%s",
@@ -236,11 +255,16 @@ static void read_row(sqlite3_stmt *statement, knvr_camera *out)
                    mask != NULL ? (const char *)mask : "");
     (void)snprintf(out->zones, sizeof(out->zones), "%s",
                    zones != NULL ? (const char *)zones : "");
+    out->min_score = sqlite3_column_double(statement, 9);
+    (void)snprintf(out->objects, sizeof(out->objects), "%s",
+                   objects != NULL ? (const char *)objects : "");
+    out->snapshot_days = sqlite3_column_int(statement, 11);
+    out->threshold = sqlite3_column_double(statement, 12);
 }
 
 static const char SELECT_COLUMNS[] =
     "SELECT name, record, detect, motion, audio, sound_events, retain_days, "
-    "mask, zones FROM camera";
+    "mask, zones, min_score, objects, snapshot_days, threshold FROM camera";
 
 bool knvr_config_get(
     const knvr_config *config, const char *name, knvr_camera *out)
@@ -280,7 +304,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
             config->db,
             "UPDATE camera SET record = ?2, detect = ?3, motion = ?4, "
             "audio = ?5, sound_events = ?6, retain_days = ?7, mask = ?8, "
-            "zones = ?9 WHERE name = ?1;",
+            "zones = ?9, min_score = ?10, objects = ?11, "
+            "snapshot_days = ?12, threshold = ?13 WHERE name = ?1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot write");
     }
@@ -294,6 +319,11 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
     (void)sqlite3_bind_text(statement, 8, camera->mask, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 9, camera->zones, -1,
                             SQLITE_TRANSIENT);
+    (void)sqlite3_bind_double(statement, 10, camera->min_score);
+    (void)sqlite3_bind_text(statement, 11, camera->objects, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int(statement, 12, camera->snapshot_days);
+    (void)sqlite3_bind_double(statement, 13, camera->threshold);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -503,8 +533,100 @@ bool knvr_camera_set(
         (void)snprintf(camera->zones, sizeof(camera->zones), "%s", value);
         return true;
     }
+    if (strcmp(key, "min_score") == 0) {
+        char *end = NULL;
+        double score = strtod(value, &end);
+
+        if (end == value || *end != '\0' || !(score >= 0.0) ||
+            score > 1.0) {
+            if (reason != NULL) {
+                *reason = "min_score is 0 to 1";
+            }
+            return false;
+        }
+        camera->min_score = score;
+        return true;
+    }
+    if (strcmp(key, "threshold") == 0) {
+        char *end = NULL;
+        double score = strtod(value, &end);
+
+        if (end == value || *end != '\0' || !(score >= 0.0) ||
+            score > 1.0) {
+            if (reason != NULL) {
+                *reason = "threshold is 0 to 1";
+            }
+            return false;
+        }
+        camera->threshold = score;
+        return true;
+    }
+    if (strcmp(key, "objects") == 0) {
+        char copy[sizeof(camera->objects)];
+        char *save = NULL;
+
+        if (strlen(value) >= sizeof(camera->objects)) {
+            if (reason != NULL) {
+                *reason = "that object list is too long";
+            }
+            return false;
+        }
+        (void)snprintf(copy, sizeof(copy), "%s", value);
+        for (char *label = strtok_r(copy, ",", &save); label != NULL;
+             label = strtok_r(NULL, ",", &save)) {
+            if (kod_class_from_name(label) < 0) {
+                if (reason != NULL) {
+                    *reason = "objects are detector labels such as "
+                              "person,dog,car";
+                }
+                return false;
+            }
+        }
+        (void)snprintf(camera->objects, sizeof(camera->objects), "%s", value);
+        return true;
+    }
+    if (strcmp(key, "snapshot_days") == 0) {
+        char *end = NULL;
+        long days = strtol(value, &end, 10);
+
+        if (end == value || *end != '\0' || days < 0 || days > 3650) {
+            if (reason != NULL) {
+                *reason = "snapshot_days is 0 (no limit) to 3650";
+            }
+            return false;
+        }
+        camera->snapshot_days = (int)days;
+        return true;
+    }
     if (reason != NULL) {
         *reason = "unknown setting";
+    }
+    return false;
+}
+
+bool knvr_camera_keeps(const knvr_camera *camera, const char *label)
+{
+    const char *at;
+    size_t length;
+
+    if (camera == NULL || label == NULL) {
+        return false;
+    }
+    if (camera->objects[0] == '\0') {
+        return true;
+    }
+    length = strlen(label);
+    for (at = camera->objects; *at != '\0';) {
+        const char *comma = strchr(at, ',');
+        const size_t span = comma != NULL ? (size_t)(comma - at) : strlen(at);
+
+        if (span == length && strncmp(at, label, length) == 0) {
+            return true;
+        }
+        if (comma == NULL) {
+            break;
+        }
+        at = comma + 1;
     }
     return false;
 }

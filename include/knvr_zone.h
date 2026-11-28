@@ -26,6 +26,9 @@
  *   preclusive=yes  activity here SUPPRESSES the event instead of raising
  *                   it - ZoneMinder's term and its semantics
  *   loiter=30       seconds before dwelling here is itself interesting
+ *   required=yes    Frigate's required_zones: once any zone on a camera
+ *                   is required, motion outside every required zone does
+ *                   not open or extend an event
  */
 
 #include "knvr_detect.h"
@@ -47,6 +50,7 @@ typedef struct knvr_zone {
     int inertia;         /* consecutive frames inside; default 1 */
     bool preclusive;     /* suppresses rather than raises */
     int loiter_seconds;  /* 0 disables */
+    bool required;       /* events need activity here */
     size_t cells;        /* painted cells, so `zones` can report coverage */
 } knvr_zone;
 
@@ -112,6 +116,10 @@ void knvr_zones_forget(knvr_zones *zones, int64_t track_id);
  */
 bool knvr_zone_is_preclusive(const knvr_zones *zones, uint8_t region);
 
+/* Required zones: whether the map has any, and whether `region` is one. */
+bool knvr_zones_any_required(const knvr_zones *zones);
+bool knvr_zone_is_required(const knvr_zones *zones, uint8_t region);
+
 /* ------------------------------- authoring ------------------------------ */
 
 /*
@@ -129,6 +137,32 @@ bool knvr_zones_define(
     const char *path, const char *name, int width, int height,
     int inertia, bool preclusive, int loiter_seconds, uint8_t *region,
     const char **reason);
+
+/* Mark an existing zone required or not, and save. */
+bool knvr_zones_set_required(const char *path, const char *name,
+                             bool required, const char **reason);
+
+/*
+ * Parse "x1,y1,x2,y2,..." - Frigate's normalised polygon notation, each
+ * value 0..1 - into `xy`.  At least three points.  Returns the number of
+ * points, or 0 when the text is not a polygon.
+ */
+size_t knvr_polygon_parse(const char *text, float *xy, size_t max_points);
+
+/*
+ * Paint a normalised polygon into `region` of the kilix-mask file at
+ * `path`: every cell whose centre falls inside it.  With `create` set a
+ * missing file is made at width x height (cell size 1 for a motion mask,
+ * so it matches the detector's frame exactly).  Returns the cells
+ * painted through `painted`.
+ */
+bool knvr_mask_paint_polygon(const char *path, uint8_t region,
+                             const float *xy, size_t points, bool create,
+                             int width, int height, int cell,
+                             size_t *painted, const char **reason);
+
+/* The region id a named zone was given, or 0. */
+uint8_t knvr_zones_region_named(const char *path, const char *name);
 
 /* Remove a named zone and everything painted with it. */
 bool knvr_zones_undefine(

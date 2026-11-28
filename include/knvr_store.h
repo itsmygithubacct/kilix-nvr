@@ -287,6 +287,33 @@ bool knvr_store_prune_size(
     knvr_store *store, uint64_t limit_bytes, bool dry_run,
     knvr_prune_result *result);
 
+/* ------------------------------- snapshots ------------------------------ */
+
+/* One event's best picture: the frame of its highest-scoring kept
+ * detection, with the boxes drawn on, as a PNG. */
+typedef struct knvr_snapshot {
+    int64_t event;
+    char camera[64];
+    int64_t at;
+    char label[KNVR_STORE_LABEL_MAX];
+    double score;
+    char zone[KNVR_STORE_LABEL_MAX];
+    char path[4096];
+} knvr_snapshot;
+
+/* Insert or replace the event's snapshot. */
+bool knvr_store_put_snapshot(knvr_store *store, const knvr_snapshot *shot);
+
+/* Newest first; `camera` "" for all, `event` 0 for all. */
+bool knvr_store_snapshots(
+    const knvr_store *store, const char *camera, int64_t event,
+    knvr_snapshot *out, size_t capacity, size_t *count);
+
+/* Delete one camera's snapshots older than `days`; 0 keeps them all. */
+bool knvr_store_prune_snapshots(
+    knvr_store *store, const char *camera, int days, int64_t now,
+    bool dry_run, knvr_prune_result *result);
+
 #ifdef __cplusplus
 }
 #endif

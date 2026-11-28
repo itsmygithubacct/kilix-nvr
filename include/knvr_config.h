@@ -63,9 +63,9 @@ typedef struct knvr_camera {
     bool audio;          /* record sound alongside video */
     bool sound_events;   /* and run the sound-event detector */
 
-    /* Days to keep this camera's footage.  0 means the global size cap is
-     * the only limit, which is a choice rather than an oversight: a camera
-     * whose retention nobody set should not quietly delete evidence. */
+    /* Days to keep this camera's footage.  New cameras get
+     * KNVR_DEFAULT_RETAIN_DAYS; 0 means the global size cap is the only
+     * limit, which an operator has to ask for. */
     int retain_days;
 
     /* Mask painted with kilix-mask, or empty for none.  Relative to the
@@ -80,7 +80,36 @@ typedef struct knvr_camera {
      * impossible to express at once.
      */
     char zones[KNVR_NAME_MAX * 2];
+
+    /* Detections below this score are discarded before tracking.  The
+     * detector itself reports from 0.25 so a weak first sighting can
+     * still start a track; this is the camera's own bar. */
+    double min_score;
+
+    /* Frigate's threshold: a tracked object counts - is stored, pictured
+     * and shown - only once its best score reaches this.  min_score lets
+     * a weak first sighting start a track; this keeps a weak track from
+     * ever becoming an event's subject. */
+    double threshold;
+
+    /* Comma-separated labels this camera keeps, e.g. "person,dog".
+     * Empty keeps everything the detector reports. */
+    char objects[192];
+
+    /* Days to keep the per-event snapshot, independent of the clip:
+     * a picture of who came to the door outlives the minute of video. */
+    int snapshot_days;
 } knvr_camera;
+
+/* What a camera gets when it is added and nobody has said otherwise. */
+#define KNVR_DEFAULT_RETAIN_DAYS 14
+#define KNVR_DEFAULT_SNAPSHOT_DAYS 30
+#define KNVR_DEFAULT_MIN_SCORE 0.5
+#define KNVR_DEFAULT_THRESHOLD 0.7
+#define KNVR_DEFAULT_OBJECTS "person,bird,cat,dog,horse,sheep,cow,bear"
+
+/* True when `label` passes the camera's object list. */
+bool knvr_camera_keeps(const knvr_camera *camera, const char *label);
 
 typedef struct knvr_config knvr_config;
 

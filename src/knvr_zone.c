@@ -122,6 +122,8 @@ bool knvr_zones_load(
                                      "preclusive");
         zone->loiter_seconds = attr_int(zones->mask, (uint8_t)region,
                                         "loiter", 0);
+        zone->required = attr_bool(zones->mask, (uint8_t)region,
+                                   "required");
         zone->cells = counts[region];
     }
     *out = zones;
@@ -302,6 +304,32 @@ bool knvr_zone_is_preclusive(const knvr_zones *zones, uint8_t region)
     return false;
 }
 
+bool knvr_zones_any_required(const knvr_zones *zones)
+{
+    if (zones == NULL) {
+        return false;
+    }
+    for (size_t i = 0u; i < zones->count; i++) {
+        if (zones->list[i].required && zones->list[i].cells > 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool knvr_zone_is_required(const knvr_zones *zones, uint8_t region)
+{
+    if (zones == NULL || region == 0u) {
+        return false;
+    }
+    for (size_t i = 0u; i < zones->count; i++) {
+        if (zones->list[i].region == region) {
+            return zones->list[i].required;
+        }
+    }
+    return false;
+}
+
 /* ------------------------------- authoring ------------------------------ */
 
 static bool save_attrs(kmask *mask, uint8_t region, int inertia,
@@ -322,7 +350,8 @@ static bool save_attrs(kmask *mask, uint8_t region, int inertia,
         return false;
     }
     (void)snprintf(number, sizeof(number), "%d", loiter_seconds);
-    return kmask_region_set_attr(mask, region, "loiter", number);
+    return kmask_region_set_attr(mask, region, "loiter", number) &&
+           kmask_region_set_attr(mask, region, "required", "no");
 }
 
 bool knvr_zones_define(
@@ -464,4 +493,159 @@ bool knvr_zones_undefine(const char *path, const char *name,
         *reason = "cannot write the zone map";
     }
     return saved;
+}
+
+uint8_t knvr_zones_region_named(const char *path, const char *name)
+{
+    kmask *mask = NULL;
+    uint8_t found = 0u;
+
+    if (path == NULL || name == NULL || !kmask_load(&mask, path)) {
+        return 0u;
+    }
+    for (unsigned region = 1u; region <= KMASK_REGION_MAX; region++) {
+        const char *existing = kmask_region_name(mask, (uint8_t)region);
+
+        if (existing != NULL && strcmp(existing, name) == 0) {
+            found = (uint8_t)region;
+            break;
+        }
+    }
+    kmask_free(mask);
+    return found;
+}
+
+bool knvr_zones_set_required(const char *path, const char *name,
+                             bool required, const char **reason)
+{
+    kmask *mask = NULL;
+    const uint8_t region = knvr_zones_region_named(path, name);
+    bool saved;
+
+    if (reason != NULL) {
+        *reason = NULL;
+    }
+    if (region == 0u || !kmask_load(&mask, path)) {
+        if (reason != NULL) {
+            *reason = "no zone with that name";
+        }
+        return false;
+    }
+    saved = kmask_region_set_attr(mask, region, "required",
+                                  required ? "yes" : "no") &&
+            kmask_save(mask, path);
+    kmask_free(mask);
+    if (!saved && reason != NULL) {
+        *reason = "cannot write the zone map";
+    }
+    return saved;
+}
+
+size_t knvr_polygon_parse(const char *text, float *xy, size_t max_points)
+{
+    size_t values = 0u;
+    const char *at = text;
+
+    if (text == NULL || xy == NULL || max_points < 3u) {
+        return 0u;
+    }
+    while (*at != '\0') {
+        char *end = NULL;
+        const double value = strtod(at, &end);
+
+        if (end == at || !(value >= 0.0) || value > 1.0 ||
+            values == max_points * 2u) {
+            return 0u;
+        }
+        xy[values++] = (float)value;
+        at = end;
+        while (*at == ' ') {
+            at++;
+        }
+        if (*at == ',') {
+            at++;
+        } else if (*at != '\0') {
+            return 0u;
+        }
+    }
+    if (values % 2u != 0u || values < 6u) {
+        return 0u;
+    }
+    return values / 2u;
+}
+
+static bool inside(const float *xy, size_t points, float x, float y)
+{
+    bool in = false;
+
+    for (size_t i = 0u, j = points - 1u; i < points; j = i++) {
+        const float xi = xy[i * 2u], yi = xy[i * 2u + 1u];
+        const float xj = xy[j * 2u], yj = xy[j * 2u + 1u];
+
+        if ((yi > y) != (yj > y) &&
+            x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            in = !in;
+        }
+    }
+    return in;
+}
+
+bool knvr_mask_paint_polygon(const char *path, uint8_t region,
+                             const float *xy, size_t points, bool create,
+                             int width, int height, int cell,
+                             size_t *painted, const char **reason)
+{
+    kmask *mask = NULL;
+    size_t count = 0u;
+    bool saved;
+
+    if (reason != NULL) {
+        *reason = NULL;
+    }
+    if (painted != NULL) {
+        *painted = 0u;
+    }
+    if (path == NULL || xy == NULL || points < 3u || region == 0u) {
+        return false;
+    }
+    if (!kmask_load(&mask, path)) {
+        if (!create || width <= 0 || height <= 0 ||
+            !kmask_create(&mask, width, height, cell > 0 ? cell : 1)) {
+            if (reason != NULL) {
+                *reason = "no map to paint into";
+            }
+            return false;
+        }
+    }
+    {
+        const int grid_w = kmask_grid_width(mask);
+        const int grid_h = kmask_grid_height(mask);
+        const float source_w = (float)kmask_source_width(mask);
+        const float source_h = (float)kmask_source_height(mask);
+        const float step = (float)kmask_cell(mask);
+
+        for (int cy = 0; cy < grid_h; cy++) {
+            for (int cx = 0; cx < grid_w; cx++) {
+                const float x = ((float)cx + 0.5f) * step / source_w;
+                const float y = ((float)cy + 0.5f) * step / source_h;
+
+                if (inside(xy, points, x, y)) {
+                    kmask_set(mask, cx, cy, region);
+                    count++;
+                }
+            }
+        }
+    }
+    saved = kmask_save(mask, path);
+    kmask_free(mask);
+    if (!saved) {
+        if (reason != NULL) {
+            *reason = "cannot write the map";
+        }
+        return false;
+    }
+    if (painted != NULL) {
+        *painted = count;
+    }
+    return true;
 }
