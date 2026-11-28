@@ -35,7 +35,7 @@ int display_frame(const unsigned char *pixels, int w, int h)
 {
     return kittyts_present(&session, pixels, w, h);
 }
-/* 1 = click, 2 = scroll, 3 = key. */
+/* 1 = click, 2 = scroll, 3 = key, 4 = context menu. */
 int display_input(int *x, int *y, int *value)
 {
     struct pollfd fd = {STDIN_FILENO, POLLIN, 0};
@@ -47,6 +47,7 @@ int display_input(int *x, int *y, int *value)
             *x = m.x - kittyts_origin_x(&session);
             *y = m.y - kittyts_origin_y(&session);
             if (m.wheel_y) { *value = m.wheel_y; return 2; }
+            if (m.action == KITTYIN_MOUSE_PRESS && m.button == 3) return 4;
             if (m.action == KITTYIN_MOUSE_PRESS && m.button == 1) return 1;
         }
         if (event.kind == KITTYIN_EVENT_KEY &&

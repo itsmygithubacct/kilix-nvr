@@ -37,6 +37,8 @@ def main():
         ("apply", "Reload the active shared recorder; briefly interrupts capture"),
     ):
         sub = subs.add_parser(action, help=helptext)
+        if action == "tui":
+            sub.add_argument("name", nargs="?", help="Open options for this camera")
         if action == "list":
             sub.add_argument("--json", action="store_true")
     for action, helptext in (
@@ -76,7 +78,7 @@ def main():
     if action in ("tui", "gui"):
         from manage_ui import interface
 
-        return interface(mgr, action)
+        return interface(mgr, action, getattr(args, "name", None))
     if action == "list":
         rows = mgr.list()
         if getattr(args, "json", False):

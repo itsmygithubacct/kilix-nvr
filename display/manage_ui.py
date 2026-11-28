@@ -1,6 +1,8 @@
 """Interactive front ends for the recorder's camera manager."""
 
 import os
+from pathlib import Path
+import tempfile
 import shutil
 import socket
 import subprocess
@@ -105,9 +107,68 @@ class Terminal:
             else:
                 values[key] = self.entry(name, title, initial=values[key])
 
-    def run(self, mgr):
+    def camera_menu(self, mgr, name):
+        editor = Path(__file__).resolve().with_name("kilix-mask")
+        while True:
+            rows = mgr.list()
+            if name not in rows:
+                self.notice(name, "This camera is not managed by this Kilix recorder.")
+                return
+            options = actions(rows[name])
+            if rows[name]["policy"]:
+                options = ["Paint motion mask", *options, "List zones", "Add zone",
+                           "Paint zones", "Remove zone", "Apply changes"]
+            try:
+                action = self.choose(name, "Choose a camera option. Esc returns to the wall.",
+                                     [(label, "") for label in options])
+            except Cancel:
+                return
+            try:
+                if action == "Paint motion mask":
+                    with tempfile.TemporaryDirectory() as temp:
+                        frame = Path(temp) / "frame.ppm"
+                        info = mgr.native("mask-frame", name, frame).splitlines()
+                        directory = Path(info[0])
+                        filename = info[1] if len(info) > 1 else name + ".png"
+                        if Path(filename).name != filename:
+                            raise Problem("The configured mask must be a filename in the mask directory.")
+                        target = directory / filename
+                        with tempfile.TemporaryDirectory(dir=directory) as staging:
+                            draft = Path(staging) / "mask.png"
+                            if target.exists():
+                                shutil.copyfile(target, draft)
+                            before = draft.read_bytes() if draft.exists() else None
+                            subprocess.run([editor, "--image", frame, draft], check=True)
+                            if draft.exists() and draft.read_bytes() != before:
+                                os.replace(draft, target)
+                                self.notice(name, mgr.configure(name, ["mask=" + filename]))
+                elif action == "List zones":
+                    self.notice(name, mgr.native("zones", name))
+                elif action in ("Add zone", "Remove zone"):
+                    zone = self.entry(name, "Zone name")
+                    if action == "Remove zone":
+                        self.confirm(name, f"Remove zone {zone}?")
+                        self.notice(name, mgr.native("zone", "remove", name, zone))
+                    else:
+                        settings = self.entry(name, "Optional: inertia=N preclusive=yes loiter=S")
+                        self.notice(name, mgr.native("zone", "add", name, zone, *settings.split()))
+                elif action == "Paint zones":
+                    env = dict(os.environ, PATH=str(editor.parent) + os.pathsep + os.environ["PATH"])
+                    subprocess.run([mgr.binary, "zone", "paint", name], env=env, check=True)
+                else:
+                    perform(mgr, self, "Apply" if action == "Apply changes" else action, name, rows)
+                    if action == "Remove":
+                        return
+            except Cancel:
+                continue
+            except (Problem, OSError, subprocess.SubprocessError) as exc:
+                self.notice(name, str(exc))
+
+    def run(self, mgr, name=None):
         if not shutil.which("whiptail"):
             raise Problem("Install whiptail or use the camera CLI.")
+        if name:
+            return self.camera_menu(mgr, name)
         while True:
             rows = mgr.list()
             try:
@@ -360,11 +421,11 @@ class Graphical:
             self.box.showerror("Camera manager", str(exc), parent=self.root)
 
 
-def interface(mgr, mode):
+def interface(mgr, mode, name=None):
     if mode == "tui":
         if not sys.stdin.isatty():
             raise Problem("The terminal manager needs a terminal. For SSH, use ssh -t.")
-        Terminal().run(mgr)
+        Terminal().run(mgr, name)
     else:
         try:
             from tkinter import TclError

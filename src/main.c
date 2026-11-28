@@ -474,6 +474,7 @@ static int command_play(int argc, char **argv);
 static int command_clip(int argc, char **argv);
 static int command_reanalyze(int argc, char **argv);
 static int command_objects(int argc, char **argv);
+static bool grab_frame(const char *, const char *, int *, int *);
 static int command_zones(knvr_config *config, int argc, char **argv);
 static int command_zone(knvr_config *config, int argc, char **argv);
 
@@ -539,6 +540,17 @@ int main(int argc, char **argv)
         status = command_add(config, argc - 2, argv + 2);
     } else if (strcmp(command, "set") == 0) {
         status = command_set(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "mask-frame") == 0 && argc == 4) {
+        knvr_camera camera;
+        int width, height;
+        char directory[KNVR_PATH_MAX];
+        status = 1;
+        if (knvr_config_get(config, argv[2], &camera) &&
+            knvr_paths_subdir(directory, sizeof(directory), "masks") &&
+            grab_frame(argv[2], argv[3], &width, &height)) {
+            (void)printf("%s\n%s\n", directory, camera.mask);
+            status = 0;
+        }
     } else if (strcmp(command, "cameras") == 0) {
         status = command_cameras(config, argc == 3 && strcmp(argv[2], "--settings") == 0);
     } else if (strcmp(command, "watch") == 0) {

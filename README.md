@@ -248,3 +248,10 @@ by camera. Cameras with the newest activity appear first. Each collapsed
 group shows its latest clip plus any others from the last 15 minutes. Click
 the camera name beside the triangle to expand or collapse the group. Click
 a thumbnail or timestamp to open camera history at that detection.
+
+Right-click a live camera tile to open its recorder options. Choose **Paint
+motion mask** to draw over a fresh frame. Paint region **1** over areas the
+motion detector should ignore, press **s** to save, then **q** to return.
+Choose **Apply changes** when ready to reload the shared recorder. **Paint
+zones** edits the separate named detection regions. From a Kilix terminal,
+the same menu is available with `kilix nvr camera tui NAME`.

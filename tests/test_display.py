@@ -144,6 +144,11 @@ class DisplayTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             self.assertEqual(frame.getpixel((545, 60))[:3], (255, 0, 0))
+            box, name = wall.camera_tiles[0]
+            wall.input(4, box[0] + 2, box[1] + 2, 0)
+            self.assertEqual(wall.menu_camera, name)
+            self.assertTrue(wall.manager_requested)
+            self.assertIsNone(wall.camera)
             self.assertGreater(wall.panel_boundary, 460 * 0.6)
             wall.clips *= 30
             wall.recordings *= 30

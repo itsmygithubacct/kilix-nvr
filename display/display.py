@@ -318,6 +318,8 @@ class Wall:
         self.scrubber = None
         self.clip_page = self.record_page = 1
         self.expanded_cameras = set()
+        self.camera_tiles = []
+        self.menu_camera = None
         self.manager_requested = False
         self.focus_panel = "clips"
         self.thumbnails = OrderedDict()
@@ -485,6 +487,13 @@ class Wall:
         self.manager_requested = True
 
     def input(self, kind, x, y, value):
+        if kind == 4:
+            for (left, top, right, bottom), camera in self.camera_tiles:
+                if left <= x < right and top <= y < bottom:
+                    self.menu_camera = camera
+                    self.request_manager()
+                    break
+            return True
         if kind == 3 and value in (ord("m"), ord("M")):
             self.request_manager()
             return True
@@ -542,6 +551,7 @@ class Wall:
         split = self.split = int(w * 0.60)
         ink, muted, accent = "#edf4f3", "#a4b4bd", "#8fe3bc"
         self.targets = []
+        self.camera_tiles = []
         self.scrubber = None
 
         def text(x, y, s, color=ink):
@@ -563,6 +573,7 @@ class Wall:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line + pad), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
+            self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 3), self.camera))
             if self.player.frame:
                 picture(self.player.frame, (pad, line * 2, split - pad, h - line * 3))
             text(pad, h - line * 3, self.player.status, muted)
@@ -599,6 +610,7 @@ class Wall:
                 x = pad + (i % cols) * tw
                 y = line + pad + (i // cols) * th
                 box = (x, y, x + tw - pad, y + th - pad)
+                self.camera_tiles.append((box, name))
                 self.targets.append((box, self.open, (name, time.time())))
                 frame = self.results.get(("frame", name))
                 failed = ("frame", name) in self.errors or self.frigate.get(
@@ -718,13 +730,15 @@ def run(sources):
             if wall.manager_requested:
                 wall.manager_requested = False
                 binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
-                if not sources.host and os.environ.get("DISPLAY"):
+                menu_camera, wall.menu_camera = wall.menu_camera, None
+                if not menu_camera and not sources.host and os.environ.get("DISPLAY"):
                     if editor is None or editor.poll() is not None:
                         editor = subprocess.Popen([binary, "camera", "gui"])
                 else:
                     # Give the manager a real terminal, including over SSH.
                     t.display_stop()
                     try:
+                        args = ["camera", "tui"] + ([menu_camera] if menu_camera else [])
                         cmd = (
                             [
                                 "ssh",
@@ -732,10 +746,10 @@ def run(sources):
                                 "-oBatchMode=yes",
                                 "--",
                                 sources.host,
-                                "kilix nvr camera tui",
+                                shlex.join(["kilix", "nvr", *args]),
                             ]
                             if sources.host
-                            else [binary, "camera", "tui"]
+                            else [binary, *args]
                         )
                         subprocess.run(cmd, check=False)
                     finally:

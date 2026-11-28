@@ -96,7 +96,12 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
-all: $(COMMAND) $(DISPLAY_OUTPUT)
+MASK_EDITOR := $(DISPLAY_DIR)/kilix-mask
+all: $(COMMAND) $(DISPLAY_OUTPUT) $(MASK_EDITOR)
+
+$(MASK_EDITOR): $(MASK)/Makefile $(wildcard $(MASK)/src/* $(MASK)/include/*)
+	$(MAKE) -C $(MASK) BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor) $(abspath $(BUILD_DIR)/mask-editor/kilix-mask)
+	$(INSTALL) -D -m 755 $(BUILD_DIR)/mask-editor/kilix-mask $@
 
 $(DISPLAY_DIR)/%.py: display/%.py
 	mkdir -p $(@D)
@@ -183,6 +188,7 @@ INSTALL_TOOLS := $(KSD)/tools/kilix-listen-classify \
 
 install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
+	$(INSTALL) -m 755 $(MASK_EDITOR) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
