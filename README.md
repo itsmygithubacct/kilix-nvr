@@ -285,3 +285,8 @@ Camera recordings, they step between recording files.
 **Human & animal detections** lists retained labeled clips across watched
 cameras, newest first. Each row shows the detection time, camera, and label.
 Click a row to play it or scroll this section to browse older detections.
+
+Drag the vertical divider to resize Live cameras. Drag either horizontal
+divider on the right to resize Motion clips, Human & animal detections, or
+Camera recordings. Each grip is centered on its divider. Releasing the
+mouse saves the proportions beside the display configuration.

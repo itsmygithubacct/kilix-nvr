@@ -370,7 +370,19 @@ ANIMATE_LABELS = frozenset("""
 
 
 class Wall:
-    def __init__(self, sources):
+    def __init__(self, sources, layout_path=None):
+        self.layout_path = layout_path
+        self.layout = [0.60, 0.50, 0.75]
+        self.drag_divider = None
+        if layout_path:
+            try:
+                saved = json.loads(layout_path.read_text())
+                if (isinstance(saved, list) and len(saved) == 3
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in saved)
+                        and 0 < saved[0] < 1 and 0 < saved[1] < saved[2] < 1):
+                    self.layout = saved
+            except (ValueError, OSError):
+                pass
         self.sources = sources
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=12)
         self.jobs, self.results, self.next, self.errors = {}, {}, {}, {}
@@ -447,7 +459,8 @@ class Wall:
         for name in self.names:
             if not self.camera:
                 self.update(
-                    ("frame", name), 1, src.snapshot, name, name in self.frigate
+                    ("frame", name), 1, src.snapshot, name,
+                    name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
                 )
             if name in self.frigate:
                 data.extend(self.update(("motion", name), 60, src.motion, name) or [])
@@ -654,7 +667,51 @@ class Wall:
     def request_manager(self):
         self.manager_requested = True
 
+    def save_layout(self):
+        if self.layout_path is None:
+            return
+        path = self.layout_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+            try:
+                json.dump(self.layout, f)
+                f.flush()
+                os.replace(f.name, path)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+
+    def resize_panels(self, x, y):
+        w, h = self.wall_size
+        if self.drag_divider == 0:
+            self.layout[0] = min(max(x, self.min_width), w - self.min_width) / w
+        elif self.drag_divider == 1:
+            self.layout[1] = min(max(y, self.min_height), self.record_boundary - self.min_height) / h
+        else:
+            self.layout[2] = min(max(y, self.panel_boundary + self.min_height), h - self.min_height) / h
+
     def input(self, kind, x, y, value):
+        if self.drag_divider is not None:
+            if kind in (5, 6):
+                self.resize_panels(x, y)
+            if kind == 6:
+                self.drag_divider = None
+                try:
+                    self.save_layout()
+                except OSError as exc:
+                    self.message("Could not save panel sizes: " + str(exc))
+            return True
+        if kind in (5, 6):
+            return True
+        if kind == 1 and not self.context:
+            if abs(x - self.split) <= self.grip_radius:
+                self.drag_divider = 0
+            elif x > self.split:
+                for index, edge in enumerate((self.panel_boundary, self.record_boundary), 1):
+                    if abs(y - edge) <= self.grip_radius:
+                        self.drag_divider = index
+                        break
+            if self.drag_divider is not None:
+                return True
         if kind == 4:
             self.context = None
             self.context_targets = []
@@ -732,7 +789,11 @@ class Wall:
         unit = font.size
         line = unit + 12
         pad = max(6, unit // 2)
-        split = self.split = int(w * 0.60)
+        self.wall_size = (w, h)
+        self.grip_radius = max(3, unit // 5)
+        self.min_width = min(w // 3, max(150, 13 * unit))
+        self.min_height = min(h // 3, 2 * line + 2 * pad)
+        split = self.split = max(self.min_width, min(w - self.min_width, round(w * self.layout[0])))
         ink, muted, accent = "#edf4f3", "#a4b4bd", "#8fe3bc"
         self.targets = []
         self.camera_tiles = []
@@ -837,9 +898,8 @@ class Wall:
                 self.targets.append((box, self.open, (name, time.time())))
                 frame = self.results.get(("frame", name))
                 self.media_targets.append((box, name, ("snapshot", frame)))
-                failed = ("frame", name) in self.errors or self.frigate.get(
-                    name, 1
-                ) == 0
+                failed = ("frame", name) in self.errors or (
+                    name not in self.local and self.frigate.get(name, 1) == 0)
                 text(
                     x,
                     y,
@@ -864,8 +924,10 @@ class Wall:
             self.clips, group_sizes = grouped_clips(
                 self.clips, self.expanded_cameras, time.time(), self.show_recents
             )
-        boundary = self.panel_boundary = int(h * 0.50)
-        record_top = self.record_boundary = int(h * 0.75)
+        boundary = self.panel_boundary = min(h - 2 * self.min_height,
+                                             max(self.min_height, round(h * self.layout[1])))
+        record_top = self.record_boundary = min(h - self.min_height,
+                                                max(boundary + self.min_height, round(h * self.layout[2])))
         self.subject_page = max(0, (record_top - boundary - line - pad) // line)
         self.subject_offset = max(0, min(self.subject_offset, len(self.subjects) - self.subject_page))
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
@@ -988,6 +1050,12 @@ class Wall:
             self.targets.append(
                 ((split, y, w, y + line), self.open_recording, (cam, row))
             )
+        for index, edge in enumerate((split, boundary, record_top)):
+            color = accent if self.drag_divider == index else "#81969e"
+            center = (split + w) // 2
+            grip = ((edge, h // 2 - unit, edge, h // 2 + unit) if index == 0
+                    else (center - unit, edge, center + unit, edge))
+            d.line(grip, fill=color, width=max(3, self.grip_radius))
         if self.export_job and self.export_job.done():
             try:
                 self.export_job.result()
@@ -1046,13 +1114,13 @@ class Wall:
         self.export_job = self.pool.submit(copy_media, item, self.export_path, self.sources)
 
 
-def run(sources):
+def run(sources, config_path=CONFIG):
     from PIL import ImageFont
 
     t = C.CDLL(str(HERE / "terminal.so"))
     if t.display_start():
         raise SystemExit("A graphics-capable Kilix terminal is required.")
-    wall = Wall(sources)
+    wall = Wall(sources, config_path.with_name(config_path.name + ".layout.json"))
     w, h, x, y, v = (C.c_int() for _ in range(5))
     editor = None
     try:
@@ -1135,4 +1203,4 @@ if __name__ == "__main__":
             "--config",
             str(args.config.resolve()),
         )
-    run(Sources(json.loads(args.config.read_text()) if args.config.exists() else {}))
+    run(Sources(json.loads(args.config.read_text()) if args.config.exists() else {}), args.config)

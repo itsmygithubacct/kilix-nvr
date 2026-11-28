@@ -179,6 +179,24 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_panel_resize_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "layout.json"
+            wall = display.Wall(Mock(), path)
+            wall.names = wall.events = []
+            wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+            for x, y, new_x, new_y in ((600, 240, 550, 240), (850, 400, 850, 360),
+                                       (850, 600, 850, 640)):
+                wall.input(1, x, y, 0)
+                wall.input(5, new_x, new_y, 0)
+                wall.input(6, new_x, new_y, 0)
+                wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+            self.assertEqual((wall.split, wall.panel_boundary, wall.record_boundary), (550, 360, 640))
+            restored = display.Wall(Mock(), path)
+            self.assertEqual(restored.layout, wall.layout)
+            restored.pool.shutdown()
+            wall.pool.shutdown()
+
     def test_recording_neighbors_stay_in_sequence(self):
         wall = display.Wall(Mock())
         try:
@@ -259,9 +277,9 @@ class DisplayTests(unittest.TestCase):
             self.assertGreater(wall.panel_boundary, wall.record_boundary - wall.panel_boundary)
             self.assertEqual(wall.subjects, src.objects.return_value)
             header = next(box for box, action, _ in wall.targets if action == wall.toggle_recordings)
-            wall.input(1, header[0], header[1], 0)
+            wall.input(1, header[0]+8, header[1]+4, 0)
             wait_for(lambda: (camera, old) in wall.record_rows)
-            wall.input(1, header[0], header[1], 0)
+            wall.input(1, header[0]+8, header[1]+4, 0)
             wait_for(lambda: wall.record_rows == [(camera, None)])
             wall.clips *= 30
             wall.record_rows *= 30
@@ -279,7 +297,7 @@ class DisplayTests(unittest.TestCase):
             wall.draw(800, 460, font)
             self.assertGreater(len(wall.clips), 1)
             header = next(box for box, action, _ in wall.targets if action == wall.toggle_group)
-            wall.input(1, header[0], header[1], 0)
+            wall.input(1, header[0]+8, header[1]+4, 0)
             self.assertIn(camera, wall.expanded_cameras)
             wall.draw(800, 460, font)
             wall.events_offset = 1
@@ -290,7 +308,7 @@ class DisplayTests(unittest.TestCase):
             clip = clicked_box()
             before = wall.clips[:]
 
-            wall.input(1, clip[0] + 1, clip[1] + 1, 0)
+            wall.input(1, clip[0] + 8, clip[1] + 1, 0)
             wait_for(lambda: wall.selected == hit)
             self.assertEqual(wall.history, [hit, old])
             wall.player.play.assert_called_with(hit, 5)
@@ -322,7 +340,7 @@ class DisplayTests(unittest.TestCase):
             wait_for(lambda: bool(wall.recordings))
             wall.draw(800, 460, font)
             recording = next(box for box, action, _ in wall.targets if action == wall.open_recording)
-            wall.input(1, recording[0] + 1, recording[1] + 1, 0)
+            wall.input(1, recording[0] + 8, recording[1] + 1, 0)
             self.assertEqual(wall.selected, old)
             self.assertEqual(wall.camera, camera)
         finally:
