@@ -276,3 +276,8 @@ save there. Live tiles export the displayed frame as JPEG. Playback and
 archive entries export the video file. Motion-only Frigate entries use the
 recording segment covering the detection. The wall reports completion after
 the entire copy is written.
+
+During playback, **Previous** opens the older item and **Next** the newer
+one from the same camera. When playback starts from Motion clips, the buttons
+step between detections, including person detections. When it starts from
+Camera recordings, they step between recording files.

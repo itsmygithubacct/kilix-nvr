@@ -150,6 +150,19 @@ class DisplayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 copy_media(("Kilix", original, ".mkv"), original, source)
 
+    def test_recording_neighbors_stay_in_sequence(self):
+        wall = display.Wall(Mock())
+        try:
+            newest = (20, 30, "Recording", "new", "Kilix")
+            oldest = (0, 10, "Recording", "old", "Kilix")
+            wall.history = [newest, (12, 16, "Motion clip", "clip", "Kilix"), oldest]
+            wall.selected = oldest
+            self.assertEqual(wall.playback_neighbors(), (None, newest))
+            wall.selected = newest
+            self.assertEqual(wall.playback_neighbors(), (oldest, None))
+        finally:
+            wall.pool.shutdown()
+
     def test_camera_groups_and_recent_window(self):
         events = [("b", 2000, "motion"), ("a", 1900, "person"), ("b", 1100, "motion"),
                   ("b", 1099, "person"), ("a", 900, "motion"), ("c", 100, "motion")]
@@ -262,6 +275,16 @@ class DisplayTests(unittest.TestCase):
                 box = next(box for box, action, values in wall.targets if action == control and values == args)
                 wall.input(1, box[0] + 1, box[1] + 1, 0)
                 control.assert_called_with(*args)
+            def click_neighbor(stamp):
+                box = next(box for box, action, args in wall.targets
+                           if action == wall.navigate_playback and args[0][1] == stamp)
+                wall.input(1, box[0]+1, box[1]+1, 0)
+                wait_for(lambda: wall.selected is not None)
+                wall.draw(800, 460, font)
+                self.assertEqual(wall.playing_event[1], stamp)
+            click_neighbor(now - 60)
+            click_neighbor(now - 30)
+            self.assertEqual(clicked_box(), clip)
             wall.input(2, 200, 150, 1)
             self.assertEqual(wall.selected, old)
             wall.input(3, 0, 0, 27)

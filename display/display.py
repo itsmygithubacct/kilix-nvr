@@ -367,6 +367,7 @@ class Wall:
         self.events_offset = 0
         self.motion_camera = None
         self.motion_anchor = None
+        self.playing_event = None
         self.selected = None
         self.targets = []
         self.scrubber = None
@@ -513,8 +514,35 @@ class Wall:
     def open_recording(self, cam, row):
         if cam != self.camera:
             self.open(cam, row[0])
+        self.playing_event = None
         self.anchor = row[0]
         self.select(row)
+
+    def playback_neighbors(self):
+        if self.playing_event is not None:
+            # Distinct detections may share a recording segment.
+            items = (e for e in self.events if e[0] == self.camera)
+            current = self.playing_event
+        else:
+            items = (r for r in self.history if r[2] == self.selected[2])
+            current = self.selected
+        newer = None
+        for item in items:
+            if item == current:
+                return next(items, None), newer
+            newer = item
+        return None, None
+
+    def navigate_playback(self, item):
+        if self.playing_event is not None:
+            self.playing_event = item
+            self.anchor = item[1]
+            self.player.stop()
+            self.selected = None  # tick resolves the footage covering this detection
+        else:
+            self.anchor = item[0]
+            self.select(item)
+            self.align_recording(item)
 
     def select(self, row):
         self.selected = row
@@ -525,9 +553,11 @@ class Wall:
     def open_clip(self, event, visible_row):
         self.motion_anchor = (event, visible_row)
         self.open(event[0], event[1], keep_motion_list=True)
+        self.playing_event = event
 
     def open(self, cam, stamp, keep_motion_list=False):
         self.player.stop()
+        self.playing_event = None
         if cam != self.camera:
             self.history = []
         if not keep_motion_list:
@@ -626,6 +656,7 @@ class Wall:
             except ValueError:
                 idx = 0
             idx = max(0, min(len(self.history) - 1, idx + value))
+            self.playing_event = None
             self.anchor = self.history[idx][0]
             self.select(self.history[idx])
             self.align_recording(self.selected)
@@ -682,7 +713,7 @@ class Wall:
 
         if self.camera:
             text(pad, pad, "‹  Camera wall", accent)
-            self.targets.append(((0, 0, split, line + pad), self.input, (3, 0, 0, 27)))
+            self.targets.append(((0, 0, split, line), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
             self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 4), self.camera))
             if self.selected:
@@ -701,6 +732,19 @@ class Wall:
                     + f"   {int(self.player.position) // 60}:{int(self.player.position) % 60:02d}"
                     + f" / {int(self.player.duration) // 60}:{int(self.player.duration) % 60:02d}",
                 )
+
+                previous, following = self.playback_neighbors()
+                right = split - pad
+                for label, item in (("Next ›", following), ("‹ Previous", previous)):
+                    left = right - int(d.textlength(label, font=font)) - 2 * pad
+                    top = line
+                    d.rectangle((left, top, right - 1, line * 2 - 1),
+                                fill="#253239" if item is not None else "#192227")
+                    text(left + pad, top, label, ink if item is not None else muted)
+                    if item is not None:
+                        self.targets.append(((left, top, right, line * 2),
+                                             self.navigate_playback, (item,)))
+                    right = left - pad
 
                 controls = [
                     ("Replay" if self.player.ended else "Resume" if self.player.paused else "Pause",
