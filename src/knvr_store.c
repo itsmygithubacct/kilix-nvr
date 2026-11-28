@@ -1202,3 +1202,34 @@ bool knvr_store_prune_snapshots(
     sqlite3_finalize(statement);
     return true;
 }
+
+bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
+                                 size_t capacity, size_t *count)
+{
+    knvr_store *mutable_store = (knvr_store *)store;
+    sqlite3_stmt *statement = NULL;
+    size_t found = 0u;
+
+    if (count != NULL) {
+        *count = 0u;
+    }
+    if (store == NULL || out == NULL) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT DISTINCT camera FROM snapshot ORDER BY 1;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_store, "cannot read snapshot cameras");
+    }
+    while (found < capacity && sqlite3_step(statement) == SQLITE_ROW) {
+        const unsigned char *name = sqlite3_column_text(statement, 0);
+
+        (void)snprintf(out[found++], 64, "%s",
+                       name != NULL ? (const char *)name : "");
+    }
+    sqlite3_finalize(statement);
+    if (count != NULL) {
+        *count = found;
+    }
+    return true;
+}

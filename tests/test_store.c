@@ -550,6 +550,53 @@ static bool test_an_older_store_is_migrated(void)
 
 typedef bool (*test_function)(void);
 
+static bool
+test_snapshots_expire_on_their_own_clock(void)
+{
+    knvr_store *store = NULL;
+    knvr_snapshot shot;
+    knvr_snapshot found[4];
+    knvr_prune_result result;
+    char cameras[4][64];
+    size_t count = 0u;
+    FILE *file;
+
+    CHECK(fresh(&store));
+    (void)memset(&shot, 0, sizeof(shot));
+    shot.event = 7;
+    shot.at = 1000;
+    shot.score = 0.8;
+    (void)snprintf(shot.camera, sizeof(shot.camera), "gone");
+    (void)snprintf(shot.label, sizeof(shot.label), "person");
+    (void)snprintf(shot.path, sizeof(shot.path), "build/test-snapshot.png");
+    file = fopen(shot.path, "wb");
+    CHECK(file != NULL);
+    (void)fputs("png", file);
+    (void)fclose(file);
+    CHECK(knvr_store_put_snapshot(store, &shot));
+    shot.score = 0.9;   /* a better look replaces the first */
+    CHECK(knvr_store_put_snapshot(store, &shot));
+    CHECK(knvr_store_snapshots(store, "", 0, found, 4u, &count));
+    CHECK(count == 1u && found[0].score > 0.85);
+    CHECK(knvr_store_snapshot_cameras(store, cameras, 4u, &count));
+    CHECK(count == 1u && strcmp(cameras[0], "gone") == 0);
+
+    CHECK(knvr_store_prune_snapshots(store, "gone", 30, 1000 + 29 * 86400,
+                                     false, &result));
+    CHECK(result.media_removed == 0u);
+    CHECK(knvr_store_prune_snapshots(store, "gone", 30, 1001 + 30 * 86400,
+                                     true, &result));
+    CHECK(result.media_removed == 1u);
+    CHECK(access("build/test-snapshot.png", F_OK) == 0);   /* dry run */
+    CHECK(knvr_store_prune_snapshots(store, "gone", 30, 1001 + 30 * 86400,
+                                     false, &result));
+    CHECK(access("build/test-snapshot.png", F_OK) != 0);
+    CHECK(knvr_store_snapshots(store, "", 0, found, 4u, &count));
+    CHECK(count == 0u);
+    knvr_store_close(store);
+    return true;
+}
+
 typedef struct test_case {
     const char *name;
     test_function function;
@@ -574,7 +621,9 @@ main(void)
         {"zones accumulate", test_zones_accumulate},
         {"detections carry their track",
          test_detections_carry_their_track},
-        {"an older store is migrated", test_an_older_store_is_migrated}
+        {"an older store is migrated", test_an_older_store_is_migrated},
+        {"snapshots expire on their own clock",
+         test_snapshots_expire_on_their_own_clock}
     };
     size_t passed = 0u;
 

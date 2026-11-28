@@ -969,6 +969,33 @@ static int command_prune(knvr_config *config, int argc, char **argv)
             bytes_freed += result.bytes_freed;
         }
     }
+    /* A removed camera has no policy left to say how long its pictures
+     * live, so they get the default rather than forever. */
+    {
+        static char owners[KNVR_CAMERA_MAX * 2][64];
+        size_t owner_count = 0u;
+
+        if (knvr_store_snapshot_cameras(store, owners,
+                                        sizeof(owners) / sizeof(owners[0]),
+                                        &owner_count)) {
+            for (size_t o = 0u; o < owner_count; o++) {
+                bool configured = false;
+
+                for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+                    configured = configured ||
+                                 strcmp(cameras[i].name, owners[o]) == 0;
+                }
+                if (!configured &&
+                    knvr_store_prune_snapshots(store, owners[o],
+                                               KNVR_DEFAULT_SNAPSHOT_DAYS,
+                                               (int64_t)time(NULL), dry_run,
+                                               &result)) {
+                    snapshots_removed += result.media_removed;
+                    bytes_freed += result.bytes_freed;
+                }
+            }
+        }
+    }
     if (cap_bytes > 0u &&
         knvr_store_prune_size(store, cap_bytes, dry_run, &result)) {
         events_removed += result.events_removed;

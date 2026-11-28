@@ -314,6 +314,10 @@ bool knvr_store_prune_snapshots(
     knvr_store *store, const char *camera, int days, int64_t now,
     bool dry_run, knvr_prune_result *result);
 
+/* Every camera that has snapshots, so a removed camera's are found. */
+bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
+                                 size_t capacity, size_t *count);
+
 #ifdef __cplusplus
 }
 #endif
