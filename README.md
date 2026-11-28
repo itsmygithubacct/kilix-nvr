@@ -260,3 +260,8 @@ The mask painter has a mouse toolbar. Choose **Brush** or **Eraser**, use
 **Size +**, **Size -** or a size preset, and drag over the frame. **Undo**,
 **Redo**, **Save** and **Close** are clickable. **More tools** cycles through
 additional controls on smaller displays.
+
+Motion clips and camera recordings share the same playback controls. Click
+**Pause** or **Resume**, jump back ten seconds, or select **¼×**, **½×**,
+**1×**, **2×** or **4×**. Click the timeline to seek, including while paused.
+At the end, **Replay** starts the same footage from the beginning.

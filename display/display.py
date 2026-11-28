@@ -179,18 +179,50 @@ class Player:
         self.status = ""
         self.position = self.duration = 0.0
         self.proc = None
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.paused = False
+        self.speed = 1.0
+        self.row = None
+        self.ended = False
 
     def stop(self):
         with self.lock:
             self.generation += 1
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
-            self.proc = self.frame = None
+            self.proc = self.frame = self.row = None
+            self.lock.notify_all()
+
+    def toggle_pause(self):
+        with self.lock:
+            if self.ended and self.row:
+                self.paused = False
+                self.seek(0)
+            else:
+                self.paused = not self.paused
+            self.lock.notify_all()
+
+    def set_speed(self, speed):
+        with self.lock:
+            self.speed = speed
+            self.lock.notify_all()
+
+    def rewind(self):
+        self.seek(self.position - 10)
+
+    def seek(self, position):
+        with self.lock:
+            if self.row:
+                self.start(self.row, max(0, min(position, max(0, self.duration - 0.125))))
 
     def play(self, row, seek=0):
+        self.paused, self.speed = False, 1.0
+        self.start(row, seek)
+
+    def start(self, row, seek):
         self.stop()
         generation = self.generation
+        self.row, self.ended = row, False
         self.position = seek
         self.duration = max(0, row[1] - row[0])
         self.status = "Opening recording…"
@@ -234,7 +266,9 @@ class Player:
                     )
                     if generation == self.generation and duration.returncode == 0:
                         try:
-                            self.duration = float(duration.stdout)
+                            seconds = float(duration.stdout)
+                            if math.isfinite(seconds) and seconds > 0:
+                                self.duration = seconds
                         except ValueError:
                             pass
                 with self.lock:
@@ -248,7 +282,6 @@ class Player:
                             "error",
                             "-threads",
                             "2",
-                            "-re",
                             "-ss",
                             str(seek),
                             "-i",
@@ -268,20 +301,36 @@ class Player:
                         stderr=subprocess.DEVNULL,
                     )
                 try:
+                    next_position = seek
+                    deadline = time.monotonic()
                     while generation == self.generation:
                         data = proc.stdout.read(640 * 360 * 3)
                         if len(data) != 640 * 360 * 3:
                             break
                         frame = Image.frombytes("RGB", (640, 360), data)
-                        if generation == self.generation:
+                        with self.lock:
+                            while generation == self.generation and self.frame is not None:
+                                if self.paused:
+                                    self.lock.wait()
+                                    deadline = time.monotonic()
+                                    continue
+                                remaining = deadline + 1 / (8 * self.speed) - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                self.lock.wait(remaining)
+                            if generation != self.generation:
+                                break
                             self.frame, self.status = frame, ""
-                            self.position += 1 / 8
+                            self.position = next_position
+                            next_position += 1 / 8
+                            deadline = time.monotonic()
                 finally:
                     proc.stdout.close()
                     if proc.poll() is None and generation != self.generation:
                         proc.terminate()
                     rc = proc.wait()
                 if generation == self.generation:
+                    self.ended = rc == 0 and self.frame is not None
                     self.status = (
                         "End of recording"
                         if rc == 0 and self.frame
@@ -529,8 +578,7 @@ class Wall:
             if self.camera and self.selected and self.scrubber:
                 left, top, right, bottom = self.scrubber
                 if left <= x < right and top <= y < bottom:
-                    self.player.play(
-                        self.selected,
+                    self.player.seek(
                         self.player.duration * (x - left) / (right - left),
                     )
                     return True
@@ -573,10 +621,10 @@ class Wall:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line + pad), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
-            self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 3), self.camera))
+            self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 4), self.camera))
             if self.player.frame:
-                picture(self.player.frame, (pad, line * 2, split - pad, h - line * 3))
-            text(pad, h - line * 3, self.player.status, muted)
+                picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
+            text(pad, h - line * 4, self.player.status, muted)
             if self.selected:
                 row = self.selected
                 text(
@@ -584,8 +632,28 @@ class Wall:
                     h - line * 2,
                     dt.datetime.fromtimestamp(row[0]).strftime("%b %d  %H:%M:%S")
                     + "   "
-                    + row[2],
+                    + row[2]
+                    + f"   {int(self.player.position) // 60}:{int(self.player.position) % 60:02d}"
+                    + f" / {int(self.player.duration) // 60}:{int(self.player.duration) % 60:02d}",
                 )
+
+                controls = [
+                    ("Replay" if self.player.ended else "Resume" if self.player.paused else "Pause",
+                     self.player.toggle_pause, ()),
+                    ("↶ 10s", self.player.rewind, ()),
+                    *((f"{speed:g}×", self.player.set_speed, (speed,))
+                      for speed in (0.25, 0.5, 1, 2, 4)),
+                ]
+                for i, (label, action, args) in enumerate(controls):
+                    left = pad + i * (split - 2 * pad) // len(controls)
+                    right = pad + (i + 1) * (split - 2 * pad) // len(controls)
+                    top = h - 3 * line
+                    active = bool(args and args[0] == self.player.speed)
+                    d.rectangle((left, top, right - 2, top + line - 2),
+                                fill="#345b57" if active else "#253239")
+                    text((left + right - d.textlength(label, font=font)) / 2,
+                         top + 2, label, accent if active else ink)
+                    self.targets.append(((left, top, right, top + line), action, args))
 
                 self.scrubber = (pad, h - line, split - pad, h)
                 d.rectangle((pad, h - line + 6, split - pad, h - 8), fill="#345b57")

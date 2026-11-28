@@ -94,6 +94,47 @@ class DisplayTests(unittest.TestCase):
             (row,) = source.history("front", "Frigate")
         self.assertTrue(row[3].endswith("/start/100.0/end/109.125/clip.mp4"))
 
+    def test_transport_for_clips_and_recordings(self):
+        def wait_until(predicate):
+            deadline = time.monotonic() + 6
+            while not predicate():
+                if time.monotonic() > deadline:
+                    self.fail("Timed out waiting for playback")
+                time.sleep(0.01)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "video.mkv")
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=64x48:rate=8", "-t", "14", "-c:v", "mpeg4",
+                            path], check=True)
+            player = display.Player(Mock(host=None))
+            try:
+                for kind, origin in (("Motion clip", "Kilix"), ("Recording", "Frigate")):
+                    player.play((0, 14, kind, path, origin), 12)
+                    wait_until(lambda: player.frame is not None)
+                    player.toggle_pause()
+                    position = player.position
+                    time.sleep(0.2)
+                    self.assertEqual(player.position, position)
+                    player.rewind()
+                    wait_until(lambda: player.frame is not None)
+                    self.assertAlmostEqual(player.position, position - 10)
+                    player.set_speed(0.25)
+                    player.toggle_pause()
+                    wait_until(lambda: player.position > position - 10)
+                    slow_position = player.position
+                    time.sleep(0.2)
+                    self.assertEqual(player.position, slow_position)
+                    player.set_speed(4)
+                    wait_until(lambda: player.position >= slow_position + 0.5)
+                    player.seek(13.5)
+                    wait_until(lambda: player.ended)
+                    player.toggle_pause()
+                    wait_until(lambda: player.frame is not None)
+                    self.assertLess(player.position, 1)
+            finally:
+                player.stop()
+
     def test_camera_groups_and_recent_window(self):
         events = [("b", 2000, "motion"), ("a", 1900, "person"), ("b", 1100, "motion"),
                   ("b", 1099, "person"), ("a", 900, "motion"), ("c", 100, "motion")]
@@ -169,6 +210,11 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(wall.history, [hit, old])
             wall.player.play.assert_called_with(hit, 5)
             wall.draw(800, 460, font)
+            for control, args in ((wall.player.toggle_pause, ()), (wall.player.rewind, ()),
+                                  (wall.player.set_speed, (0.25,)), (wall.player.set_speed, (4,))):
+                box = next(box for box, action, values in wall.targets if action == control and values == args)
+                wall.input(1, box[0] + 1, box[1] + 1, 0)
+                control.assert_called_with(*args)
             wall.input(2, 200, 150, 1)
             self.assertEqual(wall.selected, old)
             wall.input(3, 0, 0, 27)
