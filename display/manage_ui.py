@@ -1,0 +1,378 @@
+"""Interactive front ends for the recorder's camera manager."""
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+from camera_config import FIELDS, Problem
+
+
+class Cancel(Exception):
+    pass
+
+
+def camera_label(row):
+    policy = row["policy"]
+    if not policy:
+        return "Stream only · add to recorder"
+    if not row["stream"]:
+        return "Missing stream"
+    return f"{policy['record']} · motion {policy['motion']} · " + (
+        policy["retain_days"] + " days"
+        if policy["retain_days"] != "0"
+        else "unlimited retention"
+    )
+
+
+class Terminal:
+    def dialog(self, title, parts):
+        r, w = os.pipe()
+        try:
+            proc = subprocess.run(
+                [
+                    "whiptail",
+                    "--backtitle",
+                    "Kilix NVR · " + socket.gethostname(),
+                    "--title",
+                    title,
+                    "--output-fd",
+                    str(w),
+                    *parts,
+                ],
+                pass_fds=(w,),
+            )
+        finally:
+            os.close(w)
+        with os.fdopen(r) as output:
+            value = output.read()
+        if proc.returncode in (1, 255):
+            raise Cancel
+        if proc.returncode:
+            raise Problem("Terminal dialog failed.")
+        return value
+
+    def choose(self, title, description, options):
+        height, width = (
+            shutil.get_terminal_size().lines,
+            shutil.get_terminal_size().columns,
+        )
+        if height < 15 or width < 45:
+            raise Problem("Enlarge the terminal to at least 45 columns and 15 rows.")
+        return self.dialog(
+            title,
+            [
+                "--menu",
+                description,
+                str(min(28, height - 1)),
+                str(min(88, width - 2)),
+                str(min(18, height - 10)),
+                *(v for pair in options for v in pair),
+            ],
+        )
+
+    def entry(self, title, prompt, secret=False, initial=""):
+        return self.dialog(
+            title,
+            ["--passwordbox" if secret else "--inputbox", prompt, "10", "58", initial],
+        )
+
+    def confirm(self, title, message):
+        self.dialog(title, ["--defaultno", "--yesno", message, "10", "64"])
+
+    def notice(self, title, message):
+        self.dialog(title, ["--msgbox", message, "11", "64"])
+
+    def settings(self, name, current):
+        values = current.copy()
+        while True:
+            key = self.choose(
+                name,
+                "Choose a setting, then Save.",
+                [(k, f"{title}: {values[k]}") for k, (title, _) in FIELDS.items()]
+                + [("Save", "Save changed settings")],
+            )
+            if key == "Save":
+                return [f"{k}={v}" for k, v in values.items() if current[k] != v]
+            title, choices = FIELDS[key]
+            if choices:
+                values[key] = self.choose(
+                    title,
+                    "Choose a value.",
+                    [(v, "Current" if values[key] == v else "") for v in choices],
+                )
+            else:
+                values[key] = self.entry(name, title, initial=values[key])
+
+    def run(self, mgr):
+        if not shutil.which("whiptail"):
+            raise Problem("Install whiptail or use the camera CLI.")
+        while True:
+            rows = mgr.list()
+            try:
+                item = self.choose(
+                    "Cameras",
+                    "Choose a camera or action.",
+                    [
+                        ("+ Add", "Register a camera"),
+                        ("✓ Apply", "Reload the active recorder"),
+                    ]
+                    + [(name, camera_label(row)) for name, row in rows.items()],
+                )
+            except Cancel:
+                return
+            try:
+                if item in ("+ Add", "✓ Apply"):
+                    action = "Add" if item == "+ Add" else "Apply"
+                    perform(mgr, self, action, None, rows)
+                else:
+                    action = self.choose(
+                        item, "Camera actions.", [(a, "") for a in actions(rows[item])]
+                    )
+                    perform(mgr, self, action, item, rows)
+            except Cancel:
+                continue
+            except (Problem, OSError, subprocess.SubprocessError) as exc:
+                self.notice("Camera manager", str(exc))
+
+
+def actions(row):
+    return (["Configure"] if row["policy"] else ["Adopt"]) + [
+        "Edit streams",
+        "Check video",
+        "Remove",
+    ]
+
+
+def perform(mgr, ui, action, name, rows):
+    if action == "Apply":
+        ui.confirm(
+            "Apply saved settings",
+            "Reload the shared recorder now? Active cameras briefly reconnect.",
+        )
+        message = mgr.apply()
+    elif action == "Configure":
+        assignments = ui.settings(name, rows[name]["policy"])
+        if not assignments:
+            return
+        message = mgr.configure(name, assignments)
+    elif action == "Remove":
+        ui.confirm(
+            "Remove camera",
+            f"Remove {name} from the recorder and its RTSP groups? Existing footage is kept.",
+        )
+        message = mgr.change("remove", name)
+    elif action == "Check video":
+        message = mgr.check(name)
+    elif action == "Adopt":
+        message = mgr.change("add", name)
+    else:
+        if action == "Add":
+            name = ui.entry("Add camera", "Camera name (letters, digits, - or _)")
+            if name in rows:
+                raise Problem(
+                    "Select the existing camera to configure it or adopt its stream."
+                )
+        urls = [
+            ui.entry(name, "Main RTSP URL", secret=True),
+            ui.entry(name, "Substream URL (optional)", secret=True),
+        ]
+        message = mgr.change("add" if action == "Add" else "streams", name, urls)
+    ui.notice(name or "Recorder", message)
+
+
+class Graphical:
+    def __init__(self, mgr):
+        import tkinter as tk
+        from tkinter import ttk, messagebox, simpledialog
+
+        self.tk, self.ttk, self.box, self.dialog = tk, ttk, messagebox, simpledialog
+        self.root = tk.Tk()
+        self.root.title("Kilix NVR · Cameras")
+        self.root.minsize(620, 340)
+        self.mgr = mgr
+        self.busy = False
+        outer = ttk.Frame(self.root, padding=16)
+        outer.pack(fill="both", expand=True)
+        top = ttk.Frame(outer)
+        top.pack(fill="x", pady=(0, 10))
+        ttk.Label(
+            top, text=f"Cameras on {socket.gethostname()}", font=("sans", 15, "bold")
+        ).pack(side="left")
+        self.add = ttk.Button(
+            top, text="Add camera", command=lambda: self.action("Add")
+        )
+        self.add.pack(side="right")
+        self.tree = ttk.Treeview(
+            outer, columns=("camera", "policy"), show="headings", selectmode="browse"
+        )
+        self.tree.heading("camera", text="Camera")
+        self.tree.heading("policy", text="Recording policy")
+        self.tree.column("camera", width=145)
+        self.tree.column("policy", width=360)
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self.buttons())
+        self.tree.bind("<Double-1>", lambda _: self.action("Configure"))
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x", pady=10)
+        self.controls = {}
+        for label in ("Configure", "Edit streams", "Check video", "Remove"):
+            btn = ttk.Button(bar, text=label, command=lambda a=label: self.action(a))
+            btn.pack(side="left", padx=(0, 4))
+            self.controls[label] = btn
+        self.apply_btn = ttk.Button(
+            bar, text="Apply changes", command=lambda: self.action("Apply")
+        )
+        self.apply_btn.pack(side="right")
+        self.status = tk.StringVar()
+        ttk.Label(outer, textvariable=self.status, wraplength=630).pack(anchor="w")
+        self.refresh()
+
+    def refresh(self):
+        previous = self.tree.selection()
+        self.rows = self.mgr.list()
+        self.tree.delete(*self.tree.get_children())
+        for name, row in self.rows.items():
+            self.tree.insert("", "end", iid=name, values=(name, camera_label(row)))
+        if previous and previous[0] in self.rows:
+            self.tree.selection_set(previous[0])
+        self.buttons()
+
+    def buttons(self):
+        chosen = self.tree.selection()
+        for btn in self.controls.values():
+            btn.state(["!disabled" if chosen and not self.busy else "disabled"])
+        if chosen and chosen[0] in self.rows:
+            self.controls["Configure"].configure(
+                text="Configure" if self.rows[chosen[0]]["policy"] else "Adopt"
+            )
+        for btn in (self.add, self.apply_btn):
+            btn.state(["disabled" if self.busy else "!disabled"])
+
+    def entry(self, title, prompt, secret=False, initial=""):
+        result = self.dialog.askstring(
+            title,
+            prompt,
+            parent=self.root,
+            initialvalue=initial,
+            show="*" if secret else "",
+        )
+        if result is None:
+            raise Cancel
+        return result
+
+    def settings(self, name, current):
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Configure " + name)
+        win.transient(self.root)
+        body = ttk.Frame(win, padding=14)
+        body.pack(fill="both", expand=True)
+        values = {}
+        result = []
+        for i, (k, (title, choices)) in enumerate(FIELDS.items()):
+            ttk.Label(body, text=title).grid(
+                row=i, column=0, sticky="w", padx=(0, 15), pady=4
+            )
+            var = tk.StringVar(value=current[k])
+            values[k] = var
+            widget = (
+                ttk.Combobox(body, state="readonly", values=choices, textvariable=var)
+                if choices
+                else ttk.Spinbox(body, from_=0, to=3650, textvariable=var)
+            )
+            widget.grid(row=i, column=1, sticky="ew")
+
+        def save():
+            result.extend(
+                f"{k}={v.get()}" for k, v in values.items() if current[k] != v.get()
+            )
+            win.destroy()
+
+        bar = ttk.Frame(body)
+        bar.grid(row=len(values), column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left")
+        ttk.Button(bar, text="Save settings", command=save).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda _: win.destroy())
+        win.grab_set()
+        self.root.wait_window(win)
+        return result
+
+    def confirm(self, title, message):
+        if not self.box.askyesno(title, message, parent=self.root, default="no"):
+            raise Cancel
+
+    def notice(self, title, message):
+        self.status.set(message)
+
+    def action(self, action):
+        if self.busy:
+            return
+        selected = self.tree.selection()
+        name = selected[0] if selected else None
+        if action not in ("Add", "Apply") and not name:
+            return
+        if action == "Configure" and not self.rows[name]["policy"]:
+            action = "Adopt"
+        try:
+            if action in ("Check video", "Apply"):
+                from concurrent.futures import ThreadPoolExecutor
+
+                if action == "Apply":
+                    self.confirm(
+                        "Apply changes",
+                        "Restart the active recorder? All cameras briefly reconnect.",
+                    )
+                pool = ThreadPoolExecutor(max_workers=1)
+                future = (
+                    pool.submit(self.mgr.check, name)
+                    if action == "Check video"
+                    else pool.submit(self.mgr.apply)
+                )
+                self.busy = True
+                self.buttons()
+                self.status.set(
+                    "Checking video…"
+                    if action == "Check video"
+                    else "Applying settings…"
+                )
+
+                def finished():
+                    if not future.done():
+                        self.root.after(100, finished)
+                        return
+                    self.busy = False
+                    self.buttons()
+                    pool.shutdown(wait=False)
+                    try:
+                        self.status.set(future.result())
+                    except (Problem, OSError, subprocess.SubprocessError) as exc:
+                        self.status.set(str(exc))
+
+                self.root.after(100, finished)
+                return
+            perform(self.mgr, self, action, name, self.rows)
+            self.refresh()
+        except Cancel:
+            pass
+        except (Problem, OSError, subprocess.SubprocessError) as exc:
+            self.box.showerror("Camera manager", str(exc), parent=self.root)
+
+
+def interface(mgr, mode):
+    if mode == "tui":
+        if not sys.stdin.isatty():
+            raise Problem("The terminal manager needs a terminal. For SSH, use ssh -t.")
+        Terminal().run(mgr)
+    else:
+        try:
+            from tkinter import TclError
+        except ImportError as exc:
+            raise Problem("Install python3-tk or use kilix nvr camera tui.") from exc
+        try:
+            Graphical(mgr).root.mainloop()
+        except TclError as exc:
+            raise Problem(
+                "A graphical desktop is required. Over SSH use kilix nvr camera tui."
+            ) from exc

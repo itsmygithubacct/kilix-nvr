@@ -94,7 +94,7 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 .PHONY: all test test-install sanitize install clean
 
 DISPLAY_DIR := $(BUILD_DIR)/display
-DISPLAY_FILES := display.py archive.py
+DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
 all: $(COMMAND) $(DISPLAY_OUTPUT)
 
@@ -149,6 +149,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT)
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
 	python3 tests/test_view_resize.py "$(COMMAND)"; \
+	python3 tests/test_manage.py "$(COMMAND)"; \
 	python3 tests/test_display.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'

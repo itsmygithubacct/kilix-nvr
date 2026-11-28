@@ -43,6 +43,8 @@ static int usage(FILE *stream)
         stream,
         "usage: kilix-nvr <command> [options]\n"
         "\n"
+        "  camera [tui|gui]        manage camera streams and recording policies\n"
+        "  camera --help           list scriptable camera-management commands\n"
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
         "  add <name>              onboard a camera; every capability off\n"
         "  set <name> <k=v>...     change what it does\n"
@@ -281,7 +283,7 @@ static int command_set(knvr_config *config, int argc, char **argv)
     return 0;
 }
 
-static int command_cameras(knvr_config *config)
+static int command_cameras(knvr_config *config, bool settings)
 {
     knvr_camera cameras[KNVR_CAMERA_MAX];
     size_t count = 0u;
@@ -289,6 +291,16 @@ static int command_cameras(knvr_config *config)
     if (!knvr_config_list(config, cameras, KNVR_CAMERA_MAX, &count)) {
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
+    }
+    if (settings) {
+        for (size_t i = 0; i < count && i < KNVR_CAMERA_MAX; i++) {
+            const knvr_camera *c = &cameras[i];
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\n", c->name,
+                   knvr_record_mode_name(c->record), knvr_detect_policy_name(c->detect),
+                   c->motion ? "on" : "off", c->audio ? "on" : "off",
+                   c->sound_events ? "on" : "off", c->retain_days);
+        }
+        return count <= KNVR_CAMERA_MAX ? 0 : 1;
     }
     if (count == 0u) {
         (void)printf("no cameras yet; add one with `kilix-nvr add <name>`\n");
@@ -475,17 +487,29 @@ int main(int argc, char **argv)
         return usage(stderr);
     }
     command = argv[1];
-    if (strcmp(command, "display") == 0) {
+    if (strcmp(command, "validate-streams") == 0 && argc == 3) {
+        krtsp_config *sources = NULL;
+        char problem[256];
+        if (!krtsp_config_load(&sources, argv[2], problem, sizeof(problem))) {
+            fputs("Camera definitions failed kilix-rtsp validation.\n", stderr);
+            return 1;
+        }
+        krtsp_config_free(sources);
+        return 0;
+    }
+    if (strcmp(command, "display") == 0 || strcmp(command, "camera") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
         if (n <= 0 || (size_t)n >= sizeof(binary) - 1) return 1;
         binary[n] = 0;
         char *slash = strrchr(binary, '/');
         if (!slash) return 1;
+        if (setenv("KILIX_NVR_EXECUTABLE", binary, 1) != 0) return 1;
         *slash = 0;
-        const char *locations[] = {"display/display.py", "../libexec/kilix-nvr/display.py"};
+        const char *module = strcmp(command, "camera") == 0 ? "manage.py" : "display.py";
+        const char *locations[] = {"display", "../libexec/kilix-nvr"};
         for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
-            int written = snprintf(script, sizeof(script), "%s/%s", binary, locations[i]);
+            int written = snprintf(script, sizeof(script), "%s/%s/%s", binary, locations[i], module);
             if (written < 0 || (size_t)written >= sizeof(script) || access(script, R_OK)) continue;
             argv[0] = "python3";
             argv[1] = script;
@@ -493,7 +517,7 @@ int main(int argc, char **argv)
             perror("kilix-nvr display");
             return 1;
         }
-        fprintf(stderr, "kilix-nvr: display module is missing; rebuild or reinstall\n");
+        fprintf(stderr, "kilix-nvr: command module is missing; rebuild or reinstall\n");
         return 1;
     }
     if (strcmp(command, "--help") == 0 || strcmp(command, "-h") == 0 ||
@@ -516,7 +540,7 @@ int main(int argc, char **argv)
     } else if (strcmp(command, "set") == 0) {
         status = command_set(config, argc - 2, argv + 2);
     } else if (strcmp(command, "cameras") == 0) {
-        status = command_cameras(config);
+        status = command_cameras(config, argc == 3 && strcmp(argv[2], "--settings") == 0);
     } else if (strcmp(command, "watch") == 0) {
         status = command_watch(config, argc - 2, argv + 2);
     } else if (strcmp(command, "run") == 0) {

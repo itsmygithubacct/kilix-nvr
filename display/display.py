@@ -305,6 +305,7 @@ class Wall:
         self.targets = []
         self.scrubber = None
         self.clip_page = self.record_page = 1
+        self.manager_requested = False
         self.focus_panel = "clips"
         self.thumbnails = OrderedDict()
         self.thumb_jobs = {}
@@ -469,7 +470,13 @@ class Wall:
             )
         return None
 
+    def request_manager(self):
+        self.manager_requested = True
+
     def input(self, kind, x, y, value):
+        if kind == 3 and value in (ord("m"), ord("M")):
+            self.request_manager()
+            return True
         if kind == 3 and value in (ord("q"), 27):
             if self.camera:
                 self.player.stop()
@@ -567,6 +574,12 @@ class Wall:
                 )
         else:
             text(pad, pad, "Live cameras", accent)
+            label = "Manage cameras"
+            left = max(pad, split - pad - int(d.textlength(label, font=font)))
+            text(left, pad, label, accent)
+            self.targets.append(
+                ((left - pad, 0, split, line + pad), self.request_manager, ())
+            )
             cols = min(2, max(1, len(self.names)))
             nr = max(1, math.ceil(len(self.names) / cols))
             tw = (split - pad) // cols
@@ -674,9 +687,38 @@ def run(sources):
         raise SystemExit("A graphics-capable Kilix terminal is required.")
     wall = Wall(sources)
     w, h, x, y, v = (C.c_int() for _ in range(5))
+    editor = None
     try:
         running = True
         while running:
+            if wall.manager_requested:
+                wall.manager_requested = False
+                binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
+                if not sources.host and os.environ.get("DISPLAY"):
+                    if editor is None or editor.poll() is not None:
+                        editor = subprocess.Popen([binary, "camera", "gui"])
+                else:
+                    # Give the manager a real terminal, including over SSH.
+                    t.display_stop()
+                    try:
+                        cmd = (
+                            [
+                                "ssh",
+                                "-t",
+                                "-oBatchMode=yes",
+                                "--",
+                                sources.host,
+                                "kilix nvr camera tui",
+                            ]
+                            if sources.host
+                            else [binary, "camera", "tui"]
+                        )
+                        subprocess.run(cmd, check=False)
+                    finally:
+                        if t.display_start():
+                            raise SystemExit(
+                                "Could not restore the camera wall terminal."
+                            )
             t.display_size(C.byref(w), C.byref(h))
             wall.tick()
             size = max(12, min(44, w.value // 85))

@@ -215,3 +215,30 @@ timestamp with the event time. Use `--config PATH` for another installation or
 `--inside` to use the current Kilix pane.
 
 The upper list shows motion thumbnails and gives person clips priority. The lower list shows the last hour of camera recordings on the wall and the full recording history when a camera is open. Scroll over either list independently. Tab switches the list controlled by the arrow keys.
+
+## Manage cameras
+
+Open **Manage cameras** on the camera wall (shortcut **M**), run
+`kilix nvr camera gui` on the recorder desktop, or run `kilix nvr camera tui`
+in a terminal. For remote administration use `ssh -t recorder.example kilix nvr camera tui`.
+The terminal interface uses whiptail and the graphical interface uses Python Tk.
+
+To register a camera and record motion clips with seven days of retention:
+
+```sh
+kilix nvr camera add front
+kilix nvr camera check front
+kilix nvr camera configure front record=clips motion=on retain_days=7
+kilix nvr camera apply
+```
+
+Add prompts privately for the main and optional secondary RTSP URLs. New
+cameras start in view-only mode. Use `camera streams NAME` to replace URLs,
+or `camera add NAME --existing` to adopt a camera already in kilix-rtsp.
+Scripts can supply URLs one per line on standard input with `--stdin`.
+Use `camera list --json` for an inventory without credentials.
+
+Changes are saved immediately. **Apply** briefly restarts the active shared
+recorder so all cameras pick up the changes. A stopped recorder picks them
+up on its next start. **Remove** unregisters a camera and preserves its
+existing footage. These controls manage cameras on the selected Kilix recorder.
