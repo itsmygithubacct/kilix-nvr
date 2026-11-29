@@ -78,6 +78,7 @@ kilix-nvr service install
 | `kilix-nvr reanalyze EVENT` | Re-run detection over stored footage. |
 | `kilix-nvr zones NAME` / `zone add\|remove\|paint NAME ...` | List and edit a camera's painted zones. |
 | `kilix-nvr prune` | Apply retention. |
+| `kilix-coral-install` | Optional USB Coral detector, downloaded and verified from upstream. |
 | `make && make test` | Build and run the C, shell and Python tests. |
 
 Every option and the viewer details are in [docs/commands.md](docs/commands.md).

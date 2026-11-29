@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Install the optional USB Coral (Edge TPU) object detector for kilix-nvr.
+#
+# Nothing here ships with Plebian-OS or kilix-nvr: every file is downloaded
+# from its upstream at a pinned URL and refused unless its size and SHA-256
+# match. Without a Coral the recorder uses its CPU detector; with this
+# runtime installed and no Coral attached, the adapter falls back to the CPU
+# build of the same model.
+set -euo pipefail
+umask 022
+
+PREFIX="${KILIX_CORAL_HOME:-$HOME/.local/gpu_terminal/runtimes/coral-detector}"
+SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ADAPTER="${KILIX_CORAL_ADAPTER:-$SOURCE_DIR/kilix-coral-detect}"
+[ -f "$ADAPTER" ] || ADAPTER="$SOURCE_DIR/../libexec/kilix-nvr/kilix-coral-detect"
+DROPIN="$HOME/.config/systemd/user/kilix-nvr.service.d/coral-detector.conf"
+UDEV_RULE=/etc/udev/rules.d/60-libedgetpu1-std.rules
+PYTHON_SERIES="3.12 3.11"
+
+die() { printf 'kilix coral: %s\n' "$*" >&2; exit 1; }
+log() { printf 'kilix coral: %s\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+usage: kilix-coral-install [--service] [--udev] [--uninstall] [--print-pins]
+
+  (no option)   download, verify and install the runtime, then self-test it
+  --service     also point the kilix-nvr user service at the Coral detector
+  --udev        also install the Edge TPU udev rule (asks for sudo)
+  --uninstall   remove the runtime and the service drop-in
+  --print-pins  print every pinned download and exit
+
+Environment: KILIX_CORAL_HOME (install directory), KILIX_CORAL_PYTHON
+(interpreter to build for; default python3.12, then python3.11, then a
+uv-managed 3.12).
+EOF
+}
+
+# name  series  sha256  bytes  url
+# tflite_runtime 2.17.1 matches the TF 2.17.1 ABI libedgetpu 16.0tf2.17.1
+# was built against; numpy must stay below 2 for it.
+PINS=$(cat <<'EOF'
+libedgetpu.deb any 26b470d7b8ad0079fa7685a80c5bf50d358240b95a4aca6b3097b35a6b748611 393112 https://github.com/feranick/libedgetpu/releases/download/16.0TF2.17.1-1/libedgetpu1-std_16.0tf2.17.1-1.trixie_amd64.deb
+edgetpu_model.tflite any 4a2be2bbb614e576d56dcb914fa52752bf0f13411512710d355d97faa1b35641 5371304 https://github.com/google-coral/test_data/raw/release-frogfish/ssdlite_mobiledet_coco_qat_postprocess_edgetpu.tflite
+cpu_model.tflite any 90bb33a634e041914cc1819aa5df99818e6c396c4d2db952c0fd7a9cffc4724f 4281768 https://github.com/google-coral/test_data/raw/release-frogfish/ssdlite_mobiledet_coco_qat_postprocess.tflite
+labels.txt any 93f235896748537fc71325a070ee32e9a0afda2481ceb943559325619763fa6d 930 https://github.com/google-coral/test_data/raw/release-frogfish/coco_labels.txt
+tflite_runtime.whl 3.12 23de787c59a8217ee3d9c5c9517d9021843d346b7f79f447175f83051f3a788d 3365631 https://github.com/feranick/TFlite-builds/releases/download/v2.17.1/tflite_runtime-2.17.1-cp312-cp312-linux_x86_64.whl
+tflite_runtime.whl 3.11 5983bc00bc47d86a6a39f258ad07b69bd4d9fd61703535b10347c13f6901eb05 3237837 https://github.com/feranick/TFlite-builds/releases/download/v2.17.1/tflite_runtime-2.17.1-cp311-cp311-linux_x86_64.whl
+numpy.whl 3.12 675d61ffbfa78604709862923189bad94014bef562cc35cf61d3a07bba02a7ed 17950613 https://files.pythonhosted.org/packages/0f/50/de23fde84e45f5c4fda2488c759b69990fd4512387a8632860f3ac9cd225/numpy-1.26.4-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+numpy.whl 3.11 666dbfb6ec68962c033a450943ded891bed2d54e6755e35e5835d63f4f6931d5 18252005 https://files.pythonhosted.org/packages/3a/d0/edc009c27b406c4f9cbc79274d6e46d634d139075492ad055e3d68445925/numpy-1.26.4-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pillow.whl 3.12 b87843e225e74576437fd5b6a4c2205d422754f84a06942cfaf1dc32243e45a8 7040201 https://files.pythonhosted.org/packages/4f/87/424511bdcd02c8d7acf9f65caa09f291a519b16bd83c3fb3374b3d4ae951/pillow-12.0.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+pillow.whl 3.11 bee2a6db3a7242ea309aa7ee8e2780726fed67ff4e5b40169f2c940e7eb09227 7034756 https://files.pythonhosted.org/packages/41/1e/db9470f2d030b4995083044cd8738cdd1bf773106819f6d8ba12597d5352/pillow-12.0.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+EOF
+)
+
+action=install service=0 udev=0
+for arg in "$@"; do
+  case "$arg" in
+    --service) service=1 ;;
+    --udev) udev=1 ;;
+    --uninstall) action=uninstall ;;
+    --print-pins) printf '%s\n' "$PINS"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+[ "$(id -u)" -ne 0 ] || die "run this as the desktop user, not root"
+case "$PREFIX" in /*) ;; *) die "KILIX_CORAL_HOME must be absolute: $PREFIX" ;; esac
+[ "$(uname -m)" = x86_64 ] || die "only x86_64 is pinned; this machine is $(uname -m)"
+
+if [ "$action" = uninstall ]; then
+  rm -rf -- "$PREFIX"
+  rm -f -- "$DROPIN"
+  systemctl --user daemon-reload 2>/dev/null || true
+  log "removed $PREFIX and the service drop-in; the udev rule, if installed, stays"
+  exit 0
+fi
+
+choose_python() {
+  local candidate version
+  if [ -n "${KILIX_CORAL_PYTHON:-}" ]; then
+    candidate=$KILIX_CORAL_PYTHON
+  else
+    for version in $PYTHON_SERIES; do
+      candidate=$(command -v "python$version" || true)
+      [ -n "$candidate" ] && break
+    done
+    if [ -z "$candidate" ] && command -v uv >/dev/null; then
+      log "no python3.12 or python3.11 on PATH; asking uv for a managed 3.12"
+      uv python install 3.12 >&2
+      candidate=$(uv python find 3.12)
+    fi
+  fi
+  [ -n "$candidate" ] && [ -x "$candidate" ] ||
+    die "needs python3.12 or python3.11 (tflite_runtime has no build for newer Python); install one, or install uv, or set KILIX_CORAL_PYTHON"
+  version=$("$candidate" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+  case " $PYTHON_SERIES " in *" $version "*) ;; *) die "$candidate is Python $version; needs 3.12 or 3.11" ;; esac
+  printf '%s %s\n' "$candidate" "$version"
+}
+
+fetch() { # name series dir -> verified file path
+  local name=$1 series=$2 dir=$3 row sha bytes url file
+  row=$(printf '%s\n' "$PINS" | awk -v n="$name" -v s="$series" '$1==n && ($2==s || $2=="any") {print; exit}')
+  [ -n "$row" ] || die "no pin for $name ($series)"
+  read -r _ _ sha bytes url <<<"$row"
+  file="$dir/${url##*/}"
+  curl -fsSL --proto '=https' --retry 3 --max-filesize 64000000 -o "$file" "$url" || die "download failed: $url"
+  [ "$(stat -c %s "$file")" = "$bytes" ] || die "size mismatch: $url"
+  printf '%s  %s\n' "$sha" "$file" | sha256sum --quiet --strict -c - || die "sha256 mismatch: $url"
+  printf '%s\n' "$file"
+}
+
+command -v curl >/dev/null || die "needs curl"
+command -v dpkg-deb >/dev/null || die "needs dpkg-deb"
+[ -f "$ADAPTER" ] || die "adapter not found next to this script: $ADAPTER"
+if ! compgen -G '/usr/lib/*/libusb-1.0.so.0' >/dev/null && ! compgen -G '/lib/*/libusb-1.0.so.0' >/dev/null; then
+  log "libusb-1.0 is missing (Plebian-OS installs it by default), so only the CPU model will run: sudo apt install libusb-1.0-0"
+fi
+
+read -r python series < <(choose_python)
+log "building for $python (Python $series)"
+work=$(mktemp -d "${TMPDIR:-/tmp}/kilix-coral.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+stage="$work/runtime"
+mkdir -p "$work/dl" "$stage/lib" "$stage/pylib"
+
+deb=$(fetch libedgetpu.deb any "$work/dl")
+dpkg-deb -x "$deb" "$work/deb"
+install -m 0644 "$work/deb/usr/lib/x86_64-linux-gnu/libedgetpu.so.1.0" "$stage/lib/"
+ln -s libedgetpu.so.1.0 "$stage/lib/libedgetpu.so.1"
+install -m 0644 "$work/deb/usr/lib/udev/rules.d/60-libedgetpu1-std.rules" "$stage/"
+install -m 0644 "$work/deb/usr/share/doc/libedgetpu1-std/copyright" "$stage/libedgetpu.copyright"
+for model in edgetpu_model.tflite cpu_model.tflite labels.txt; do
+  install -m 0644 "$(fetch "$model" any "$work/dl")" "$stage/$model"
+done
+for wheel in tflite_runtime.whl numpy.whl pillow.whl; do
+  "$python" -I -m zipfile -e "$(fetch "$wheel" "$series" "$work/dl")" "$stage/pylib"
+done
+install -m 0644 "$ADAPTER" "$stage/detect.py"
+cat >"$stage/detect" <<EOF
+#!/bin/sh
+exec "$python" -I "\$(dirname "\$(readlink -f "\$0")")/detect.py" "\$@"
+EOF
+chmod 0755 "$stage/detect"
+printf '%s\n' "$PINS" | awk -v s="$series" '$2==s || $2=="any"' >"$stage/PINS"
+
+# Self-test before replacing anything: one blank crop must produce one reply.
+head -c $((64 * 64 * 4)) /dev/zero >"$work/frame"
+reply=$("$stage/detect" --geometry 64x64 <"$work/frame" 2>"$work/selftest.log" | wc -c) ||
+  { cat "$work/selftest.log" >&2; die "self-test failed"; }
+[ "$reply" = 480 ] || { cat "$work/selftest.log" >&2; die "self-test replied $reply bytes, expected 480"; }
+log "self-test: $(tr '\n' ' ' <"$work/selftest.log")"
+
+mkdir -p "$(dirname "$PREFIX")"
+rm -rf -- "$PREFIX.old"
+[ ! -e "$PREFIX" ] || mv -- "$PREFIX" "$PREFIX.old"
+mv -- "$stage" "$PREFIX"
+rm -rf -- "$PREFIX.old"
+log "installed $PREFIX"
+
+if [ "$udev" = 1 ]; then
+  sudo install -m 0644 "$PREFIX/60-libedgetpu1-std.rules" "$UDEV_RULE"
+  sudo udevadm control --reload-rules
+  sudo udevadm trigger --subsystem-match=usb
+  id -nG | tr ' ' '\n' | grep -qx plugdev || log "add yourself to plugdev: sudo adduser $USER plugdev (then log in again)"
+elif [ ! -e "$UDEV_RULE" ]; then
+  log "the Coral is root-only until its udev rule is installed: rerun with --udev"
+fi
+
+if [ "$service" = 1 ]; then
+  mkdir -p "$(dirname "$DROPIN")"
+  printf '[Service]\n# USB Coral object detector, CPU model fallback (kilix-coral-install).\nEnvironment=KILIX_OBJECT_DETECTOR=%s/detect\n' "$PREFIX" >"$DROPIN"
+  systemctl --user daemon-reload
+  log "kilix-nvr will use the Coral after: systemctl --user restart kilix-nvr"
+else
+  log "to use it: rerun with --service, or set KILIX_OBJECT_DETECTOR=$PREFIX/detect"
+fi

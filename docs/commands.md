@@ -75,3 +75,25 @@ canvas without restarting its camera decoders. Use `pleb displays list` for conn
 subnet still needs a working route or a private relay/tunnel before the viewer
 can receive frames. Keep its endpoint in the private `kilix-rtsp` configuration,
 not in a desktop launcher or this checkout.
+
+## Optional USB Coral detector
+
+`kilix-coral-install` sets up a USB Coral (Edge TPU) object detector. Nothing
+ships with kilix-nvr or Plebian-OS: the script downloads libedgetpu and
+tflite_runtime from feranick's builds, the SSDLite MobileDet COCO models and
+labels from google-coral/test_data, and numpy and Pillow from PyPI, each at a
+pinned URL, and refuses any file whose size or SHA-256 differs
+(`kilix-coral-install --print-pins` lists them). tflite_runtime has no build
+for Python 3.13, so it uses python3.12 or python3.11 from PATH, or a
+uv-managed 3.12.
+
+```sh
+kilix-coral-install --udev --service   # runtime, device rule (sudo), service drop-in
+systemctl --user restart kilix-nvr
+```
+
+The runtime lands in `~/.local/gpu_terminal/runtimes/coral-detector` and is
+self-tested before it replaces anything. The adapter answers on the same
+detector pipe as the CPU detector. If the Coral is missing or busy it says so
+on stderr and runs the CPU build of the same model; `KILIX_CORAL=off` forces
+that. `kilix-coral-install --uninstall` removes the runtime and the drop-in.

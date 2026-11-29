@@ -160,6 +160,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	python3 tests/test_display.py "$(COMMAND)"; \
 	python3 tests/test_archive.py; \
+	python3 tests/test_coral.py; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'
 
@@ -168,7 +169,7 @@ test-install: $(COMMAND)
 	$(MAKE) --no-print-directory install DESTDIR="$$stage"; \
 	actual=$$(find "$$stage$(PREFIX)/bin" -maxdepth 1 -type f \
 		-printf '%f\n' | LC_ALL=C sort); \
-	expected=$$(printf '%s\n' kilix-listen-classify kilix-look-detect \
+	expected=$$(printf '%s\n' kilix-coral-install kilix-listen-classify kilix-look-detect \
 		kilix-nvr kilix-sound-fetch-model | LC_ALL=C sort); \
 	test "$$actual" = "$$expected" || { \
 		printf 'installed command manifest mismatch\nexpected:\n%s\nactual:\n%s\n' \
@@ -177,7 +178,9 @@ test-install: $(COMMAND)
 		sh -c 'test "$$(command -v kilix-look-detect)" = "$$1"' sh \
 		"$$stage$(PREFIX)/bin/kilix-look-detect"; \
 	env -u KILIX_OBJECT_DETECTOR KILIX_NVR_HOME="$$stage/state" \
-		"$$stage$(PREFIX)/bin/kilix-nvr" --selftest >/dev/null
+		"$$stage$(PREFIX)/bin/kilix-nvr" --selftest >/dev/null; \
+	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-detect"; \
+	"$$stage$(PREFIX)/bin/kilix-coral-install" --print-pins | grep -q edgetpu_model
 
 sanitize: CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 sanitize: LDFLAGS += -fsanitize=address,undefined
@@ -188,12 +191,14 @@ sanitize: clean
 # and runtime checks. It never invokes the legacy model-fetching backend.
 INSTALL_TOOLS := tools/kilix-listen-classify \
 	$(KSD)/tools/kilix-sound-fetch-model \
-	tools/kilix-look-detect
+	tools/kilix-look-detect \
+	tools/kilix-coral-install
 
 install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
 	$(INSTALL) -m 755 $(MASK_EDITOR) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	$(INSTALL) -m 644 tools/kilix-coral-detect $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
 	$(INSTALL) -m 755 $(INSTALL_TOOLS) $(DESTDIR)$(PREFIX)/bin/
