@@ -113,6 +113,13 @@ if 'kilix-nvr-prune.timer' in sys.argv and os.environ.get('FAIL_TIMER') in sys.a
         self.env["GPU_TERMINAL_DATA_HOME"] = str(self.root / "data root")
         self.env["KILIX_YOLOX_DIR"] = str(self.root / "detector runtime")
         self.env["KILIX_YOLOX_MODEL"] = "yolox_tiny"
+        self.env["KILIX_YOLOX_REF"] = "1" * 40
+        self.env["KILIX_YAMNET_DIR"] = str(self.root / "sound runtime")
+        self.env["KILIX_SOUND_PYTHON"] = "/usr/bin/python3"
+        self.env["KILIX_SOUND_THRESHOLDS"] = str(self.root / "event policy")
+        for key in ("GPU_TERMINAL_HOME", "KILIX_HOME", "KILIX_STORAGE_HOME",
+                    "KILIX_DATA_HOME", "KILIX_LICENSE_RECEIPTS"):
+            self.env[key] = str(self.root / (key + " custom%path"))
         result = self.run_nvr("service", "install")
         self.assertEqual(result.returncode, 0, result.stderr)
         env_file = nvr / "state/service.env"
@@ -122,7 +129,10 @@ if 'kilix-nvr-prune.timer' in sys.argv and os.environ.get('FAIL_TIMER') in sys.a
         self.assertEqual(values["KILIX_NVR_HOME"], str(nvr))
         self.assertEqual(values["KILIX_RTSP_HOME"], str(rtsp))
         self.assertEqual(values["KILIX_OBJECT_DETECTOR"], detector)
-        for key in ("GPU_TERMINAL_DATA_HOME", "KILIX_YOLOX_DIR", "KILIX_YOLOX_MODEL"):
+        for key in ("GPU_TERMINAL_DATA_HOME", "KILIX_YOLOX_DIR", "KILIX_YOLOX_MODEL",
+                    "KILIX_YOLOX_REF", "KILIX_YAMNET_DIR", "KILIX_SOUND_PYTHON", "KILIX_SOUND_THRESHOLDS",
+                    "GPU_TERMINAL_HOME", "KILIX_HOME", "KILIX_STORAGE_HOME",
+                    "KILIX_DATA_HOME", "KILIX_LICENSE_RECEIPTS"):
             self.assertEqual(values[key], self.env[key])
         for name in ("kilix-nvr.service", "kilix-nvr-prune.service"):
             unit = (self.home / ".config/systemd/user" / name).read_text()
@@ -145,6 +155,49 @@ if 'kilix-nvr-prune.timer' in sys.argv and os.environ.get('FAIL_TIMER') in sys.a
         self.assertEqual(env_file.read_bytes(), original)
         self.assertFalse(self.calls.exists())
 
+    def test_service_snapshot_keeps_sound_content_authority_and_revocation(self):
+        self.prepare_existing_directories()
+        host = self.root / "fake host"
+        host.mkdir()
+        data = self.root / "fake content"
+        data.mkdir()
+        receipts = self.root / "fake receipts"
+        receipts.mkdir()
+        gate = receipts / "covered"
+        gate.touch()
+        launcher = host / "kilix"
+        launcher.write_text('''#!/usr/bin/env python3
+import os, pathlib, sys
+valid = (sys.argv[1:] == ['models', 'verify', 'yamnet'] and
+         pathlib.Path(os.environ['KILIX_DATA_HOME']).name == 'fake content' and
+         (pathlib.Path(os.environ['KILIX_LICENSE_RECEIPTS']) / 'covered').is_file())
+sys.exit(0 if valid else 1)
+''')
+        launcher.chmod(0o700)
+        nvr = self.root / "private nvr"
+        self.env.update(KILIX_NVR_HOME=str(nvr), KILIX_HOME=str(host),
+                        KILIX_DATA_HOME=str(data), KILIX_LICENSE_RECEIPTS=str(receipts))
+        installed = self.run_nvr("service", "install")
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        snapshot = nvr / "state/service.env"
+        values = dict(item.split("=", 1) for item in shlex.split(snapshot.read_text()))
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        # Run the real, read-only authority helper in only the service snapshot
+        # and a minimal system environment; the policy and receipt are fakes.
+        helper = Path(__file__).resolve().parents[1] / "third_party/kilix-sound-detect/tools"
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                "from kilix_sound_runtime import require_content_authority; "
+                "require_content_authority()")
+        env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", **values}
+        def verify():
+            return subprocess.run([sys.executable, "-I", "-B", "-c", code, str(helper)],
+                                  env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(verify().returncode, 0)
+        gate.unlink()
+        denied = verify()
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("covering licence receipt", denied.stderr)
+
     def test_executable_with_spaces_is_quoted(self):
         self.prepare_existing_directories()
         binary = self.root / "program files/nvr"
@@ -153,7 +206,7 @@ if 'kilix-nvr-prune.timer' in sys.argv and os.environ.get('FAIL_TIMER') in sys.a
         result = self.run_nvr("service", "install", binary=binary)
         self.assertEqual(result.returncode, 0, result.stderr)
         unit = (self.home / ".config/systemd/user/kilix-nvr.service").read_text()
-        self.assertIn('ExecStart="' + str(binary) + '" run', unit)
+        self.assertIn('ExecStart="' + str(binary.resolve()) + '" run', unit)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd parser unavailable")
     def test_generated_units_pass_the_systemd_parser_without_warnings(self):
@@ -171,6 +224,11 @@ if 'kilix-nvr-prune.timer' in sys.argv and os.environ.get('FAIL_TIMER') in sys.a
         result = self.run_nvr("service", "install", binary=binary)
         self.assertEqual(result.returncode, 0, result.stderr)
         directory = self.home / ".config/systemd/user"
+        # Verify these units in a closed fixture graph. Loading the host's
+        # user targets also loads unrelated installed units and generators.
+        self.env["SYSTEMD_UNIT_PATH"] = str(directory)
+        for target in ("basic.target", "shutdown.target", "timers.target"):
+            (directory / target).write_text("[Unit]\nDescription=Fixture target\n")
         units = [str(directory / name) for name in
                  ("kilix-nvr.service", "kilix-nvr-prune.service", "kilix-nvr-prune.timer")]
         result = subprocess.run(["systemd-analyze", "--user", "verify", *units],

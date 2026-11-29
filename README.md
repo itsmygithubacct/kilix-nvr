@@ -135,6 +135,8 @@ whether it raises an event or suppresses one. Events live on disk by camera and
 timestamp, and SQLite is a rebuildable index over them. The reasons are in
 [docs/design.md](docs/design.md) and [docs/zones-and-tracking.md](docs/zones-and-tracking.md).
 
+The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yolox run`. These commands verify existing runtimes without installing or changing selection. The recorder accepts all nine sound classes and continued sound refreshes its five-second event quiet interval. Sound can open an event without motion; preclusive motion zones still suppress object requests. Provider outages remain explicit, and the live view marks unavailable providers. Sound strips display PCM amplitude and therefore have no class-probability threshold line.
+
 ## Documentation
 
 - [docs/zones-and-tracking.md](docs/zones-and-tracking.md): tracks, parked
