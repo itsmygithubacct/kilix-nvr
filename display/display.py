@@ -433,6 +433,7 @@ class Wall:
         self.subjects = []
         self.findings = []
         self.policies = {}
+        self.custom = {}
         self.detection_rows = []
         self.expanded_detectors = set()
         self.subject_playback = False
@@ -465,6 +466,7 @@ class Wall:
         src = self.sources
         self.local = self.update("Kilix cameras", 30, src.archive, "cameras") or []
         self.policies = self.update("Kilix policies", 30, src.archive, "policies") or {}
+        self.custom = self.update("Kilix detectors", 30, src.archive, "detectors") or {}
         self.frigate = (
             (self.update("Frigate cameras", 5, src.frigate_cameras) or {})
             if src.api
@@ -1155,6 +1157,7 @@ class Wall:
                 policy = self.policies.get(camera) if isinstance(self.policies, dict) else None
                 if policy:
                     options.append("Disable motion" if policy.get("motion") else "Enable motion")
+                options += detector_options(self.custom, camera)
                 options += ["Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
@@ -1195,6 +1198,15 @@ class Wall:
             self.export_path = result.read_text()
         self.message("Saving to " + self.export_path)
         self.export_job = self.pool.submit(copy_media, item, self.export_path, self.sources)
+
+
+def detector_options(custom, camera):
+    """Right-click entries that attach or detach each installed detector."""
+    if not isinstance(custom, dict):
+        return []
+    attached = set((custom.get("attached") or {}).get(camera, []))
+    names = sorted(set(custom.get("available") or []) | attached)
+    return [("Stop detector " if n in attached else "Use detector ") + n for n in names]
 
 
 def drag_guide(t, wall, pixels):

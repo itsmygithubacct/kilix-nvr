@@ -226,6 +226,16 @@ class DisplayTests(unittest.TestCase):
                 actions = [action for _, action in wall.context_targets]
                 self.assertIn(offered, actions)
                 self.assertIn("Detectors", actions)
+            # Installed detectors are offered per camera: use or stop.
+            wall.custom = {"available": ["dogs", "plates"], "attached": {"front": ["dogs"]}}
+            wall.context = (10, 10, "front", ("live", None))
+            wall.draw(2400, 1400, font)
+            actions = [action for _, action in wall.context_targets]
+            self.assertIn("Stop detector dogs", actions)
+            self.assertIn("Use detector plates", actions)
+            self.assertEqual(display.detector_options(wall.custom, "side"),
+                             ["Use detector dogs", "Use detector plates"])
+            self.assertEqual(display.detector_options(None, "side"), [])
         finally:
             wall.pool.shutdown()
 

@@ -114,6 +114,12 @@ findings has a collapsed group row, `▸ plates (12)`; clicking it expands the
 detector's findings newest first, each opening the camera's footage at that
 moment as the other rows do.
 
+Right-clicking a camera lists every installed detector (a `kilix-detect-*`
+on the recorder's `PATH` or in `~/.local/bin`, or a `KILIX_DETECTOR_*` in the
+service's env file) as **Use detector NAME**, or **Stop detector NAME** when
+the camera already runs it. Use attaches it in `motion` mode; change the mode
+under **Detectors**. Like other settings it takes effect on **Apply changes**.
+
 The camera manager's camera menu gains **Detectors**, which lists a camera's
 attachments and adds, changes or removes one.
 

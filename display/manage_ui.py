@@ -205,6 +205,13 @@ def camera_action(mgr, ui, action, name, rows):
             ui.notice(name, mgr.native("zone", "add", name, zone, *settings.split()))
     elif action == "Detectors":
         edit_detectors(mgr, ui, name)
+    elif action.startswith(("Use detector ", "Stop detector ")):
+        detector = action.split()[-1]
+        if action.startswith("Use"):
+            ui.notice(name, mgr.detector("add", name, detector, ["mode=motion"]))
+        else:
+            ui.confirm(name, f"Stop detector {detector}? Its findings are kept until they expire.")
+            ui.notice(name, mgr.detector("remove", name, detector))
     elif action in ("Enable motion", "Disable motion"):
         state = "on" if action == "Enable motion" else "off"
         ui.notice(name, mgr.configure(name, ["motion=" + state]))

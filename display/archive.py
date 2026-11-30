@@ -18,6 +18,52 @@ ROOT = Path(
 ).expanduser()
 
 
+DETECTOR_NAME = re.compile(r"[a-z0-9_-]{1,31}")
+
+
+def custom_detectors():
+    """Detectors the camera menu can offer, and what each camera runs.
+
+    Available: any kilix-detect-NAME on PATH or in ~/.local/bin, and any
+    KILIX_DETECTOR_NAME in this environment or the service's env file
+    (docs/custom-detectors.md has the lookup the recorder itself uses).
+    """
+    found = set()
+    dirs = os.environ.get("PATH", "").split(os.pathsep)
+    dirs.append(str(Path("~/.local/bin").expanduser()))
+    for directory in dirs:
+        try:
+            for entry in os.scandir(directory or "."):
+                name = entry.name[len("kilix-detect-"):]
+                if (entry.name.startswith("kilix-detect-") and DETECTOR_NAME.fullmatch(name)
+                        and os.access(entry.path, os.X_OK)):
+                    found.add(name)
+        except OSError:
+            continue
+    keys = list(os.environ)
+    try:
+        keys += [line.split("=", 1)[0].strip()
+                 for line in (ROOT / "state/service.env").read_text().splitlines()]
+    except OSError:
+        pass
+    for key in keys:
+        if key.startswith("KILIX_DETECTOR_"):
+            name = key[len("KILIX_DETECTOR_"):].lower()
+            if DETECTOR_NAME.fullmatch(name):
+                found.add(name)
+    attached = {}
+    policy = ROOT / "state/cameras.db"
+    if policy.exists():
+        try:
+            with sqlite3.connect(policy.resolve().as_uri() + "?mode=ro", uri=True) as con:
+                for camera, name in con.execute(
+                        "SELECT camera, name FROM detector ORDER BY camera, name"):
+                    attached.setdefault(camera, []).append(name)
+        except sqlite3.OperationalError:
+            pass  # a policy DB from before custom detectors
+    return {"available": sorted(found), "attached": attached}
+
+
 def cameras():
     root = Path(
         os.environ.get("KILIX_RTSP_HOME", "~/.local/gpu_terminal/kilix-rtsp")
@@ -113,6 +159,8 @@ def read_archive(action, camera="", stamp=""):
         with sqlite3.connect(policy.resolve().as_uri() + "?mode=ro", uri=True) as con:
             return {name: {"motion": bool(motion)}
                     for name, motion in con.execute("SELECT name, motion FROM camera")}
+    if action == "detectors":
+        return custom_detectors()
     db = ROOT / "state/events.db"
     rows = []
     if db.exists():

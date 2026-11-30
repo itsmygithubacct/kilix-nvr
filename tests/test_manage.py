@@ -88,3 +88,27 @@ with tempfile.TemporaryDirectory() as temp:
     import archive
     archive.ROOT = root / "nvr"
     assert archive.read_archive("policies")["side"] == {"motion": True}
+
+    # Right-click use/stop of an installed detector.
+    tools = root / "bin"
+    tools.mkdir()
+    (tools / "kilix-detect-dogs").write_text("#!/bin/sh\n")
+    (tools / "kilix-detect-dogs").chmod(0o755)
+    os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+    os.environ["KILIX_DETECTOR_PLATES"] = "true"
+    manage_ui.camera_action(mgr, Scripted(), "Use detector dogs", "side", mgr.list())
+    assert [(d["name"], d["mode"]) for d in mgr.detectors("side")] == [("dogs", "motion")]
+    found = archive.read_archive("detectors")
+    assert {"dogs", "plates"} <= set(found["available"])
+    assert found["attached"] == {"side": ["dogs"]}
+    manage_ui.camera_action(mgr, Scripted(), "Stop detector dogs", "side", mgr.list())
+    assert mgr.detectors("side") == []
+    import manage
+    assert manage.menu_action("Use detector dogs") == "Use detector dogs"
+    for bad in ("Use detector ../x", "Frobnicate"):
+        try:
+            manage.menu_action(bad)
+        except Exception:
+            pass
+        else:
+            raise AssertionError(bad)

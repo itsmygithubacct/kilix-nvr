@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import json
+import re
 import subprocess
 import sys
 
@@ -27,6 +28,18 @@ def get_streams(stdin):
     ]
 
 
+MENU_ACTIONS = (
+    "Configure", "Edit streams", "Check video", "Remove", "Paint motion mask",
+    "List zones", "Add zone", "Paint zones", "Remove zone", "Apply changes", "Adopt", "Detectors",
+    "Enable motion", "Disable motion")
+
+
+def menu_action(value):
+    if value in MENU_ACTIONS or re.fullmatch(r"(Use|Stop) detector [a-z0-9_-]{1,31}", value):
+        return value
+    raise argparse.ArgumentTypeError(f"unknown action {value!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="kilix nvr camera", description=__doc__)
     subs = parser.add_subparsers(dest="action")
@@ -39,10 +52,9 @@ def main():
         sub = subs.add_parser(action, help=helptext)
         if action == "tui":
             sub.add_argument("name", nargs="?", help="Open options for this camera")
-            sub.add_argument("--action", dest="menu_action", choices=[
-                "Configure", "Edit streams", "Check video", "Remove", "Paint motion mask",
-                "List zones", "Add zone", "Paint zones", "Remove zone", "Apply changes", "Adopt", "Detectors",
-                "Enable motion", "Disable motion"])
+            sub.add_argument("--action", dest="menu_action", type=menu_action,
+                             metavar="ACTION", help="; ".join(MENU_ACTIONS)
+                             + "; Use detector NAME; Stop detector NAME")
         if action == "list":
             sub.add_argument("--json", action="store_true")
     for action, helptext in (
