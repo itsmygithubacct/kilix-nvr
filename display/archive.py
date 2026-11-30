@@ -167,6 +167,39 @@ def candidates(camera, spec):
     return rows
 
 
+def footage_at(camera, at):
+    """(path, offset) of the retained video holding moment `at`: a full-video
+    segment, else an event clip; (None, 0) when none is kept."""
+    for seg_start, path in reversed(segments(camera)):
+        if seg_start <= at < seg_start + 60:
+            return path, at - seg_start
+        if seg_start <= at:
+            break
+    db = ROOT / "state/events.db"
+    if db.exists():
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            for started, ended, path in con.execute(
+                    """SELECT e.started, e.ended, m.path FROM event e JOIN media m ON m.event=e.id
+                    WHERE e.camera=? AND m.kind='clip' AND e.started <= ? AND e.started >= ?
+                    ORDER BY e.started DESC""", (camera, at, at - 3600)):
+                if at <= max(ended, started + 1) and Path(path).is_file():
+                    return path, at - started
+    return None, 0.0
+
+
+def finding_thumbnail(camera, at):
+    """A small JPEG of the moment a custom detector reported, for the camera
+    wall's Custom detections panel."""
+    path, offset = footage_at(camera, at)
+    if not path:
+        raise FileNotFoundError("no retained video at that moment")
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "%.3f" % max(0.0, offset),
+         "-i", path, "-frames:v", "1", "-vf", "scale=240:-2", "-threads", "1",
+         "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
+        timeout=10, check=True)
+
+
 def frame(spec):
     """One full-resolution PNG from a recorder file, for the training GUI.
 
@@ -288,6 +321,8 @@ def read_archive(action, camera="", stamp=""):
         return candidates(camera, stamp)
     if action == "frame":
         return frame(stamp)
+    if action == "finding_thumbnail":
+        return finding_thumbnail(camera, float(stamp))
     db = ROOT / "state/events.db"
     rows = []
     if db.exists():

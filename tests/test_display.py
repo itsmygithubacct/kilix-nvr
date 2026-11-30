@@ -196,27 +196,46 @@ class DisplayTests(unittest.TestCase):
                                ("Kilix findings", "findings")):
                 wall.results[key] = values[value]
             wall.tick()
-            self.assertEqual([kind for kind, _ in wall.detection_rows],
-                             ["subject", "group", "group"])
-            self.assertEqual(wall.detection_rows[1][1], ("parcels", 1))
-            self.assertEqual(wall.detection_rows[2][1], ("plates", 2))
-            wall.cached_thumbnail = lambda event: None
+            # Detections is humans and animals only; findings have their own panel.
+            self.assertEqual([kind for kind, _ in wall.detection_rows], ["subject"])
+            thumbs = []
+            wall.cached_thumbnail = lambda event, finding=False: thumbs.append((event, finding))
             font = ImageFont.truetype("DejaVuSans.ttf", 28)
-            wall.draw(2400, 1400, font)
+            wall.show_recents = False      # all of these are recent; see test_camera_groups
+            frame = wall.draw(2400, 1400, font)
+            # One card per detector, newest detector first, each with a thumbnail.
+            self.assertEqual([f[3] for f in wall.custom_rows], ["parcels", "plates"])
+            self.assertEqual(wall.custom_groups, {wall.custom_rows[0]: 1, wall.custom_rows[1]: 2})
+            self.assertTrue(all(finding for _, finding in thumbs))
+            self.assertEqual({e[3] for e, _ in thumbs}, {"parcels", "plates"})
             toggles = [args for _, action, args in wall.targets
                        if action == wall.toggle_detector]
             self.assertEqual(toggles, [("parcels",), ("plates",)])
+            # The panel sits between Motion clips and Detections.
+            heads = [box for box, action, _ in wall.targets if action == wall.open_finding]
+            self.assertTrue(all(wall.panel_boundary <= b[1] < wall.custom_boundary for b in heads))
+            self.assertLess(wall.custom_boundary, wall.record_boundary)
+            subject_rows = [box for box, action, _ in wall.targets if action == wall.open_subject]
+            self.assertTrue(all(b[1] > wall.custom_boundary for b in subject_rows))
+            wall.show_recents = False
             wall.toggle_detector("plates")
-            self.assertEqual([kind for kind, _ in wall.detection_rows],
-                             ["subject", "group", "group", "finding", "finding"])
             wall.draw(2400, 1400, font)
+            self.assertEqual([(f[0], f[3]) for f in wall.custom_rows],
+                             [("front", "parcels"), ("side", "plates"), ("front", "plates")])
             opened = [args[0] for _, action, args in wall.targets
                       if action == wall.open_finding]
-            self.assertEqual(opened[0][:2], ("side", now-5))
-            wall.open_finding(opened[0])
+            self.assertEqual(opened[1][:2], ("side", now-5))
+            wall.open_finding(opened[1])
             self.assertEqual((wall.camera, wall.anchor), ("side", now-5))
             wall.toggle_detector("plates")
-            self.assertEqual(len(wall.detection_rows), 3)
+            wall.draw(2400, 1400, font)
+            self.assertEqual(len(wall.custom_rows), 2)
+            # Scrolling over the panel scrolls it.
+            wall.focus_panel = "custom"
+            wall.custom_page = 1
+            wall.scroll(1)
+            self.assertEqual(wall.custom_offset, 1)
+            del frame
             # The camera menu offers the motion toggle that applies.
             wall.local = ["front", "side"]
             wall.policies = {"front": {"motion": True}, "side": {"motion": False}}
@@ -245,17 +264,31 @@ class DisplayTests(unittest.TestCase):
             wall = display.Wall(Mock(), path)
             wall.names = wall.events = []
             wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
-            for x, y, new_x, new_y in ((600, 240, 550, 240), (850, 400, 850, 360),
-                                       (850, 600, 850, 640)):
+            self.assertEqual((wall.panel_boundary, wall.custom_boundary, wall.record_boundary),
+                             (288, 448, 608))
+            for x, y, new_x, new_y in ((600, 240, 550, 240), (850, 288, 850, 260),
+                                       (850, 448, 850, 420), (850, 608, 850, 640)):
                 wall.input(1, x, y, 0)
                 wall.input(5, new_x, new_y, 0)
                 wall.input(6, new_x, new_y, 0)
                 wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
-            self.assertEqual((wall.split, wall.panel_boundary, wall.record_boundary), (550, 360, 640))
+            self.assertEqual((wall.split, wall.panel_boundary, wall.custom_boundary,
+                              wall.record_boundary), (550, 260, 420, 640))
+            # A divider cannot cross its neighbour.
+            wall.input(1, 850, 420, 0)
+            wall.input(5, 850, 100, 0)
+            wall.input(6, 850, 100, 0)
+            wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+            self.assertGreater(wall.custom_boundary, wall.panel_boundary)
             restored = display.Wall(Mock(), path)
             self.assertEqual(restored.layout, wall.layout)
             restored.pool.shutdown()
             wall.pool.shutdown()
+            # A three-panel layout saved before Custom detections still loads.
+            path.write_text("[0.5, 0.5, 0.8]")
+            old = display.Wall(Mock(), path)
+            self.assertEqual(old.layout, [0.5, 0.32, 0.5, 0.8])
+            old.pool.shutdown()
 
     def test_drag_guide_coalesces_moves_and_commits_release(self):
         wall = display.Wall(Mock())
@@ -278,6 +311,30 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(terminal.display_guide.call_args.args[-2], 430)
             self.assertIsNone(wall.drag_divider)
             self.assertEqual(wall.layout[0], 440 / 800)
+        finally:
+            wall.pool.shutdown()
+
+    def test_recordings_use_two_columns_when_long_and_wide(self):
+        wall = display.Wall(Mock())
+        try:
+            wall.names = ["front"]
+            wall.events = []
+            wall.local, wall.frigate = ["front"], {}
+            rows = [(i * 60.0, i * 60.0 + 60, "Recording", f"p{i}", "Kilix") for i in range(60)]
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            for count, width, expected in ((3, 2400, 1), (60, 2400, 2), (60, 700, 1)):
+                wall.record_rows = [("front", None)] + [("front", r) for r in rows[:count]]
+                wall.record_scroll = 0
+                wall.draw(width, 900, font)
+                self.assertEqual(wall.record_cols, expected, (count, width))
+                opened = [box for box, action, _ in wall.targets if action == wall.open_recording]
+                lefts = sorted({box[0] for box in opened})
+                self.assertEqual(len(lefts), expected)
+                if expected == 2:
+                    # Down the first column, then the second; twice a column per page.
+                    self.assertEqual(len(opened) + 1, 2 * wall.record_rows_per_col)
+                    first = [b for b in opened if b[0] == lefts[0]]
+                    self.assertEqual(len(first) + 1, wall.record_rows_per_col)
         finally:
             wall.pool.shutdown()
 
@@ -358,7 +415,7 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(wall.command[:2], ("Save as…", name))
             self.assertIsNone(wall.context)
             self.assertIsNone(wall.camera)
-            self.assertGreater(wall.panel_boundary, wall.record_boundary - wall.panel_boundary)
+            self.assertGreater(wall.panel_boundary, wall.record_boundary - wall.custom_boundary)
             self.assertEqual(wall.subjects, src.objects.return_value)
             header = next(box for box, action, _ in wall.targets if action == wall.toggle_recordings)
             wall.input(1, header[0]+8, header[1]+4, 0)

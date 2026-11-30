@@ -288,12 +288,16 @@ one from the same camera. When playback starts from Motion clips, the buttons
 step between detections, including person detections. When it starts from
 Camera recordings, they step between recording files.
 
+**Custom detections**, between Motion clips and Detections, works like
+Motion clips: a thumbnail card per custom detector for its newest finding,
+`▸ name (count)`; click the name to expand a card per finding, and click a
+card to open the camera's footage at that moment.
+
 **Detections** lists retained human and animal clips across watched
 cameras, newest first. Each row shows the detection time, camera, and label.
 Click a row to play it or scroll this section to browse older detections.
-Below them, each custom detector with findings has a collapsed group,
-`▸ name (count)`; click it to list that detector's findings and click a
-finding to open the camera's footage at that moment. Add or change a
+**Camera recordings** uses two columns when its list is longer than the
+panel and the panel is wide enough. Add or change a
 camera's custom detectors with **Detectors** in the camera menu.
 
 Drag the vertical divider to resize Live cameras. Drag either horizontal

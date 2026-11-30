@@ -108,11 +108,22 @@ wall reads them through `archive.py findings`.
 
 ## Camera wall
 
-The right-hand middle panel is now **Detections**. Its first rows are the
-human and animal detections as before. Below them, each custom detector with
-findings has a collapsed group row, `▸ plates (12)`; clicking it expands the
-detector's findings newest first, each opening the camera's footage at that
-moment as the other rows do.
+The right-hand column is, top to bottom: **Motion clips**, **Custom
+detections**, **Detections** (human and animal subjects) and **Camera
+recordings**, with draggable dividers between them. A layout saved with the
+older three panels loads with Custom detections taking the lower part of
+the old Motion clips panel.
+
+Custom detections works as Motion clips does: a thumbnail card per
+detector showing its newest finding, `▸ pets (11)` with the label, time and
+camera; clicking the name expands the group into a card per finding, and
+**Recents · 15m** also shows the last quarter hour's. Each thumbnail is the
+moment from retained video (a full-video segment, else an event clip);
+clicking a card opens the camera's footage there. A finding whose video has
+expired keeps an empty thumbnail.
+
+Camera recordings flows into a second column when its list is longer than
+the panel and the panel is wide enough for two.
 
 Right-clicking a camera lists every installed detector (a `kilix-detect-*`
 on the recorder's `PATH` or in `~/.local/bin`, or a `KILIX_DETECTOR_*` in the

@@ -55,7 +55,7 @@ class Sources:
         args = [action] + ([camera] if camera else [])
         if stamp:
             args.append(str(stamp))
-        binary = action in ("snapshot", "thumbnail", "frame")
+        binary = action in ("snapshot", "thumbnail", "frame", "finding_thumbnail")
         if self.host or binary:
             cmd = (
                 self.ssh + [shlex.join(["python3", "-", *args])]
@@ -160,6 +160,15 @@ class Sources:
         else:
             path = f"/api/{urllib.parse.quote(cam, safe='')}/recordings/{stamp + 0.1}/snapshot.png"
             data = request(self.api + path, raw=True)
+        with Image.open(io.BytesIO(data)) as image:
+            image.thumbnail((160, 100))
+            return image.convert("RGB")
+
+    def finding_thumbnail(self, finding):
+        from PIL import Image
+
+        cam, stamp = finding[0], finding[1]
+        data = self.archive("finding_thumbnail", cam, stamp)
         with Image.open(io.BytesIO(data)) as image:
             image.thumbnail((160, 100))
             return image.convert("RGB")
@@ -362,18 +371,25 @@ def grouped_clips(events, expanded, now, show_recents=True):
     return visible, {rows[0]: len(rows) for rows in groups.values()}
 
 
-def detection_rows(subjects, findings, expanded):
-    """The Detections panel: human and animal rows, then one collapsible
-    group per custom detector, the most recently active first."""
-    rows = [("subject", event) for event in subjects]
+def detection_rows(subjects):
+    """The Detections panel: human and animal rows."""
+    return [("subject", event) for event in subjects]
+
+
+def custom_cards(findings, expanded, now, show_recents=True):
+    """The Custom detections panel, laid out as Motion clips is: one card per
+    detector for its newest finding, which opens the group, then the rest of
+    an expanded group's findings and any from the last 15 minutes.  Returns
+    the visible findings (camera, at, label, detector), newest detector
+    first, and the size of each group keyed by its head card."""
     groups = {}
     for finding in findings:  # newest first
         groups.setdefault(finding[3], []).append(finding)
+    visible = []
     for name, items in groups.items():
-        rows.append(("group", (name, len(items))))
-        if name in expanded:
-            rows.extend(("finding", item) for item in items)
-    return rows
+        visible.extend(item for index, item in enumerate(items)
+                       if index == 0 or name in expanded or (show_recents and item[1] >= now - 900))
+    return visible, {items[0]: len(items) for items in groups.values()}
 
 
 ANIMATE_LABELS = frozenset("""
@@ -386,7 +402,9 @@ ANIMATE_LABELS = frozenset("""
 class Wall:
     def __init__(self, sources, layout_path=None):
         self.layout_path = layout_path
-        self.layout = [0.60, 0.50, 0.75]
+        # Left/right split, then the bottoms of Motion clips, Custom
+        # detections and Detections; Camera recordings takes the rest.
+        self.layout = [0.60, 0.36, 0.56, 0.76]
         self.drag_divider = None
         if layout_path:
             try:
@@ -394,6 +412,12 @@ class Wall:
                 if (isinstance(saved, list) and len(saved) == 3
                         and all(type(v) in (int, float) and math.isfinite(v) for v in saved)
                         and 0 < saved[0] < 1 and 0 < saved[1] < saved[2] < 1):
+                    # A layout from before Custom detections: it takes the
+                    # lower part of the old Motion clips panel.
+                    saved = [saved[0], saved[1] * 0.64, saved[1], saved[2]]
+                if (isinstance(saved, list) and len(saved) == 4
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in saved)
+                        and 0 < saved[0] < 1 and 0 < saved[1] < saved[2] < saved[3] < 1):
                     self.layout = saved
             except (ValueError, OSError):
                 pass
@@ -411,6 +435,7 @@ class Wall:
         self.targets = []
         self.scrubber = None
         self.clip_page = self.record_page = 1
+        self.record_cols = self.record_rows_per_col = 1
         self.show_recents = True
         self.expanded_cameras = set()
         self.expanded_recordings = set()
@@ -430,6 +455,10 @@ class Wall:
         self.recordings = []
         self.record_scroll = 0
         self.subject_offset = 0
+        self.custom_offset = 0
+        self.custom_page = 1
+        self.custom_rows = []
+        self.custom_groups = {}
         self.subjects = []
         self.findings = []
         self.policies = {}
@@ -509,8 +538,7 @@ class Wall:
         self.findings = sorted({tuple(row) for row in found
                                 if len(row) == 4 and row[0] in self.names},
                                key=lambda r: (-r[1], r[3], r[0], r[2]))
-        self.detection_rows = detection_rows(self.subjects, self.findings,
-                                             self.expanded_detectors)
+        self.detection_rows = detection_rows(self.subjects)
         inputs = []
         ready = True
         for cam in sorted(self.expanded_recordings | ({self.camera} if self.camera else set())):
@@ -663,8 +691,6 @@ class Wall:
 
     def toggle_detector(self, name):
         self.expanded_detectors.symmetric_difference_update({name})
-        self.detection_rows = detection_rows(self.subjects, self.findings,
-                                             self.expanded_detectors)
 
     def open_finding(self, finding):
         cam, stamp, _label, _detector = finding
@@ -683,6 +709,8 @@ class Wall:
             self.events_offset = max(
                 0, min(self.events_offset + step, len(self.clips) - self.clip_page)
             )
+        elif self.focus_panel == "custom":
+            self.custom_offset = max(0, min(self.custom_offset + step, len(self.custom_rows) - self.custom_page))
         elif self.focus_panel == "subjects":
             self.subject_offset = max(0, min(self.subject_offset + step, len(self.detection_rows) - self.subject_page))
         else:
@@ -691,7 +719,7 @@ class Wall:
                 min(self.record_scroll + step, len(self.record_rows) - self.record_page),
             )
 
-    def cached_thumbnail(self, event):
+    def cached_thumbnail(self, event, finding=False):
         for key, future in list(self.thumb_jobs.items()):
             if future.done():
                 try:
@@ -708,9 +736,9 @@ class Wall:
             if image is not None or time.monotonic() - stamp < 90:
                 return image
         if event not in self.thumb_jobs and len(self.thumb_jobs) < 4:
-            self.thumb_jobs[event] = self.pool.submit(
-                self.sources.thumbnail, event, event in self.local_events
-            )
+            self.thumb_jobs[event] = (
+                self.pool.submit(self.sources.finding_thumbnail, event) if finding
+                else self.pool.submit(self.sources.thumbnail, event, event in self.local_events))
         return None
 
     def request_manager(self):
@@ -731,12 +759,14 @@ class Wall:
 
     def resize_panels(self, x, y):
         w, h = self.wall_size
-        if self.drag_divider == 0:
+        index = self.drag_divider
+        if index == 0:
             self.layout[0] = min(max(x, self.min_width), w - self.min_width) / w
-        elif self.drag_divider == 1:
-            self.layout[1] = min(max(y, self.min_height), self.record_boundary - self.min_height) / h
-        else:
-            self.layout[2] = min(max(y, self.panel_boundary + self.min_height), h - self.min_height) / h
+            return
+        edges = [0, self.panel_boundary, self.custom_boundary, self.record_boundary, h]
+        low = edges[index - 1] + (self.min_height if index > 1 else self.min_height)
+        high = edges[index + 1] - self.min_height
+        self.layout[index] = min(max(y, low), high) / h
 
     def input(self, kind, x, y, value):
         if self.drag_divider is not None:
@@ -755,7 +785,8 @@ class Wall:
             if abs(x - self.split) <= self.grip_radius:
                 self.drag_divider = 0
             elif x > self.split:
-                for index, edge in enumerate((self.panel_boundary, self.record_boundary), 1):
+                for index, edge in enumerate((self.panel_boundary, self.custom_boundary,
+                                              self.record_boundary), 1):
                     if abs(y - edge) <= self.grip_radius:
                         self.drag_divider = index
                         break
@@ -811,9 +842,10 @@ class Wall:
             return True
         if kind in (1, 2) and x >= self.split:
             self.focus_panel = ("clips" if y < self.panel_boundary else
+                                "custom" if y < self.custom_boundary else
                                 "subjects" if y < self.record_boundary else "recordings")
         if kind == 3 and value == 9:
-            panels = ("clips", "subjects", "recordings")
+            panels = ("clips", "custom", "subjects", "recordings")
             self.focus_panel = panels[(panels.index(self.focus_panel) + 1) % len(panels)]
         if kind == 2 or (kind == 3 and value in (ord("j"), ord("k"))):
             self.scroll(value * 3 if kind == 2 else (1 if value == ord("j") else -1))
@@ -994,11 +1026,14 @@ class Wall:
             self.clips, group_sizes = grouped_clips(
                 self.clips, self.expanded_cameras, time.time(), self.show_recents
             )
-        boundary = self.panel_boundary = min(h - 2 * self.min_height,
+        boundary = self.panel_boundary = min(h - 3 * self.min_height,
                                              max(self.min_height, round(h * self.layout[1])))
+        custom_top = boundary
+        custom_bottom = self.custom_boundary = min(h - 2 * self.min_height,
+                                                   max(boundary + self.min_height, round(h * self.layout[2])))
         record_top = self.record_boundary = min(h - self.min_height,
-                                                max(boundary + self.min_height, round(h * self.layout[2])))
-        self.subject_page = max(0, (record_top - boundary - line - pad) // line)
+                                                max(custom_bottom + self.min_height, round(h * self.layout[3])))
+        self.subject_page = max(0, (record_top - custom_bottom - line - pad) // line)
         self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
@@ -1015,7 +1050,18 @@ class Wall:
                 thumb_h = max(thumb_w * 9 // 16, 2 * (compact.size + 3))
         clip_step = thumb_h + pad
         self.clip_page = card_cols * max(1, (boundary - line - pad) // clip_step)
-        self.record_page = max(1, (h - record_top - line - pad) // line)
+        self.custom_rows, self.custom_groups = custom_cards(self.findings, self.expanded_detectors,
+                                                       time.time(), self.show_recents)
+        self.custom_page = card_cols * max(1, (custom_bottom - custom_top - line - pad) // clip_step)
+        self.custom_offset = max(0, min(self.custom_offset, len(self.custom_rows) - self.custom_page))
+        record_rows_fit = max(1, (h - record_top - line - pad) // line)
+        # Two columns when the list overflows and both fit side by side.
+        widest = max([d.textlength(f"▾ {cam}", font=font) for cam in self.names] +
+                     [d.textlength("    12/31 23:59:59   Motion clip", font=font)])
+        self.record_cols = 2 if (len(self.record_rows) > record_rows_fit
+                                 and w - split >= 2 * (widest + 4 * pad)) else 1
+        self.record_rows_per_col = record_rows_fit
+        self.record_page = record_rows_fit * self.record_cols
         if self.motion_anchor:
             event, visible_row = self.motion_anchor
             try:
@@ -1030,6 +1076,38 @@ class Wall:
         )
         d.line((split, 0, split, h), fill="#41545d")
         d.line((split, boundary, w, boundary), fill="#41545d")
+        d.line((split, custom_bottom, w, custom_bottom), fill="#41545d")
+        text(split + pad, custom_top + pad, f"Custom detections   {len(self.findings)}", accent)
+        if not self.custom_rows:
+            text(split + pad, custom_top + line + pad, "No custom detections", muted)
+        for i, finding in enumerate(self.custom_rows[self.custom_offset:self.custom_offset + self.custom_page]):
+            cam, stamp, label, detector = finding
+            y = custom_top + line + pad + (i // card_cols) * clip_step
+            left = split + (i % card_cols) * (w - split) // card_cols
+            right = split + ((i % card_cols) + 1) * (w - split) // card_cols
+            bottom = min(custom_bottom, y + clip_step)
+            head = finding in self.custom_groups
+            self.media_targets.append(((left, y, right, bottom), cam, ("finding", None)))
+            inset = 0 if head else pad * 2
+            thumb = (left + pad + inset, y, left + pad + inset + thumb_w, y + thumb_h)
+            d.rectangle(thumb, fill="#253239")
+            image = self.cached_thumbnail(finding, finding=True)
+            if image is not None:
+                picture(image, thumb)
+            tx = thumb[2] + pad
+            if head:
+                marker = "▾" if detector in self.expanded_detectors else "▸"
+                d.text((tx, y), f"{marker} {detector} ({self.custom_groups[finding]})",
+                       font=card_font, fill=ink)
+                self.targets.append(((tx, y, right, y + card_font.size + 2),
+                                     self.toggle_detector, (detector,)))
+            else:
+                d.text((tx, y), cam, font=card_font, fill=ink)
+            when = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
+            d.text((tx, y + card_font.size + 2),
+                   f"{when} · {label}" + (f" · {cam}" if head else ""),
+                   font=card_font, fill=accent)
+            self.targets.append(((left, y, right, bottom), self.open_finding, (finding,)))
         text(
             split + pad,
             pad,
@@ -1047,26 +1125,15 @@ class Wall:
             text(left, pad, label, accent)
             self.targets.append(((left - pad, 0, w, line + pad), self.toggle_recents, ()))
         d.line((split, record_top, w, record_top), fill="#41545d")
-        text(split + pad, boundary + pad,
-             f"Detections   {len(self.subjects) + len(self.findings)}", accent)
+        text(split + pad, custom_bottom + pad, f"Detections   {len(self.subjects)}", accent)
         if not self.detection_rows and self.subject_page:
-            text(split + pad, boundary + line + pad, "No retained detections", muted)
+            text(split + pad, custom_bottom + line + pad, "No retained detections", muted)
         rows = self.detection_rows[self.subject_offset:self.subject_offset + self.subject_page]
         for i, (kind, item) in enumerate(rows):
-            y = boundary + line + pad + i * line
+            y = custom_bottom + line + pad + i * line
             box = (split, y, w, y + line)
-            if kind == "group":
-                name, size = item
-                marker = "▾" if name in self.expanded_detectors else "▸"
-                text(split + pad, y, f"{marker} {name} ({size})", ink)
-                self.targets.append((box, self.toggle_detector, (name,)))
-                continue
             cam, stamp, label = item[:3]
             when = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-            if kind == "finding":
-                text(split + 3 * pad, y, f"{when}   {cam} · {label}", ink)
-                self.targets.append((box, self.open_finding, (item,)))
-                continue
             text(split + pad, y, f"{when}   {cam} · {label}", ink)
             self.targets.append((box, self.open_subject, (item,)))
             self.media_targets.append((box, cam, ("event", item)))
@@ -1109,30 +1176,36 @@ class Wall:
             )
         if not self.names:
             text(split + pad, record_top + line + pad, "No cameras available", muted)
+        column_width = (w - split) // self.record_cols
         for i, (cam, row) in enumerate(
             self.record_rows[self.record_scroll : self.record_scroll + self.record_page]
         ):
-            y = record_top + line + pad + i * line
+            column, at = divmod(i, self.record_rows_per_col)   # down, then across
+            x0 = split + column * column_width
+            x1 = x0 + column_width
+            y = record_top + line + pad + at * line
+            if column:
+                d.line((x0, y, x0, y + line), fill="#41545d")
             if row is None:
                 marker = "▾" if cam in self.expanded_recordings else "▸"
-                text(split + pad, y, f"{marker} {cam}", ink)
-                self.targets.append(((split, y, w, y + line), self.toggle_recordings, (cam,)))
+                text(x0 + pad, y, f"{marker} {cam}", ink)
+                self.targets.append(((x0, y, x1, y + line), self.toggle_recordings, (cam,)))
                 continue
             if isinstance(row, str):
-                text(split + 3 * pad, y, row, muted)
+                text(x0 + 3 * pad, y, row, muted)
                 continue
-            self.media_targets.append(((split, y, w, y + line), cam, ("row", row)))
+            self.media_targets.append(((x0, y, x1, y + line), cam, ("row", row)))
             stamp = dt.datetime.fromtimestamp(row[0]).strftime("%m/%d %H:%M:%S")
             text(
-                split + pad,
+                x0 + pad,
                 y,
                 f"    {stamp}   {row[4]}",
                 accent if row == self.selected else ink,
             )
             self.targets.append(
-                ((split, y, w, y + line), self.open_recording, (cam, row))
+                ((x0, y, x1, y + line), self.open_recording, (cam, row))
             )
-        for index, edge in enumerate((split, boundary, record_top)):
+        for index, edge in enumerate((split, boundary, custom_bottom, record_top)):
             color = accent if self.drag_divider == index else "#81969e"
             center = (split + w) // 2
             grip = ((edge, h // 2 - unit, edge, h // 2 + unit) if index == 0
