@@ -154,6 +154,15 @@ def read_archive(action, camera="", stamp=""):
                     check=True,
                 )
                 return
+            if action == "findings":
+                # Custom detectors (docs/custom-detectors.md).  A store from
+                # before them has no table, which means no findings.
+                try:
+                    return [list(row) for row in con.execute(
+                        """SELECT camera,at,label,detector FROM finding
+                        ORDER BY at DESC LIMIT 2000""")]
+                except sqlite3.OperationalError:
+                    return []
             if action == "subjects":
                 return con.execute("""
                     SELECT DISTINCT e.camera,e.started,d.label
@@ -178,7 +187,7 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action in ("events", "subjects"):
+    if action in ("events", "subjects", "findings"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows

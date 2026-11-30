@@ -64,3 +64,25 @@ test ! -e "$media"
 "$command_path" prune --dry-run --cap-mb 17592186044415 \
     >"$scratch/boundary"
 grep -q '^would remove ' "$scratch/boundary"
+
+# Custom detectors: policy, refusals, findings and an empty sweep.
+export KILIX_RTSP_HOME="$scratch/rtsp"
+"$command_path" add porch >/dev/null 2>&1
+"$command_path" detector add porch plates mode=motion labels=plate >"$scratch/det"
+grep -q 'note: porch has motion=off' "$scratch/det"
+if "$command_path" detector add porch plates >/dev/null 2>&1; then
+    printf 'a duplicate detector was accepted\n' >&2; exit 1
+fi
+if "$command_path" detector add porch plates2 mode=always >/dev/null 2>&1; then
+    printf 'an unknown mode was accepted\n' >&2; exit 1
+fi
+if "$command_path" detector add nowhere plates >/dev/null 2>&1; then
+    printf 'a detector on an unknown camera was accepted\n' >&2; exit 1
+fi
+"$command_path" detector set porch plates mode=sweep interval=5 >/dev/null
+test "$("$command_path" detector list porch --tsv)" = \
+    "$(printf 'porch\tplates\tsweep\t0.50\t5\tplate')"
+"$command_path" findings | grep -q '^no findings'
+"$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
+"$command_path" remove porch
+test -z "$("$command_path" detector list --tsv)"

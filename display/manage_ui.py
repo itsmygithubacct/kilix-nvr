@@ -203,6 +203,8 @@ def camera_action(mgr, ui, action, name, rows):
         else:
             settings = ui.entry(name, "Optional: inertia=N preclusive=yes loiter=S")
             ui.notice(name, mgr.native("zone", "add", name, zone, *settings.split()))
+    elif action == "Detectors":
+        edit_detectors(mgr, ui, name)
     elif action == "Paint zones":
         env = dict(os.environ, PATH=str(editor.parent) + os.pathsep + os.environ["PATH"])
         subprocess.run([mgr.binary, "zone", "paint", name], env=env, check=True)
@@ -210,8 +212,37 @@ def camera_action(mgr, ui, action, name, rows):
         perform(mgr, ui, "Apply" if action == "Apply changes" else action, name, rows)
 
 
+def detector_summary(rows):
+    if not rows:
+        return "No custom detectors."
+    return "\n".join(
+        f"{r['name']}: {r['mode']}, min_score {r['min_score']}, every {r['interval']}s"
+        + (f", labels {r['labels']}" if r["labels"] else "")
+        for r in rows
+    )
+
+
+def edit_detectors(mgr, ui, name):
+    """List, add, change or remove one custom detector.  Prompts only, so
+    the terminal and graphical managers share it."""
+    current = detector_summary(mgr.detectors(name))
+    words = ui.entry(
+        name,
+        current + "\n\nType add NAME mode=live|motion|sweep [labels=a,b] "
+        "[min_score=S] [interval=N], set NAME k=v..., or remove NAME.",
+    ).split()
+    if not words:
+        return
+    if len(words) < 2 or words[0] not in ("add", "set", "remove"):
+        raise Problem("Start with add, set or remove, then the detector name.")
+    verb, detector, settings = words[0], words[1], words[2:]
+    if verb == "remove":
+        ui.confirm(name, f"Remove detector {detector}? Its findings are kept until they expire.")
+    ui.notice(name, mgr.detector(verb, name, detector, settings))
+
+
 def actions(row):
-    return (["Configure"] if row["policy"] else ["Adopt"]) + [
+    return (["Configure", "Detectors"] if row["policy"] else ["Adopt"]) + [
         "Edit streams",
         "Check video",
         "Remove",
@@ -219,6 +250,8 @@ def actions(row):
 
 
 def perform(mgr, ui, action, name, rows):
+    if action == "Detectors":
+        return edit_detectors(mgr, ui, name)
     if action == "Apply":
         ui.confirm(
             "Apply saved settings",
@@ -290,7 +323,7 @@ class Graphical:
         bar = ttk.Frame(outer)
         bar.pack(fill="x", pady=10)
         self.controls = {}
-        for label in ("Configure", "Edit streams", "Check video", "Remove"):
+        for label in ("Configure", "Detectors", "Edit streams", "Check video", "Remove"):
             btn = ttk.Button(bar, text=label, command=lambda a=label: self.action(a))
             btn.pack(side="left", padx=(0, 4))
             self.controls[label] = btn

@@ -179,6 +179,47 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_custom_detector_groups(self):
+        now = time.time()
+        src = Mock(api="")
+        values = {"cameras": ["front", "side"], "events": [],
+                  "subjects": [("front", now-1, "dog")],
+                  "findings": [["side", now-5, "plate", "plates"],
+                               ["front", now-9, "plate", "plates"],
+                               ["front", now-2, "package", "parcels"],
+                               ["gone", now, "plate", "plates"]]}
+        src.archive.side_effect = values.__getitem__
+        wall = display.Wall(src)
+        try:
+            for key, value in (("Kilix cameras", "cameras"), ("Kilix events", "events"),
+                               ("Kilix object labels", "subjects"),
+                               ("Kilix findings", "findings")):
+                wall.results[key] = values[value]
+            wall.tick()
+            self.assertEqual([kind for kind, _ in wall.detection_rows],
+                             ["subject", "group", "group"])
+            self.assertEqual(wall.detection_rows[1][1], ("parcels", 1))
+            self.assertEqual(wall.detection_rows[2][1], ("plates", 2))
+            wall.cached_thumbnail = lambda event: None
+            font = ImageFont.truetype("DejaVuSans.ttf", 28)
+            wall.draw(2400, 1400, font)
+            toggles = [args for _, action, args in wall.targets
+                       if action == wall.toggle_detector]
+            self.assertEqual(toggles, [("parcels",), ("plates",)])
+            wall.toggle_detector("plates")
+            self.assertEqual([kind for kind, _ in wall.detection_rows],
+                             ["subject", "group", "group", "finding", "finding"])
+            wall.draw(2400, 1400, font)
+            opened = [args[0] for _, action, args in wall.targets
+                      if action == wall.open_finding]
+            self.assertEqual(opened[0][:2], ("side", now-5))
+            wall.open_finding(opened[0])
+            self.assertEqual((wall.camera, wall.anchor), ("side", now-5))
+            wall.toggle_detector("plates")
+            self.assertEqual(len(wall.detection_rows), 3)
+        finally:
+            wall.pool.shutdown()
+
     def test_panel_resize_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "layout.json"

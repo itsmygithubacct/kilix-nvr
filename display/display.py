@@ -362,6 +362,20 @@ def grouped_clips(events, expanded, now, show_recents=True):
     return visible, {rows[0]: len(rows) for rows in groups.values()}
 
 
+def detection_rows(subjects, findings, expanded):
+    """The Detections panel: human and animal rows, then one collapsible
+    group per custom detector, the most recently active first."""
+    rows = [("subject", event) for event in subjects]
+    groups = {}
+    for finding in findings:  # newest first
+        groups.setdefault(finding[3], []).append(finding)
+    for name, items in groups.items():
+        rows.append(("group", (name, len(items))))
+        if name in expanded:
+            rows.extend(("finding", item) for item in items)
+    return rows
+
+
 ANIMATE_LABELS = frozenset("""
     person human animal pet bird cat dog horse sheep cow elephant bear zebra giraffe
     deer fox rabbit raccoon squirrel rodent rat goat pig chicken duck turkey coyote wolf
@@ -417,6 +431,9 @@ class Wall:
         self.record_scroll = 0
         self.subject_offset = 0
         self.subjects = []
+        self.findings = []
+        self.detection_rows = []
+        self.expanded_detectors = set()
         self.subject_playback = False
         self.live = False
 
@@ -484,6 +501,12 @@ class Wall:
         self.local_events.update(extra)
         self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
                                key=lambda e: (-e[1], e[0], e[2]))
+        found = self.update("Kilix findings", 12, src.archive, "findings") or []
+        self.findings = sorted({tuple(row) for row in found
+                                if len(row) == 4 and row[0] in self.names},
+                               key=lambda r: (-r[1], r[3], r[0], r[2]))
+        self.detection_rows = detection_rows(self.subjects, self.findings,
+                                             self.expanded_detectors)
         inputs = []
         ready = True
         for cam in sorted(self.expanded_recordings | ({self.camera} if self.camera else set())):
@@ -634,6 +657,15 @@ class Wall:
         self.record_scroll = 0
         self.history_signature = None
 
+    def toggle_detector(self, name):
+        self.expanded_detectors.symmetric_difference_update({name})
+        self.detection_rows = detection_rows(self.subjects, self.findings,
+                                             self.expanded_detectors)
+
+    def open_finding(self, finding):
+        cam, stamp, _label, _detector = finding
+        self.open(cam, stamp, keep_motion_list=True)
+
     def toggle_recents(self):
         self.show_recents = not self.show_recents
 
@@ -648,7 +680,7 @@ class Wall:
                 0, min(self.events_offset + step, len(self.clips) - self.clip_page)
             )
         elif self.focus_panel == "subjects":
-            self.subject_offset = max(0, min(self.subject_offset + step, len(self.subjects) - self.subject_page))
+            self.subject_offset = max(0, min(self.subject_offset + step, len(self.detection_rows) - self.subject_page))
         else:
             self.record_scroll = max(
                 0,
@@ -963,7 +995,7 @@ class Wall:
         record_top = self.record_boundary = min(h - self.min_height,
                                                 max(boundary + self.min_height, round(h * self.layout[2])))
         self.subject_page = max(0, (record_top - boundary - line - pad) // line)
-        self.subject_offset = max(0, min(self.subject_offset, len(self.subjects) - self.subject_page))
+        self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
         card_font = font
@@ -1011,17 +1043,29 @@ class Wall:
             text(left, pad, label, accent)
             self.targets.append(((left - pad, 0, w, line + pad), self.toggle_recents, ()))
         d.line((split, record_top, w, record_top), fill="#41545d")
-        text(split + pad, boundary + pad, f"Human & animal detections   {len(self.subjects)}", accent)
-        if not self.subjects and self.subject_page:
+        text(split + pad, boundary + pad,
+             f"Detections   {len(self.subjects) + len(self.findings)}", accent)
+        if not self.detection_rows and self.subject_page:
             text(split + pad, boundary + line + pad, "No retained detections", muted)
-        for i, event in enumerate(self.subjects[self.subject_offset:self.subject_offset + self.subject_page]):
-            cam, stamp, label = event
+        rows = self.detection_rows[self.subject_offset:self.subject_offset + self.subject_page]
+        for i, (kind, item) in enumerate(rows):
             y = boundary + line + pad + i * line
             box = (split, y, w, y + line)
+            if kind == "group":
+                name, size = item
+                marker = "▾" if name in self.expanded_detectors else "▸"
+                text(split + pad, y, f"{marker} {name} ({size})", ink)
+                self.targets.append((box, self.toggle_detector, (name,)))
+                continue
+            cam, stamp, label = item[:3]
             when = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
+            if kind == "finding":
+                text(split + 3 * pad, y, f"{when}   {cam} · {label}", ink)
+                self.targets.append((box, self.open_finding, (item,)))
+                continue
             text(split + pad, y, f"{when}   {cam} · {label}", ink)
-            self.targets.append((box, self.open_subject, (event,)))
-            self.media_targets.append((box, cam, ("event", event)))
+            self.targets.append((box, self.open_subject, (item,)))
+            self.media_targets.append((box, cam, ("event", item)))
         text(
             split + pad,
             record_top + pad,
@@ -1106,7 +1150,7 @@ class Wall:
             if selection[1] is not None:
                 options.append("Save as…")
             if camera in self.local:
-                options += ["Paint motion mask", "Configure", "Edit streams", "Check video",
+                options += ["Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
             options.append("Cancel")

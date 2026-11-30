@@ -94,7 +94,7 @@ static bool shared_consumers(void)
     kod_options_init(&opts); opts.argv = args; opts.timeout_seconds = 2;
     CHECK(kod_open(&detector, &opts));
     knvr_run_options_init(&runopts);
-    camera_step(&run, detector, store, &runopts, &offered);
+    camera_step(&run, detector, NULL, store, &runopts, &offered);
     CHECK(!offered && run.event_id == 0 && !kod_busy(detector));
     CHECK(kmask_create(&mask, 320, 320, 4));
     kmask_fill_rect(mask, 0, 0, 320, 320, 1);
@@ -103,13 +103,13 @@ static bool shared_consumers(void)
     kmask_free(mask);
     CHECK(knvr_zones_load(&run.zones, "build/integration-zones.png", 320, 320));
     motion_count = 1;
-    camera_step(&run, detector, store, &runopts, &offered);
+    camera_step(&run, detector, NULL, store, &runopts, &offered);
     CHECK(!offered && run.event_id == 0 && run.suppressed == 1);
     knvr_zones_free(run.zones); run.zones = NULL;
     for (int pass = 0; pass < 2; ++pass) {
         kod_box seen[KOD_BOX_MAX];
         offered = false;
-        camera_step(&run, detector, store, &runopts, &offered);
+        camera_step(&run, detector, NULL, store, &runopts, &offered);
         CHECK(offered && run.event_id != 0);
         CHECK(collect_boxes(detector, seen, &count));
         CHECK(count == 1 && seen[0].class_id == 16 && seen[0].score == .75f);
@@ -160,10 +160,10 @@ static bool quiet_interval(void)
     ksd_close(run.sound); run.sound = NULL;
     knvr_run_options_init(&opts);
     clock_value = 108;
-    camera_step(&run, NULL, store, &opts, &offered);
+    camera_step(&run, NULL, NULL, store, &opts, &offered);
     CHECK(run.event_id == event);
     clock_value = 109;
-    camera_step(&run, NULL, store, &opts, &offered);
+    camera_step(&run, NULL, NULL, store, &opts, &offered);
     CHECK(run.event_id == 0);
     knvr_store_close(store);
     return true;

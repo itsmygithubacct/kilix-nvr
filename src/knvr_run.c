@@ -16,6 +16,7 @@
 #include "knvr_run.h"
 
 #include "knvr_clip.h"
+#include "knvr_custom.h"
 #include "knvr_detect.h"
 #include "knvr_paths.h"
 #include "knvr_store.h"
@@ -1006,8 +1007,8 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose)
 }
 
 static void camera_step(camera_run *run, kod_detector *detector,
-                        knvr_store *store, const knvr_run_options *options,
-                        bool *offered)
+                        knvr_custom *custom, knvr_store *store,
+                        const knvr_run_options *options, bool *offered)
 {
     knvr_box boxes[KNVR_MOTION_BOX_MAX];
     knvr_watch_stats stats;
@@ -1086,6 +1087,21 @@ static void camera_step(camera_run *run, kod_detector *detector,
             boxes[kept++] = boxes[b];
         }
         count = kept;
+    }
+    if (custom != NULL) {
+        /* After the zone filters, so a custom motion detector is spared
+         * the same ignored movement the main one is. */
+        kod_rect moved[KNVR_MOTION_BOX_MAX];
+
+        for (size_t b = 0u; b < count && b < KNVR_MOTION_BOX_MAX; b++) {
+            moved[b].x = boxes[b].x;
+            moved[b].y = boxes[b].y;
+            moved[b].w = boxes[b].w;
+            moved[b].h = boxes[b].h;
+        }
+        knvr_custom_frame(custom, run->name, frame,
+                          knvr_watch_width(run->watch),
+                          knvr_watch_height(run->watch), moved, count, now);
     }
     if (count > 0u) {
         if (run->event_id == 0) {
@@ -1179,6 +1195,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     camera_run *runs;
     knvr_store *store = NULL;
     kod_detector *detector = NULL;
+    knvr_custom *custom = NULL;
     /* The camera whose crops are with the model, and where the next
      * offer starts looking. */
     camera_run *waiting = NULL;
@@ -1282,6 +1299,25 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         break;
     }
 
+    {
+        const char *names[KNVR_CAMERA_MAX];
+        char custom_log[KNVR_PATH_MAX];
+        const bool logged = knvr_paths_state_file(custom_log,
+                                                  sizeof(custom_log),
+                                                  "detect-custom.log");
+
+        for (size_t i = 0u; i < count; i++) {
+            names[i] = runs[i].name;
+        }
+        if (!knvr_custom_open(&custom, config, names, count, CROP_SIZE,
+                              logged ? custom_log : NULL)) {
+            (void)fprintf(stderr, "kilix-nvr: cannot read custom detectors\n");
+            custom = NULL;
+        } else if (custom != NULL) {
+            (void)printf("custom detectors: %zu\n", knvr_custom_count(custom));
+        }
+    }
+
     /* Signals rather than a keypress: this is meant to be a service, and
      * a service is stopped by its supervisor. */
     stop_requested = 0;
@@ -1328,6 +1364,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                 waiting = NULL;
             }
         }
+        knvr_custom_poll(custom, store, options->verbose);
         /*
          * Started from a different camera each time.  Without this the
          * first camera in the list takes the detector on every iteration
@@ -1338,7 +1375,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
             const size_t i = (turn + n) % count;
             bool took = offered;
 
-            camera_step(&runs[i], detector, store, options, &took);
+            camera_step(&runs[i], detector, custom, store, options, &took);
             if (took && !offered) {
                 offered = true;
                 waiting = &runs[i];
@@ -1380,6 +1417,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                      (unsigned long long)kod_crops(detector));
     }
     kod_close(detector);
+    knvr_custom_close(custom);
     free(runs);
     knvr_store_close(store);
     return 0;

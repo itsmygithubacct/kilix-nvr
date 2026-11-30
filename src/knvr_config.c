@@ -79,6 +79,15 @@ static const char SCHEMA[] =
     "  snapshot_days INTEGER NOT NULL DEFAULT 30,"
     "  threshold REAL NOT NULL DEFAULT 0.7,"
     "  video_days INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE TABLE IF NOT EXISTS detector ("
+    "  camera TEXT NOT NULL,"
+    "  name TEXT NOT NULL,"
+    "  mode INTEGER NOT NULL DEFAULT 1,"
+    "  min_score REAL NOT NULL DEFAULT 0.5,"
+    "  interval INTEGER NOT NULL DEFAULT 2,"
+    "  labels TEXT NOT NULL DEFAULT '',"
+    "  PRIMARY KEY (camera, name)"
     ");";
 
 /* Added after the first release, so it has to reach databases that
@@ -237,7 +246,20 @@ bool knvr_config_remove(knvr_config *config, const char *name)
     if (status != SQLITE_DONE) {
         return fail_sqlite(config, "cannot remove");
     }
-    return sqlite3_changes(config->db) > 0;
+    if (sqlite3_changes(config->db) == 0) {
+        return false;
+    }
+    /* Its detectors go with it: a camera re-added under the same name
+     * starts as new cameras do, running nothing. */
+    if (sqlite3_prepare_v2(config->db,
+                           "DELETE FROM detector WHERE camera = ?1;", -1,
+                           &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(config, "cannot remove");
+    }
+    (void)sqlite3_bind_text(statement, 1, name, -1, SQLITE_TRANSIENT);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    return status == SQLITE_DONE;
 }
 
 static void read_row(sqlite3_stmt *statement, knvr_camera *out)
@@ -658,4 +680,336 @@ bool knvr_camera_is_blind(const knvr_camera *camera, bool viewer_attached)
         return false;
     }
     return camera->detect == KNVR_DETECT_ON_VIEW && !viewer_attached;
+}
+
+/* --------------------------- custom detectors --------------------------- */
+
+#define DEFAULT_DETECTOR_INTERVAL 2
+
+void knvr_detector_init(knvr_detector *detector, const char *camera,
+                        const char *name)
+{
+    if (detector == NULL) {
+        return;
+    }
+    (void)memset(detector, 0, sizeof(*detector));
+    (void)snprintf(detector->camera, sizeof(detector->camera), "%s",
+                   camera != NULL ? camera : "");
+    (void)snprintf(detector->name, sizeof(detector->name), "%s",
+                   name != NULL ? name : "");
+    detector->mode = KNVR_DETECTOR_MOTION;
+    detector->min_score = KNVR_DEFAULT_MIN_SCORE;
+    detector->interval = DEFAULT_DETECTOR_INTERVAL;
+}
+
+/* Lower case, digits, '-' and '_': the name becomes an environment
+ * variable and part of a command name, and both want it plain. */
+bool knvr_detector_name_is_safe(const char *name)
+{
+    size_t length;
+
+    if (name == NULL) {
+        return false;
+    }
+    length = strlen(name);
+    if (length == 0u || length >= KNVR_DETECTOR_NAME_MAX) {
+        return false;
+    }
+    for (size_t i = 0u; i < length; i++) {
+        const char c = name[i];
+
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const char *knvr_detector_mode_name(knvr_detector_mode mode)
+{
+    switch (mode) {
+    case KNVR_DETECTOR_LIVE:   return "live";
+    case KNVR_DETECTOR_MOTION: return "motion";
+    case KNVR_DETECTOR_SWEEP:  return "sweep";
+    default:                   return "?";
+    }
+}
+
+static bool refuse(const char **reason, const char *why)
+{
+    if (reason != NULL) {
+        *reason = why;
+    }
+    return false;
+}
+
+bool knvr_detector_set(knvr_detector *detector, const char *assignment,
+                       const char **reason)
+{
+    const char *value;
+
+    if (reason != NULL) {
+        *reason = NULL;
+    }
+    if (detector == NULL || assignment == NULL) {
+        return false;
+    }
+    value = strchr(assignment, '=');
+    if (value == NULL || value == assignment) {
+        return refuse(reason, "settings look like key=value");
+    }
+    value++;
+#define KEY_IS(k) (strncmp(assignment, k "=", sizeof(k)) == 0)
+    if (KEY_IS("mode")) {
+        for (int mode = KNVR_DETECTOR_LIVE; mode <= KNVR_DETECTOR_SWEEP;
+             mode++) {
+            if (strcmp(value, knvr_detector_mode_name(
+                                  (knvr_detector_mode)mode)) == 0) {
+                detector->mode = (knvr_detector_mode)mode;
+                return true;
+            }
+        }
+        return refuse(reason, "mode is live, motion or sweep");
+    }
+    if (KEY_IS("min_score")) {
+        char *end = NULL;
+        const double score = strtod(value, &end);
+
+        if (end == value || *end != '\0' || !(score >= 0.0) || score > 1.0) {
+            return refuse(reason, "min_score is 0 to 1");
+        }
+        detector->min_score = score;
+        return true;
+    }
+    if (KEY_IS("interval")) {
+        char *end = NULL;
+        const long seconds = strtol(value, &end, 10);
+
+        if (end == value || *end != '\0' || seconds < 1 || seconds > 3600) {
+            return refuse(reason, "interval is 1 to 3600 seconds");
+        }
+        detector->interval = (int)seconds;
+        return true;
+    }
+    if (KEY_IS("labels")) {
+        if (strlen(value) >= sizeof(detector->labels)) {
+            return refuse(reason, "that label list is too long");
+        }
+        for (const char *c = value; *c != '\0'; c++) {
+            /* Tabs and newlines would break the listing formats. */
+            if ((unsigned char)*c < 0x20) {
+                return refuse(reason, "labels are a comma list");
+            }
+        }
+        (void)snprintf(detector->labels, sizeof(detector->labels), "%s",
+                       value);
+        return true;
+    }
+#undef KEY_IS
+    return refuse(reason, "unknown detector setting");
+}
+
+void knvr_detector_label(const knvr_detector *detector, int class_id,
+                         char *out, size_t size)
+{
+    const char *at;
+    int index = 0;
+
+    if (out == NULL || size == 0u) {
+        return;
+    }
+    (void)snprintf(out, size, "class %d", class_id);
+    if (detector == NULL || class_id < 0) {
+        return;
+    }
+    for (at = detector->labels; *at != '\0'; index++) {
+        const char *comma = strchr(at, ',');
+        const size_t span = comma != NULL ? (size_t)(comma - at) : strlen(at);
+
+        if (index == class_id) {
+            if (span > 0u) {
+                (void)snprintf(out, size, "%.*s", (int)span, at);
+            }
+            return;
+        }
+        if (comma == NULL) {
+            return;
+        }
+        at = comma + 1;
+    }
+}
+
+static bool detector_write(knvr_config *config, const knvr_detector *detector,
+                           bool insert)
+{
+    sqlite3_stmt *statement = NULL;
+    knvr_camera camera;
+    int status;
+
+    if (config == NULL || detector == NULL) {
+        return false;
+    }
+    if (!knvr_detector_name_is_safe(detector->name)) {
+        return fail(config, "a detector name is 1-31 characters of a-z, "
+                            "0-9, '-' or '_'");
+    }
+    if (!knvr_config_get(config, detector->camera, &camera)) {
+        return fail(config, "no such camera");
+    }
+    if (sqlite3_prepare_v2(
+            config->db,
+            insert ? "INSERT INTO detector (camera, name, mode, min_score, "
+                     "interval, labels) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+                   : "UPDATE detector SET mode = ?3, min_score = ?4, "
+                     "interval = ?5, labels = ?6 "
+                     "WHERE camera = ?1 AND name = ?2;",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(config, "cannot write the detector");
+    }
+    (void)sqlite3_bind_text(statement, 1, detector->camera, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, detector->name, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int(statement, 3, (int)detector->mode);
+    (void)sqlite3_bind_double(statement, 4, detector->min_score);
+    (void)sqlite3_bind_int(statement, 5, detector->interval);
+    (void)sqlite3_bind_text(statement, 6, detector->labels, -1,
+                            SQLITE_TRANSIENT);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status == SQLITE_CONSTRAINT) {
+        return fail(config, "that camera already has that detector; use "
+                            "`detector set`");
+    }
+    if (status != SQLITE_DONE) {
+        return fail_sqlite(config, "cannot write the detector");
+    }
+    if (!insert && sqlite3_changes(config->db) == 0) {
+        return fail(config, "that camera has no such detector");
+    }
+    return true;
+}
+
+bool knvr_config_detector_add(knvr_config *config,
+                              const knvr_detector *detector)
+{
+    return detector_write(config, detector, true);
+}
+
+bool knvr_config_detector_put(knvr_config *config,
+                              const knvr_detector *detector)
+{
+    return detector_write(config, detector, false);
+}
+
+bool knvr_config_detector_remove(knvr_config *config, const char *camera,
+                                 const char *name)
+{
+    sqlite3_stmt *statement = NULL;
+    int status;
+
+    if (config == NULL || !name_is_safe(camera) ||
+        !knvr_detector_name_is_safe(name)) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(config->db,
+                           "DELETE FROM detector WHERE camera = ?1 AND "
+                           "name = ?2;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(config, "cannot remove the detector");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, name, -1, SQLITE_TRANSIENT);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) {
+        return fail_sqlite(config, "cannot remove the detector");
+    }
+    if (sqlite3_changes(config->db) == 0) {
+        return fail(config, "that camera has no such detector");
+    }
+    return true;
+}
+
+static void read_detector(sqlite3_stmt *statement, knvr_detector *out)
+{
+    const unsigned char *camera = sqlite3_column_text(statement, 0);
+    const unsigned char *name = sqlite3_column_text(statement, 1);
+    const unsigned char *labels = sqlite3_column_text(statement, 5);
+
+    knvr_detector_init(out, camera != NULL ? (const char *)camera : "",
+                       name != NULL ? (const char *)name : "");
+    out->mode = (knvr_detector_mode)sqlite3_column_int(statement, 2);
+    out->min_score = sqlite3_column_double(statement, 3);
+    out->interval = sqlite3_column_int(statement, 4);
+    (void)snprintf(out->labels, sizeof(out->labels), "%s",
+                   labels != NULL ? (const char *)labels : "");
+}
+
+#define DETECTOR_COLUMNS \
+    "SELECT camera, name, mode, min_score, interval, labels FROM detector "
+
+bool knvr_config_detector_get(const knvr_config *config, const char *camera,
+                              const char *name, knvr_detector *out)
+{
+    knvr_config *mutable_config = (knvr_config *)config;
+    sqlite3_stmt *statement = NULL;
+    bool found = false;
+
+    if (config == NULL || out == NULL || !name_is_safe(camera) ||
+        !knvr_detector_name_is_safe(name)) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(config->db,
+                           DETECTOR_COLUMNS
+                           "WHERE camera = ?1 AND name = ?2;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_config, "cannot read the detector");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, name, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(statement) == SQLITE_ROW) {
+        read_detector(statement, out);
+        found = true;
+    }
+    sqlite3_finalize(statement);
+    return found;
+}
+
+bool knvr_config_detector_list(const knvr_config *config, const char *camera,
+                               knvr_detector *out, size_t capacity,
+                               size_t *count)
+{
+    knvr_config *mutable_config = (knvr_config *)config;
+    sqlite3_stmt *statement = NULL;
+    size_t total = 0u;
+
+    if (count != NULL) {
+        *count = 0u;
+    }
+    if (config == NULL) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(config->db,
+                           DETECTOR_COLUMNS
+                           "WHERE ?1 IS NULL OR camera = ?1 "
+                           "ORDER BY camera, name;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_config, "cannot list detectors");
+    }
+    if (camera != NULL) {
+        (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    }
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        if (out != NULL && total < capacity) {
+            read_detector(statement, &out[total]);
+        }
+        total++;
+    }
+    sqlite3_finalize(statement);
+    if (count != NULL) {
+        *count = total;
+    }
+    return true;
 }

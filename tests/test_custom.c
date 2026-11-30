@@ -1,0 +1,376 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "knvr_config.h"
+#include "knvr_custom.h"
+#include "knvr_paths.h"
+#include "knvr_store.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <utime.h>
+#include <unistd.h>
+
+#define CHECK(condition)                                                      \
+    do {                                                                      \
+        if (!(condition)) {                                                   \
+            (void)fprintf(stderr, "%s:%d: check failed: %s\n",                \
+                          __FILE__, __LINE__, #condition);                    \
+            return false;                                                     \
+        }                                                                     \
+    } while (false)
+
+static const char *CONFIG = "build/test-custom-config.db";
+static const char *EVENTS = "build/test-custom-events.db";
+
+static bool fresh(knvr_config **config, knvr_store **store)
+{
+    (void)remove(CONFIG);
+    (void)remove(EVENTS);
+    return knvr_config_open(config, CONFIG) &&
+           (store == NULL || knvr_store_open(store, EVENTS));
+}
+
+static bool test_attachments_round_trip(void)
+{
+    knvr_config *config = NULL;
+    knvr_detector detector;
+    knvr_detector listed[4];
+    size_t count = 0u;
+
+    CHECK(fresh(&config, NULL));
+    CHECK(knvr_config_add(config, "porch"));
+    CHECK(knvr_config_add(config, "yard"));
+
+    knvr_detector_init(&detector, "porch", "plates");
+    CHECK(detector.mode == KNVR_DETECTOR_MOTION);
+    CHECK(knvr_detector_set(&detector, "mode=live", NULL));
+    CHECK(knvr_detector_set(&detector, "interval=5", NULL));
+    CHECK(knvr_detector_set(&detector, "labels=plate,sign", NULL));
+    CHECK(knvr_config_detector_add(config, &detector));
+    /* Twice is refused, not silently overwritten. */
+    CHECK(!knvr_config_detector_add(config, &detector));
+
+    knvr_detector_init(&detector, "yard", "chickens");
+    CHECK(knvr_detector_set(&detector, "mode=sweep", NULL));
+    CHECK(knvr_config_detector_add(config, &detector));
+
+    /* An unknown camera cannot have a detector. */
+    knvr_detector_init(&detector, "nowhere", "plates");
+    CHECK(!knvr_config_detector_add(config, &detector));
+
+    CHECK(knvr_config_detector_get(config, "porch", "plates", &detector));
+    CHECK(detector.mode == KNVR_DETECTOR_LIVE);
+    CHECK(detector.interval == 5);
+    CHECK(strcmp(detector.labels, "plate,sign") == 0);
+
+    CHECK(knvr_detector_set(&detector, "min_score=0.8", NULL));
+    CHECK(knvr_config_detector_put(config, &detector));
+    CHECK(knvr_config_detector_get(config, "porch", "plates", &detector));
+    CHECK(detector.min_score > 0.79 && detector.min_score < 0.81);
+
+    CHECK(knvr_config_detector_list(config, NULL, listed, 4u, &count));
+    CHECK(count == 2u);
+    CHECK(strcmp(listed[0].camera, "porch") == 0);
+    CHECK(strcmp(listed[1].name, "chickens") == 0);
+    CHECK(knvr_config_detector_list(config, "yard", listed, 4u, &count));
+    CHECK(count == 1u);
+
+    /* A removed camera takes its detectors with it. */
+    CHECK(knvr_config_remove(config, "yard"));
+    CHECK(knvr_config_detector_list(config, NULL, listed, 4u, &count));
+    CHECK(count == 1u);
+
+    CHECK(knvr_config_detector_remove(config, "porch", "plates"));
+    CHECK(!knvr_config_detector_remove(config, "porch", "plates"));
+    knvr_config_close(config);
+    return true;
+}
+
+static bool test_settings_refuse(void)
+{
+    knvr_detector detector;
+    const char *reason = NULL;
+    char label[32];
+
+    knvr_detector_init(&detector, "porch", "plates");
+    CHECK(!knvr_detector_set(&detector, "mode=always", &reason));
+    CHECK(reason != NULL);
+    CHECK(!knvr_detector_set(&detector, "interval=0", NULL));
+    CHECK(!knvr_detector_set(&detector, "min_score=2", NULL));
+    CHECK(!knvr_detector_set(&detector, "colour=red", NULL));
+    CHECK(!knvr_detector_set(&detector, "labels=a\tb", NULL));
+    CHECK(!knvr_detector_name_is_safe("Plates"));
+    CHECK(!knvr_detector_name_is_safe("a/b"));
+    CHECK(!knvr_detector_name_is_safe(""));
+    CHECK(knvr_detector_name_is_safe("licence-plates_2"));
+
+    CHECK(knvr_detector_set(&detector, "labels=plate,,sign", NULL));
+    knvr_detector_label(&detector, 0, label, sizeof(label));
+    CHECK(strcmp(label, "plate") == 0);
+    knvr_detector_label(&detector, 1, label, sizeof(label));
+    CHECK(strcmp(label, "class 1") == 0);
+    knvr_detector_label(&detector, 2, label, sizeof(label));
+    CHECK(strcmp(label, "sign") == 0);
+    knvr_detector_label(&detector, 7, label, sizeof(label));
+    CHECK(strcmp(label, "class 7") == 0);
+    return true;
+}
+
+static bool test_command_resolution(void)
+{
+    char storage[256];
+    const char *argv[KNVR_CUSTOM_WORDS_MAX];
+
+    CHECK(setenv("KILIX_DETECTOR_LICENCE_PLATES", "python3 x.py --fast", 1) ==
+          0);
+    CHECK(knvr_custom_command("licence-plates", storage, sizeof(storage),
+                              argv, KNVR_CUSTOM_WORDS_MAX));
+    CHECK(strcmp(argv[0], "python3") == 0);
+    CHECK(strcmp(argv[2], "--fast") == 0);
+    CHECK(argv[3] == NULL);
+    CHECK(unsetenv("KILIX_DETECTOR_LICENCE_PLATES") == 0);
+
+    CHECK(knvr_custom_command("licence-plates", storage, sizeof(storage),
+                              argv, KNVR_CUSTOM_WORDS_MAX));
+    CHECK(strstr(argv[0], "kilix-detect-licence-plates") != NULL);
+    CHECK(argv[1] == NULL);
+    CHECK(!knvr_custom_command("../x", storage, sizeof(storage), argv,
+                               KNVR_CUSTOM_WORDS_MAX));
+    return true;
+}
+
+static bool test_findings_store(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_detector detector;
+    knvr_finding rows[8];
+    kod_box boxes[2];
+    size_t count = 0u;
+    bool done = true;
+    const int64_t now = (int64_t)time(NULL);
+
+    CHECK(fresh(&config, &store));
+    knvr_detector_init(&detector, "porch", "plates");
+    CHECK(knvr_detector_set(&detector, "labels=plate", NULL));
+    (void)memset(boxes, 0, sizeof(boxes));
+    boxes[0].class_id = 0;
+    boxes[0].score = 0.9f;
+    boxes[0].at.w = 10;
+    boxes[1].class_id = 3;
+    boxes[1].score = 0.2f;   /* below min_score */
+
+    CHECK(knvr_custom_record(store, &detector, boxes, 2u, now - 100) == 1u);
+    /* The same label inside the repeat window is not stored again. */
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 90) == 0u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now) == 1u);
+
+    CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
+    CHECK(count == 2u);
+    CHECK(rows[0].at == now);
+    CHECK(strcmp(rows[0].label, "plate") == 0);
+    CHECK(strcmp(rows[0].mode, "motion") == 0);
+    CHECK(rows[0].w == 10);
+    CHECK(knvr_store_findings(store, "", "other", rows, 8u, &count));
+    CHECK(count == 0u);
+
+    /* Expiry by the camera's days. */
+    CHECK(knvr_store_prune_findings(store, "porch", 1, now + 86400 - 50,
+                                    &count));
+    CHECK(count == 1u);
+
+    CHECK(knvr_store_swept(store, "porch", "plates", "a.mkv", &done));
+    CHECK(!done);
+    CHECK(knvr_store_mark_swept(store, "porch", "plates", "a.mkv"));
+    CHECK(knvr_store_mark_swept(store, "porch", "plates", "a.mkv"));
+    CHECK(knvr_store_swept(store, "porch", "plates", "a.mkv", &done));
+    CHECK(done);
+    CHECK(knvr_store_swept(store, "porch", "other", "a.mkv", &done));
+    CHECK(!done);
+
+    knvr_store_close(store);
+    knvr_config_close(config);
+    return true;
+}
+
+static bool use_fake_detector(void)
+{
+    char here[900];
+    char command[1024];
+
+    if (getcwd(here, sizeof(here)) == NULL) {
+        return false;
+    }
+    (void)snprintf(command, sizeof(command), "python3 %s/tests/fake_detect.py",
+                   here);
+    return setenv("KILIX_DETECTOR_FAKE", command, 1) == 0 &&
+           setenv("FAKE_DETECT_CLASS", "1", 1) == 0;
+}
+
+/* The live path: a frame in, a finding out, with no camera involved. */
+static bool test_live_frame_to_finding(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_custom *custom = NULL;
+    knvr_detector detector;
+    knvr_finding rows[4];
+    const char *cameras[] = {"porch", "yard"};
+    const int width = 64, height = 48;
+    uint8_t *frame = calloc((size_t)width * (size_t)height * 4u, 1u);
+    size_t count = 0u;
+    const int64_t now = (int64_t)time(NULL);
+
+    CHECK(frame != NULL);
+    CHECK(use_fake_detector());
+    CHECK(fresh(&config, &store));
+    CHECK(knvr_config_add(config, "porch"));
+    CHECK(knvr_config_add(config, "yard"));
+    knvr_detector_init(&detector, "porch", "fake");
+    CHECK(knvr_detector_set(&detector, "mode=live", NULL));
+    CHECK(knvr_detector_set(&detector, "labels=nothing,package", NULL));
+    CHECK(knvr_config_detector_add(config, &detector));
+    knvr_detector_init(&detector, "yard", "fake");
+    CHECK(knvr_detector_set(&detector, "mode=sweep", NULL));
+    CHECK(knvr_config_detector_add(config, &detector));
+
+    CHECK(knvr_custom_open(&custom, config, cameras, 2u, 32, NULL));
+    CHECK(custom != NULL);
+    /* The sweep attachment is not a run-time one. */
+    CHECK(knvr_custom_count(custom) == 1u);
+
+    /* Not this camera's detector. */
+    knvr_custom_frame(custom, "yard", frame, width, height, NULL, 0u, now);
+    knvr_custom_frame(custom, "porch", frame, width, height, NULL, 0u, now);
+    for (int tries = 0; tries < 500; tries++) {
+        struct timespec pause = {0, 20 * 1000 * 1000};
+
+        knvr_custom_poll(custom, store, false);
+        CHECK(knvr_store_findings(store, "", "", rows, 4u, &count));
+        if (count > 0u) {
+            break;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    CHECK(count == 1u);
+    CHECK(strcmp(rows[0].camera, "porch") == 0);
+    CHECK(strcmp(rows[0].label, "package") == 0);
+    CHECK(strcmp(rows[0].mode, "live") == 0);
+
+    knvr_custom_close(custom);
+    knvr_store_close(store);
+    knvr_config_close(config);
+    free(frame);
+    return true;
+}
+
+/* Sweep: a real segment, decoded by ffmpeg, through the fake detector. */
+static bool test_sweep_segments(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_detector detector;
+    knvr_sweep_stats stats;
+    knvr_finding rows[8];
+    char home[900];
+    char directory[1024];
+    char segment[1100];
+    char make[1400];
+    struct utimbuf old;
+    size_t count = 0u;
+
+    if (system("command -v ffmpeg >/dev/null 2>&1") != 0) {
+        (void)printf("# ffmpeg missing; sweep skipped\n");
+        return true;
+    }
+    CHECK(use_fake_detector());
+    CHECK(getcwd(home, sizeof(home)) != NULL);
+    (void)snprintf(directory, sizeof(directory),
+                   "%s/build/test-custom-home", home);
+    (void)snprintf(make, sizeof(make), "rm -rf '%s'", directory);
+    CHECK(system(make) == 0);
+    CHECK(setenv("KILIX_NVR_HOME", directory, 1) == 0);
+    CHECK(knvr_paths_subdir(directory, sizeof(directory), "segments"));
+    (void)strncat(directory, "/yard", sizeof(directory) - strlen(directory) - 1u);
+    CHECK(mkdir(directory, 0700) == 0);
+    (void)snprintf(segment, sizeof(segment), "%s/2026-01-02_03.04.05.mkv",
+                   directory);
+    (void)snprintf(make, sizeof(make),
+                   "ffmpeg -nostdin -loglevel error -f lavfi -i "
+                   "testsrc=size=320x240:rate=5:duration=6 -c:v mpeg4 -y '%s'",
+                   segment);
+    CHECK(system(make) == 0);
+    old.actime = old.modtime = time(NULL) - 600;
+    CHECK(utime(segment, &old) == 0);
+
+    CHECK(fresh(&config, &store));
+    CHECK(knvr_config_add(config, "yard"));
+    knvr_detector_init(&detector, "yard", "fake");
+    CHECK(knvr_detector_set(&detector, "mode=sweep", NULL));
+    CHECK(knvr_detector_set(&detector, "interval=2", NULL));
+    CHECK(knvr_config_detector_add(config, &detector));
+
+    CHECK(knvr_sweep(config, store, NULL, 0, false, &stats));
+    CHECK(stats.segments == 1u);
+    CHECK(stats.frames >= 2u);
+    CHECK(stats.findings >= 1u);
+    CHECK(knvr_store_findings(store, "yard", "fake", rows, 8u, &count));
+    CHECK(count >= 1u);
+    CHECK(strcmp(rows[0].mode, "sweep") == 0);
+    {
+        struct tm start;
+
+        (void)memset(&start, 0, sizeof(start));
+        start.tm_year = 126;
+        start.tm_mon = 0;
+        start.tm_mday = 2;
+        start.tm_hour = 3;
+        start.tm_min = 4;
+        start.tm_sec = 5;
+        start.tm_isdst = -1;
+        /* Stamped from the segment's name plus the frame offset. */
+        CHECK(rows[count - 1u].at == (int64_t)mktime(&start));
+    }
+
+    /* Each segment once. */
+    CHECK(knvr_sweep(config, store, NULL, 0, false, &stats));
+    CHECK(stats.segments == 0u);
+    CHECK(stats.frames == 0u);
+
+    knvr_store_close(store);
+    knvr_config_close(config);
+    return true;
+}
+
+typedef bool (*test_function)(void);
+
+typedef struct test_case {
+    const char *name;
+    test_function function;
+} test_case;
+
+int main(void)
+{
+    static const test_case tests[] = {
+        {"attachments round trip", test_attachments_round_trip},
+        {"settings refuse", test_settings_refuse},
+        {"command resolution", test_command_resolution},
+        {"findings store", test_findings_store},
+        {"live frame to finding", test_live_frame_to_finding},
+        {"sweep segments", test_sweep_segments},
+    };
+
+    for (size_t index = 0u; index < sizeof(tests) / sizeof(tests[0]);
+         ++index) {
+        const bool ok = tests[index].function();
+
+        (void)printf("%s %s\n", ok ? "ok" : "not ok", tests[index].name);
+        if (!ok) {
+            return 1;
+        }
+    }
+    return 0;
+}

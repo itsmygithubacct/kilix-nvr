@@ -78,6 +78,7 @@ kilix-nvr service install
 | `kilix-nvr reanalyze EVENT` | Re-run detection over stored footage. |
 | `kilix-nvr zones NAME` / `zone add\|remove\|paint NAME ...` | List and edit a camera's painted zones. |
 | `kilix-nvr prune` | Apply retention. |
+| `kilix-nvr detector add\|set\|remove\|list` / `findings` / `sweep` | Attach custom detectors per camera (live, motion or sweep) and read what they found. |
 | `kilix-coral-install` | Optional USB Coral detector, downloaded and verified from upstream. |
 | `make && make test` | Build and run the C, shell and Python tests. |
 
@@ -144,6 +145,8 @@ The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yol
   objects and painted zone maps with their attributes.
 - [docs/design.md](docs/design.md): shared decode, sound, the detector pipe,
   crops, motion gating, segments, retention and the filesystem index.
+- [docs/custom-detectors.md](docs/custom-detectors.md): per-camera custom
+  detectors on the live stream, on motion, or swept over retained video.
 - [docs/commands.md](docs/commands.md): every command, the camera grid, the
   user service, the camera check and display launches.
 - [docs/configuration.md](docs/configuration.md): dependencies, where
@@ -285,12 +288,16 @@ one from the same camera. When playback starts from Motion clips, the buttons
 step between detections, including person detections. When it starts from
 Camera recordings, they step between recording files.
 
-**Human & animal detections** lists retained labeled clips across watched
+**Detections** lists retained human and animal clips across watched
 cameras, newest first. Each row shows the detection time, camera, and label.
 Click a row to play it or scroll this section to browse older detections.
+Below them, each custom detector with findings has a collapsed group,
+`▸ name (count)`; click it to list that detector's findings and click a
+finding to open the camera's footage at that moment. Add or change a
+camera's custom detectors with **Detectors** in the camera menu.
 
 Drag the vertical divider to resize Live cameras. Drag either horizontal
-divider on the right to resize Motion clips, Human & animal detections, or
+divider on the right to resize Motion clips, Detections, or
 Camera recordings. Each grip is centered on its divider. A highlighted guide tracks the pointer.
 Release to resize the panels and save their proportions, or press Escape to
 cancel the drag.

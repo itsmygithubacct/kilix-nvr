@@ -184,6 +184,64 @@ const char *knvr_detect_policy_name(knvr_detect_policy policy);
  */
 bool knvr_camera_is_blind(const knvr_camera *camera, bool viewer_attached);
 
+/* --------------------------- custom detectors --------------------------- */
+
+/*
+ * A model other than the shared COCO detector, attached to one camera.
+ * docs/custom-detectors.md has the whole design; in short, the command is
+ * found from the name (KILIX_DETECTOR_<NAME>, else kilix-detect-<name>)
+ * and the attachment says when it runs and what its classes are called.
+ */
+typedef enum knvr_detector_mode {
+    KNVR_DETECTOR_LIVE = 0,   /* whole frame every `interval` seconds */
+    KNVR_DETECTOR_MOTION,     /* the crops around movement */
+    KNVR_DETECTOR_SWEEP       /* retained segments, after the fact */
+} knvr_detector_mode;
+
+#define KNVR_DETECTOR_NAME_MAX 32
+#define KNVR_DETECTOR_MAX 64   /* attachments across all cameras */
+
+typedef struct knvr_detector {
+    char camera[KNVR_NAME_MAX];
+    char name[KNVR_DETECTOR_NAME_MAX];
+    knvr_detector_mode mode;
+    double min_score;
+    int interval;            /* seconds; live and sweep */
+    char labels[192];        /* comma list naming class 0, 1, ... */
+} knvr_detector;
+
+/* The defaults an attachment gets before any key=value is applied. */
+void knvr_detector_init(knvr_detector *detector, const char *camera,
+                        const char *name);
+bool knvr_detector_name_is_safe(const char *name);
+const char *knvr_detector_mode_name(knvr_detector_mode mode);
+
+/* mode=, min_score=, interval=, labels=; the same refusal rules as
+ * knvr_camera_set. */
+bool knvr_detector_set(knvr_detector *detector, const char *assignment,
+                       const char **reason);
+
+/* The name of `class_id` from the labels list, else "class N". */
+void knvr_detector_label(const knvr_detector *detector, int class_id,
+                         char *out, size_t size);
+
+/* Add fails when the camera is unknown or the pair already exists; put
+ * fails when it does not. */
+bool knvr_config_detector_add(knvr_config *config,
+                              const knvr_detector *detector);
+bool knvr_config_detector_put(knvr_config *config,
+                              const knvr_detector *detector);
+bool knvr_config_detector_get(const knvr_config *config, const char *camera,
+                              const char *name, knvr_detector *out);
+bool knvr_config_detector_remove(knvr_config *config, const char *camera,
+                                 const char *name);
+
+/* Every attachment, or one camera's when `camera` is not NULL, ordered by
+ * camera then name.  Same count convention as knvr_config_list. */
+bool knvr_config_detector_list(const knvr_config *config, const char *camera,
+                               knvr_detector *out, size_t capacity,
+                               size_t *count);
+
 #ifdef __cplusplus
 }
 #endif

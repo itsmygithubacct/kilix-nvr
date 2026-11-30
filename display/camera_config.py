@@ -272,6 +272,23 @@ class Manager:
             self.native("set", name, *settings)
         return CONFIG_MESSAGE
 
+    def detectors(self, name):
+        """A camera's custom detectors as dicts (docs/custom-detectors.md)."""
+        keys = ("camera", "name", "mode", "min_score", "interval", "labels")
+        rows = []
+        for line in self.native("detector", "list", name, "--tsv").splitlines():
+            values = line.split("\t")
+            if len(values) == len(keys):
+                rows.append(dict(zip(keys, values)))
+        return rows
+
+    def detector(self, verb, name, detector, settings=()):
+        if verb not in ("add", "set", "remove"):
+            raise Problem("Detector changes are add, set or remove.")
+        with self.locked():
+            output = self.native("detector", verb, name, detector, *settings)
+        return output + "\n" + CONFIG_MESSAGE
+
     def check(self, name):
         return self.native("check", name, "--seconds", "10")
 

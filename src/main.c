@@ -9,6 +9,7 @@
 
 #include "knvr_clip.h"
 #include "knvr_config.h"
+#include "knvr_custom.h"
 #include "knvr_detect.h"
 #include "knvr_paths.h"
 #include "knvr_review.h"
@@ -87,6 +88,15 @@ static int usage(FILE *stream)
         "  play <event>            print the footage covering an event\n"
         "  clip <event>            cut it out of the segments, no re-encode\n"
         "  reanalyze <event>       run the detector over its still again\n"
+        "  detector add|set <name> <detector> [mode=live|motion|sweep]\n"
+        "           [min_score=S] [interval=SECONDS] [labels=a,b,...]\n"
+        "  detector remove <name> <detector>\n"
+        "  detector list [name] [--tsv]\n"
+        "                          custom detectors; docs/custom-detectors.md\n"
+        "  findings [--camera NAME] [--detector D] [--limit N] [--tsv]\n"
+        "                          what custom detectors saw, newest first\n"
+        "  sweep [name] [--budget SECONDS] [--verbose]\n"
+        "                          run sweep detectors over retained video\n"
         "  prune [--dry-run] [--cap-mb N]\n"
         "                          apply retention: per-camera days, then\n"
         "                          a global size cap behind it\n"
@@ -522,6 +532,9 @@ static int command_zones(knvr_config *config, int argc, char **argv);
 static int command_zone(knvr_config *config, int argc, char **argv);
 static int command_mask_polygon(knvr_config *config, int argc, char **argv);
 static int command_snapshots(int argc, char **argv);
+static int command_detector(knvr_config *config, int argc, char **argv);
+static int command_findings(int argc, char **argv);
+static int command_sweep(knvr_config *config, int argc, char **argv);
 
 #define ZONE_POLYGON_MAX 64
 #define KNVR_MOTION_WIDTH 640
@@ -670,6 +683,12 @@ int main(int argc, char **argv)
         status = command_zone(config, argc - 2, argv + 2);
     } else if (strcmp(command, "prune") == 0) {
         status = command_prune(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "detector") == 0) {
+        status = command_detector(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "findings") == 0) {
+        status = command_findings(argc - 2, argv + 2);
+    } else if (strcmp(command, "sweep") == 0) {
+        status = command_sweep(config, argc - 2, argv + 2);
     } else if (strcmp(command, "remove") == 0) {
         status = argc == 3 && knvr_config_remove(config, argv[2]) ? 0 : 1;
         if (status != 0) {
@@ -974,6 +993,14 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                                  &result)) {
             events_removed += result.events_removed;
             bytes_freed += result.bytes_freed;
+        }
+    }
+    /* Custom-detector findings keep the camera's days, like its events. */
+    if (!dry_run) {
+        for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+            (void)knvr_store_prune_findings(store, cameras[i].name,
+                                            cameras[i].retain_days,
+                                            (int64_t)time(NULL), NULL);
         }
     }
     /* Snapshots on their own clock: they outlive the clips on purpose. */
@@ -1814,5 +1841,241 @@ static int command_snapshots(int argc, char **argv)
                      (long long)shots[i].event, shots[i].camera, when,
                      shots[i].label, shots[i].score, shots[i].path);
     }
+    return 0;
+}
+
+/* ---------------------------- custom detectors --------------------------- */
+
+static void print_detector(const knvr_detector *detector, bool tsv)
+{
+    if (tsv) {
+        (void)printf("%s\t%s\t%s\t%.2f\t%d\t%s\n", detector->camera,
+                     detector->name, knvr_detector_mode_name(detector->mode),
+                     detector->min_score, detector->interval,
+                     detector->labels);
+        return;
+    }
+    (void)printf("%-16s %-16s mode=%s min_score=%.2f interval=%d%s%s\n",
+                 detector->camera, detector->name,
+                 knvr_detector_mode_name(detector->mode), detector->min_score,
+                 detector->interval, detector->labels[0] != '\0'
+                                         ? " labels="
+                                         : "",
+                 detector->labels);
+}
+
+static int command_detector(knvr_config *config, int argc, char **argv)
+{
+    const char *action = argc > 0 ? argv[0] : "list";
+
+    if (strcmp(action, "list") == 0) {
+        knvr_detector all[KNVR_DETECTOR_MAX];
+        const char *camera = NULL;
+        bool tsv = false;
+        size_t total = 0u;
+
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--tsv") == 0) {
+                tsv = true;
+            } else if (camera == NULL) {
+                camera = argv[i];
+            } else {
+                return usage(stderr);
+            }
+        }
+        if (!knvr_config_detector_list(config, camera, all,
+                                       KNVR_DETECTOR_MAX, &total)) {
+            (void)fprintf(stderr, "kilix-nvr: cannot list detectors\n");
+            return 1;
+        }
+        for (size_t i = 0u; i < total && i < KNVR_DETECTOR_MAX; i++) {
+            print_detector(&all[i], tsv);
+        }
+        if (total == 0u && !tsv) {
+            (void)printf("no custom detectors\n");
+        }
+        return 0;
+    }
+    if (argc < 3) {
+        return usage(stderr);
+    }
+    if (strcmp(action, "remove") == 0) {
+        if (argc != 3) {
+            return usage(stderr);
+        }
+        if (!knvr_config_detector_remove(config, argv[1], argv[2])) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          knvr_config_error(config) != NULL
+                              ? knvr_config_error(config)
+                              : "that camera has no such detector");
+            return 1;
+        }
+        (void)printf("%s: %s removed\n", argv[1], argv[2]);
+        return 0;
+    }
+    if (strcmp(action, "add") == 0 || strcmp(action, "set") == 0) {
+        const bool adding = strcmp(action, "add") == 0;
+        knvr_detector detector;
+        knvr_camera camera;
+        bool ok;
+
+        if (adding) {
+            knvr_detector_init(&detector, argv[1], argv[2]);
+        } else if (!knvr_config_detector_get(config, argv[1], argv[2],
+                                             &detector)) {
+            (void)fprintf(stderr,
+                          "kilix-nvr: that camera has no such detector\n");
+            return 1;
+        }
+        for (int i = 3; i < argc; i++) {
+            const char *reason = NULL;
+
+            if (!knvr_detector_set(&detector, argv[i], &reason)) {
+                (void)fprintf(stderr, "kilix-nvr: %s: %s\n", argv[i],
+                              reason != NULL ? reason : "refused");
+                return 2;
+            }
+        }
+        ok = adding ? knvr_config_detector_add(config, &detector)
+                    : knvr_config_detector_put(config, &detector);
+        if (!ok) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          knvr_config_error(config) != NULL
+                              ? knvr_config_error(config)
+                              : "cannot save the detector");
+            return 1;
+        }
+        print_detector(&detector, false);
+        if (knvr_config_get(config, detector.camera, &camera)) {
+            if (detector.mode == KNVR_DETECTOR_MOTION && !camera.motion) {
+                (void)printf("note: %s has motion=off, so a motion "
+                             "detector never runs; set motion=on\n",
+                             camera.name);
+            }
+            if (detector.mode == KNVR_DETECTOR_SWEEP &&
+                camera.record != KNVR_RECORD_CONTINUOUS &&
+                !(camera.record == KNVR_RECORD_CLIPS &&
+                  camera.video_days > 0)) {
+                (void)printf("note: %s keeps no full video to sweep; use "
+                             "record=continuous or video_days\n",
+                             camera.name);
+            }
+        }
+        return 0;
+    }
+    return usage(stderr);
+}
+
+static int command_findings(int argc, char **argv)
+{
+    knvr_store *store = NULL;
+    knvr_finding *rows;
+    const char *camera = "";
+    const char *detector = "";
+    long limit = 50;
+    bool tsv = false;
+    size_t total = 0u;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
+            camera = argv[++i];
+        } else if (strcmp(argv[i], "--detector") == 0 && i + 1 < argc) {
+            detector = argv[++i];
+        } else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
+            char *end = NULL;
+
+            limit = strtol(argv[++i], &end, 10);
+            if (*end != '\0' || limit < 1 || limit > 100000) {
+                (void)fprintf(stderr, "kilix-nvr: --limit is 1 to 100000\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--tsv") == 0) {
+            tsv = true;
+        } else {
+            return usage(stderr);
+        }
+    }
+    rows = calloc((size_t)limit, sizeof(*rows));
+    if (rows == NULL || !knvr_store_open(&store, NULL)) {
+        free(rows);
+        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        return 1;
+    }
+    if (!knvr_store_findings(store, camera, detector, rows, (size_t)limit,
+                             &total)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot read findings\n");
+        free(rows);
+        knvr_store_close(store);
+        return 1;
+    }
+    for (size_t i = 0u; i < total && i < (size_t)limit; i++) {
+        const knvr_finding *row = &rows[i];
+
+        if (tsv) {
+            (void)printf("%s\t%s\t%lld\t%s\t%.2f\t%s\n", row->camera,
+                         row->detector, (long long)row->at, row->label,
+                         (double)row->score, row->mode);
+        } else {
+            char when[32];
+            const time_t at = (time_t)row->at;
+            struct tm local;
+
+            (void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S",
+                           localtime_r(&at, &local));
+            (void)printf("%s  %-16s %-12s %-16s %.2f %s\n", when,
+                         row->camera, row->detector, row->label,
+                         (double)row->score, row->mode);
+        }
+    }
+    if (total == 0u && !tsv) {
+        (void)printf("no findings\n");
+    }
+    free(rows);
+    knvr_store_close(store);
+    return 0;
+}
+
+static int command_sweep(knvr_config *config, int argc, char **argv)
+{
+    knvr_store *store = NULL;
+    knvr_sweep_stats stats;
+    const char *camera = NULL;
+    long budget = 0;
+    bool verbose = false;
+    bool ok;
+
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "--budget") == 0 && i + 1 < argc) {
+            char *end = NULL;
+
+            budget = strtol(argv[++i], &end, 10);
+            if (*end != '\0' || budget < 0 || budget > 86400) {
+                (void)fprintf(stderr,
+                              "kilix-nvr: --budget is 0 to 86400 seconds\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--verbose") == 0) {
+            verbose = true;
+        } else if (camera == NULL && argv[i][0] != '-') {
+            camera = argv[i];
+        } else {
+            return usage(stderr);
+        }
+    }
+    if (!knvr_store_open(&store, NULL)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        return 1;
+    }
+    ok = knvr_sweep(config, store, camera, (int)budget, verbose, &stats);
+    knvr_store_close(store);
+    if (!ok) {
+        (void)fprintf(stderr, "kilix-nvr: cannot sweep\n");
+        return 1;
+    }
+    (void)printf("swept %zu segment%s, %zu frame%s, %zu finding%s%s\n",
+                 stats.segments, stats.segments == 1u ? "" : "s",
+                 stats.frames, stats.frames == 1u ? "" : "s",
+                 stats.findings, stats.findings == 1u ? "" : "s",
+                 stats.failed > 0u ? ", some segments unreadable" : "");
     return 0;
 }

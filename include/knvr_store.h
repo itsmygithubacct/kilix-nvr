@@ -318,6 +318,47 @@ bool knvr_store_prune_snapshots(
 bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
                                  size_t capacity, size_t *count);
 
+/* ------------------------------- findings -------------------------------- */
+
+/*
+ * What a custom detector saw.  Not an event: a sweep finds things hours
+ * later in footage no event covers.  docs/custom-detectors.md.
+ */
+typedef struct knvr_finding {
+    char camera[KNVR_STORE_NAME_MAX];
+    char detector[KNVR_STORE_LABEL_MAX];
+    int64_t at;
+    char label[KNVR_STORE_LABEL_MAX];
+    float score;
+    int x, y, w, h;        /* frame pixels */
+    char mode[8];          /* live, motion or sweep */
+} knvr_finding;
+
+/* Seconds within which a repeat of the same camera, detector and label
+ * is not stored again. */
+#define KNVR_FINDING_REPEAT_SECONDS 30
+
+/* Store one finding.  `stored` (may be NULL) says false when it fell
+ * inside the repeat window of an earlier one. */
+bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
+                            bool *stored);
+
+/* Newest first; "" or NULL for any camera or detector. */
+bool knvr_store_findings(const knvr_store *store, const char *camera,
+                         const char *detector, knvr_finding *out,
+                         size_t capacity, size_t *count);
+
+/* Delete one camera's findings older than `days`; 0 keeps them. */
+bool knvr_store_prune_findings(knvr_store *store, const char *camera,
+                               int days, int64_t now, size_t *removed);
+
+/* Sweep progress: whether `segment` (a file name, not a path) has been
+ * run through `detector` for `camera`, and recording that it has. */
+bool knvr_store_swept(const knvr_store *store, const char *camera,
+                      const char *detector, const char *segment, bool *done);
+bool knvr_store_mark_swept(knvr_store *store, const char *camera,
+                           const char *detector, const char *segment);
+
 #ifdef __cplusplus
 }
 #endif

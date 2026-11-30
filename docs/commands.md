@@ -20,6 +20,10 @@ kilix-nvr objects   <event>         # the things it was, not the frames
 kilix-nvr zones     <name>          # a camera's zones and what they do
 kilix-nvr zone      add|remove|paint <name> ...
 kilix-nvr prune                     # apply retention
+kilix-nvr detector add porch plates mode=motion  # attach a custom detector
+kilix-nvr detector list [porch]     # custom detectors, per camera
+kilix-nvr findings [--detector plates]  # what custom detectors saw
+kilix-nvr sweep [porch] [--budget S]    # run sweep detectors over retained video
 ```
 
 There is no separate `record` or `detect` command: what a camera does is its
@@ -75,6 +79,13 @@ canvas without restarting its camera decoders. Use `pleb displays list` for conn
 subnet still needs a working route or a private relay/tunnel before the viewer
 can receive frames. Keep its endpoint in the private `kilix-rtsp` configuration,
 not in a desktop launcher or this checkout.
+
+## Custom detectors
+
+A camera can run models besides the shared object detector, each live on the
+whole frame, on motion crops, or as a sweep over retained segments. The hourly
+prune unit also runs `sweep --budget 3000`. Design, command lookup and
+settings: [custom-detectors.md](custom-detectors.md).
 
 ## Optional USB Coral detector
 

@@ -398,9 +398,12 @@ static int install(void)
                  "[Service]\n"
                  "Type=oneshot\n"
                  "ExecStart=%s prune\n"
+                 /* After pruning, so nothing about to be deleted is
+                  * swept; budgeted, so a backlog spreads over hours. */
+                 "ExecStart=%s sweep --budget 3000\n"
                  "EnvironmentFile=%s\n"
                  "NoNewPrivileges=true\n",
-                 quoted_exe, unit_environment) < 0) {
+                 quoted_exe, quoted_exe, unit_environment) < 0) {
         return 1;
     }
     if (!write_unit(directory, UNIT_PRUNE, body)) {

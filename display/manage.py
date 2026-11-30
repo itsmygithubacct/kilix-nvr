@@ -41,7 +41,7 @@ def main():
             sub.add_argument("name", nargs="?", help="Open options for this camera")
             sub.add_argument("--action", dest="menu_action", choices=[
                 "Configure", "Edit streams", "Check video", "Remove", "Paint motion mask",
-                "List zones", "Add zone", "Paint zones", "Remove zone", "Apply changes", "Adopt"])
+                "List zones", "Add zone", "Paint zones", "Remove zone", "Apply changes", "Adopt", "Detectors"])
         if action == "list":
             sub.add_argument("--json", action="store_true")
     for action, helptext in (

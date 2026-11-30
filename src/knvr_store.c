@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sqlite3.h>
@@ -135,7 +136,27 @@ static const char SCHEMA[] =
     "  path TEXT NOT NULL,"
     "  bytes INTEGER NOT NULL DEFAULT 0"
     ");"
-    "CREATE INDEX IF NOT EXISTS snapshot_by_time ON snapshot(camera, at);";
+    "CREATE INDEX IF NOT EXISTS snapshot_by_time ON snapshot(camera, at);"
+    "CREATE TABLE IF NOT EXISTS finding ("
+    "  id INTEGER PRIMARY KEY,"
+    "  camera TEXT NOT NULL,"
+    "  detector TEXT NOT NULL,"
+    "  at INTEGER NOT NULL,"
+    "  label TEXT NOT NULL,"
+    "  score REAL NOT NULL DEFAULT 0,"
+    "  x INTEGER NOT NULL DEFAULT 0,"
+    "  y INTEGER NOT NULL DEFAULT 0,"
+    "  w INTEGER NOT NULL DEFAULT 0,"
+    "  h INTEGER NOT NULL DEFAULT 0,"
+    "  mode TEXT NOT NULL DEFAULT ''"
+    ");"
+    "CREATE INDEX IF NOT EXISTS finding_by_time ON finding(camera, detector, at);"
+    "CREATE TABLE IF NOT EXISTS swept ("
+    "  camera TEXT NOT NULL,"
+    "  detector TEXT NOT NULL,"
+    "  segment TEXT NOT NULL,"
+    "  PRIMARY KEY (camera, detector, segment)"
+    ");";
 
 /*
  * Columns added after the first release.
@@ -1232,4 +1253,240 @@ bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
         *count = found;
     }
     return true;
+}
+
+/* ------------------------------- findings -------------------------------- */
+
+bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
+                            bool *stored)
+{
+    sqlite3_stmt *statement = NULL;
+    bool repeat = false;
+    int status;
+
+    if (stored != NULL) {
+        *stored = false;
+    }
+    if (store == NULL || finding == NULL || finding->camera[0] == '\0' ||
+        finding->detector[0] == '\0') {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT 1 FROM finding WHERE camera = ?1 AND "
+                           "detector = ?2 AND label = ?3 AND at > ?4 AND "
+                           "at < ?5 LIMIT 1;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot read findings");
+    }
+    (void)sqlite3_bind_text(statement, 1, finding->camera, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, finding->detector, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 3, finding->label, -1,
+                            SQLITE_TRANSIENT);
+    /* Both directions: a sweep can land behind what live already saw. */
+    (void)sqlite3_bind_int64(statement, 4,
+                             finding->at - KNVR_FINDING_REPEAT_SECONDS);
+    (void)sqlite3_bind_int64(statement, 5,
+                             finding->at + KNVR_FINDING_REPEAT_SECONDS);
+    repeat = sqlite3_step(statement) == SQLITE_ROW;
+    sqlite3_finalize(statement);
+    if (repeat) {
+        return true;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "INSERT INTO finding (camera, detector, at, label, "
+                           "score, x, y, w, h, mode) VALUES "
+                           "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot store a finding");
+    }
+    (void)sqlite3_bind_text(statement, 1, finding->camera, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, finding->detector, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 3, finding->at);
+    (void)sqlite3_bind_text(statement, 4, finding->label, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_double(statement, 5, (double)finding->score);
+    (void)sqlite3_bind_int(statement, 6, finding->x);
+    (void)sqlite3_bind_int(statement, 7, finding->y);
+    (void)sqlite3_bind_int(statement, 8, finding->w);
+    (void)sqlite3_bind_int(statement, 9, finding->h);
+    (void)sqlite3_bind_text(statement, 10, finding->mode, -1,
+                            SQLITE_TRANSIENT);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot store a finding");
+    }
+    if (stored != NULL) {
+        *stored = true;
+    }
+    return true;
+}
+
+static void copy_column(sqlite3_stmt *statement, int column, char *out,
+                        size_t size)
+{
+    const unsigned char *text = sqlite3_column_text(statement, column);
+
+    (void)snprintf(out, size, "%s", text != NULL ? (const char *)text : "");
+}
+
+bool knvr_store_findings(const knvr_store *store, const char *camera,
+                         const char *detector, knvr_finding *out,
+                         size_t capacity, size_t *count)
+{
+    knvr_store *mutable_store = (knvr_store *)store;
+    sqlite3_stmt *statement = NULL;
+    size_t total = 0u;
+
+    if (count != NULL) {
+        *count = 0u;
+    }
+    if (store == NULL) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT camera, detector, at, label, score, x, y, "
+                           "w, h, mode FROM finding "
+                           "WHERE (?1 = '' OR camera = ?1) AND "
+                           "(?2 = '' OR detector = ?2) "
+                           "ORDER BY at DESC, id DESC;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_store, "cannot read findings");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera != NULL ? camera : "", -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, detector != NULL ? detector : "",
+                            -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        if (out != NULL && total < capacity) {
+            knvr_finding *row = &out[total];
+
+            (void)memset(row, 0, sizeof(*row));
+            copy_column(statement, 0, row->camera, sizeof(row->camera));
+            copy_column(statement, 1, row->detector, sizeof(row->detector));
+            row->at = sqlite3_column_int64(statement, 2);
+            copy_column(statement, 3, row->label, sizeof(row->label));
+            row->score = (float)sqlite3_column_double(statement, 4);
+            row->x = sqlite3_column_int(statement, 5);
+            row->y = sqlite3_column_int(statement, 6);
+            row->w = sqlite3_column_int(statement, 7);
+            row->h = sqlite3_column_int(statement, 8);
+            copy_column(statement, 9, row->mode, sizeof(row->mode));
+        }
+        total++;
+    }
+    sqlite3_finalize(statement);
+    if (count != NULL) {
+        *count = total;
+    }
+    return true;
+}
+
+bool knvr_store_prune_findings(knvr_store *store, const char *camera,
+                               int days, int64_t now, size_t *removed)
+{
+    sqlite3_stmt *statement = NULL;
+    int status;
+
+    if (removed != NULL) {
+        *removed = 0u;
+    }
+    if (store == NULL || camera == NULL) {
+        return false;
+    }
+    if (days <= 0) {
+        return true;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "DELETE FROM finding WHERE camera = ?1 AND at < ?2;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot prune findings");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot prune findings");
+    }
+    if (removed != NULL) {
+        *removed = (size_t)sqlite3_changes(store->db);
+    }
+    /* Sweep progress for segments retention has already taken.  Segment
+     * names are local start times, so they compare as strings. */
+    {
+        char cutoff[32];
+        const time_t limit = (time_t)(now - (int64_t)days * 86400);
+        struct tm local;
+
+        if (localtime_r(&limit, &local) != NULL &&
+            strftime(cutoff, sizeof(cutoff), "%Y-%m-%d_%H.%M.%S", &local) > 0u &&
+            sqlite3_prepare_v2(store->db,
+                               "DELETE FROM swept WHERE camera = ?1 AND "
+                               "segment < ?2;",
+                               -1, &statement, NULL) == SQLITE_OK) {
+            (void)sqlite3_bind_text(statement, 1, camera, -1,
+                                    SQLITE_TRANSIENT);
+            (void)sqlite3_bind_text(statement, 2, cutoff, -1,
+                                    SQLITE_TRANSIENT);
+            (void)sqlite3_step(statement);
+            sqlite3_finalize(statement);
+        }
+    }
+    return true;
+}
+
+bool knvr_store_swept(const knvr_store *store, const char *camera,
+                      const char *detector, const char *segment, bool *done)
+{
+    knvr_store *mutable_store = (knvr_store *)store;
+    sqlite3_stmt *statement = NULL;
+
+    if (done != NULL) {
+        *done = false;
+    }
+    if (store == NULL || camera == NULL || detector == NULL ||
+        segment == NULL || done == NULL) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT 1 FROM swept WHERE camera = ?1 AND "
+                           "detector = ?2 AND segment = ?3;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_store, "cannot read sweep progress");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
+    *done = sqlite3_step(statement) == SQLITE_ROW;
+    sqlite3_finalize(statement);
+    return true;
+}
+
+bool knvr_store_mark_swept(knvr_store *store, const char *camera,
+                           const char *detector, const char *segment)
+{
+    sqlite3_stmt *statement = NULL;
+    int status;
+
+    if (store == NULL || camera == NULL || detector == NULL ||
+        segment == NULL) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "INSERT OR IGNORE INTO swept (camera, detector, "
+                           "segment) VALUES (?1, ?2, ?3);",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot record sweep progress");
+    }
+    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    return status == SQLITE_DONE || fail_sqlite(store, "cannot record sweep progress");
 }

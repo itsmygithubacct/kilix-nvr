@@ -71,6 +71,7 @@ OBJECTS := \
 	$(BUILD_DIR)/knvr_clip.o \
 	$(BUILD_DIR)/knvr_command.o \
 	$(BUILD_DIR)/knvr_config.o \
+	$(BUILD_DIR)/knvr_custom.o \
 	$(BUILD_DIR)/knvr_review.o \
 	$(BUILD_DIR)/knvr_run.o \
 	$(BUILD_DIR)/knvr_service.o \
@@ -86,6 +87,7 @@ STATIC_LIB := $(BUILD_DIR)/lib$(PROJECT).a
 COMMAND := $(BUILD_DIR)/$(PROJECT)
 
 TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
+	$(BUILD_DIR)/test-custom \
 	$(BUILD_DIR)/test-store \
 	$(BUILD_DIR)/test-run $(BUILD_DIR)/test-track \
 	$(BUILD_DIR)/test-watch \

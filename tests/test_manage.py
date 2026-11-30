@@ -36,3 +36,45 @@ with tempfile.TemporaryDirectory() as temp:
     assert "front" not in config.read_text()
     assert '[group "both"]' in config.read_text()
     assert list(json.loads(camera("list", "--json"))) == ["side"]
+
+    # Custom detectors through the manager, as both front ends drive it.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "display"))
+    os.environ.update(env, KILIX_NVR_EXECUTABLE=str(binary))
+    from camera_config import Manager, Problem
+    import manage_ui
+
+    class Scripted:
+        def __init__(self, *answers):
+            self.answers, self.notices, self.prompts = list(answers), [], []
+
+        def entry(self, title, prompt, secret=False, initial=""):
+            self.prompts.append(prompt)
+            return self.answers.pop(0)
+
+        def confirm(self, title, message):
+            pass
+
+        def notice(self, title, message):
+            self.notices.append(message)
+
+    mgr = Manager()
+    assert "Detectors" in manage_ui.actions(mgr.list()["side"])
+    assert mgr.detectors("side") == []
+    ui = Scripted("add plates mode=sweep labels=plate")
+    manage_ui.camera_action(mgr, ui, "Detectors", "side", mgr.list())
+    assert "keeps no full video" not in ui.notices[0]  # side records continuously
+    assert mgr.detectors("side")[0]["mode"] == "sweep"
+    ui = Scripted("set plates mode=live")
+    manage_ui.edit_detectors(mgr, ui, "side")
+    assert "plates: sweep" in ui.prompts[0]
+    assert mgr.detectors("side")[0]["mode"] == "live"
+    for bad in ("add plates mode=always", "frobnicate plates", "add Bad/Name"):
+        try:
+            manage_ui.edit_detectors(mgr, Scripted(bad), "side")
+        except Problem:
+            pass
+        else:
+            raise AssertionError(bad)
+    manage_ui.edit_detectors(mgr, Scripted("remove plates"), "side")
+    assert mgr.detectors("side") == []
+    manage_ui.edit_detectors(mgr, Scripted(""), "side")
