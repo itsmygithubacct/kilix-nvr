@@ -59,6 +59,16 @@ test_a_new_camera_records_continuously(void)
         CHECK(knvr_camera_set(&camera, "min_score=0.65", &reason));
         CHECK(knvr_camera_set(&camera, "objects=person,car", &reason));
         CHECK(knvr_camera_set(&camera, "snapshot_days=45", &reason));
+        CHECK(camera.video_days == 0);
+        CHECK(knvr_camera_set(&camera, "video_days=4", &reason));
+        CHECK(camera.video_days == 4);
+        CHECK(!knvr_camera_set(&camera, "video_days=-1", &reason));
+        CHECK(knvr_config_put(config, &camera));
+        {
+            knvr_camera back;
+            CHECK(knvr_config_get(config, "hallway", &back));
+            CHECK(back.video_days == 4);
+        }
         CHECK(!knvr_camera_set(&camera, "min_score=1.5", &reason));
         CHECK(knvr_camera_set(&camera, "threshold=0.8", &reason));
         CHECK(!knvr_camera_set(&camera, "threshold=x", &reason));

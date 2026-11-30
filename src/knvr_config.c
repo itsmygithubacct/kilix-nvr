@@ -77,7 +77,8 @@ static const char SCHEMA[] =
     "  objects TEXT NOT NULL DEFAULT "
     "'" KNVR_DEFAULT_OBJECTS "',"
     "  snapshot_days INTEGER NOT NULL DEFAULT 30,"
-    "  threshold REAL NOT NULL DEFAULT 0.7"
+    "  threshold REAL NOT NULL DEFAULT 0.7,"
+    "  video_days INTEGER NOT NULL DEFAULT 0"
     ");";
 
 /* Added after the first release, so it has to reach databases that
@@ -94,7 +95,9 @@ static bool migrate(sqlite3 *db)
            knvr_sqlite_add_column(db, "camera", "snapshot_days",
                                   "INTEGER NOT NULL DEFAULT 30") &&
            knvr_sqlite_add_column(db, "camera", "threshold",
-                                  "REAL NOT NULL DEFAULT 0.7");
+                                  "REAL NOT NULL DEFAULT 0.7") &&
+           knvr_sqlite_add_column(db, "camera", "video_days",
+                                  "INTEGER NOT NULL DEFAULT 0");
 }
 
 bool knvr_config_open(knvr_config **out, const char *path)
@@ -262,11 +265,12 @@ static void read_row(sqlite3_stmt *statement, knvr_camera *out)
                    objects != NULL ? (const char *)objects : "");
     out->snapshot_days = sqlite3_column_int(statement, 11);
     out->threshold = sqlite3_column_double(statement, 12);
+    out->video_days = sqlite3_column_int(statement, 13);
 }
 
 static const char SELECT_COLUMNS[] =
     "SELECT name, record, detect, motion, audio, sound_events, retain_days, "
-    "mask, zones, min_score, objects, snapshot_days, threshold FROM camera";
+    "mask, zones, min_score, objects, snapshot_days, threshold, video_days FROM camera";
 
 bool knvr_config_get(
     const knvr_config *config, const char *name, knvr_camera *out)
@@ -307,7 +311,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
             "UPDATE camera SET record = ?2, detect = ?3, motion = ?4, "
             "audio = ?5, sound_events = ?6, retain_days = ?7, mask = ?8, "
             "zones = ?9, min_score = ?10, objects = ?11, "
-            "snapshot_days = ?12, threshold = ?13 WHERE name = ?1;",
+            "snapshot_days = ?12, threshold = ?13, video_days = ?14 "
+            "WHERE name = ?1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot write");
     }
@@ -326,6 +331,7 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
                             SQLITE_TRANSIENT);
     (void)sqlite3_bind_int(statement, 12, camera->snapshot_days);
     (void)sqlite3_bind_double(statement, 13, camera->threshold);
+    (void)sqlite3_bind_int(statement, 14, camera->video_days);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -598,6 +604,19 @@ bool knvr_camera_set(
             return false;
         }
         camera->snapshot_days = (int)days;
+        return true;
+    }
+    if (strcmp(key, "video_days") == 0) {
+        char *end = NULL;
+        long days = strtol(value, &end, 10);
+
+        if (end == value || *end != '\0' || days < 0 || days > 3650) {
+            if (reason != NULL) {
+                *reason = "video_days is 0 (pre-roll only) to 3650";
+            }
+            return false;
+        }
+        camera->video_days = (int)days;
         return true;
     }
     if (reason != NULL) {

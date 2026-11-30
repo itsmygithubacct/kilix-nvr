@@ -29,6 +29,10 @@ def camera_label(row):
         f" · snapshots {policy['snapshot_days']}d"
         if policy.get("snapshot_days", "0") != "0"
         else ""
+    ) + (
+        f" · full video {policy['video_days']}d"
+        if policy.get("video_days", "0") != "0"
+        else ""
     )
 
 

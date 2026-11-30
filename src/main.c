@@ -95,7 +95,9 @@ static int usage(FILE *stream)
         "Capabilities: record=off|stills|clips|continuous,\n"
         "detect=off|always|on-view, motion=on|off, audio=on|off,\n"
         "sound_events=on|off, retain_days=N (default 14), snapshot_days=N\n"
-        "(default 30), min_score=0..1 (default 0.5), threshold=0..1 (default\n"
+        "(default 30), video_days=N (clips mode: keep the full video N days,\n"
+        "default 0 = pre-roll only), "
+        "min_score=0..1 (default 0.5), threshold=0..1 (default\n"
         "0.7), objects=person,dog,...,\n"
         "mask=PATH, zones=PATH\n"
         "\n"
@@ -308,11 +310,12 @@ static int command_cameras(knvr_config *config, bool settings)
     if (settings) {
         for (size_t i = 0; i < count && i < KNVR_CAMERA_MAX; i++) {
             const knvr_camera *c = &cameras[i];
-            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\n", c->name,
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%d\n", c->name,
                    knvr_record_mode_name(c->record), knvr_detect_policy_name(c->detect),
                    c->motion ? "on" : "off", c->audio ? "on" : "off",
                    c->sound_events ? "on" : "off", c->retain_days,
-                   c->snapshot_days, c->min_score, c->threshold, c->objects);
+                   c->snapshot_days, c->min_score, c->threshold, c->objects,
+                   c->video_days);
         }
         return count <= KNVR_CAMERA_MAX ? 0 : 1;
     }
@@ -320,9 +323,9 @@ static int command_cameras(knvr_config *config, bool settings)
         (void)printf("no cameras yet; add one with `kilix-nvr add <name>`\n");
         return 0;
     }
-    (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %s\n", "CAMERA",
-                 "RECORD", "DETECT", "MOTION", "AUDIO", "RETAIN", "SNAPS",
-                 "SCORE", "OBJECTS");
+    (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %-6s %s\n",
+                 "CAMERA", "RECORD", "DETECT", "MOTION", "AUDIO", "RETAIN",
+                 "VIDEO", "SNAPS", "SCORE", "OBJECTS");
     for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
         const knvr_camera *camera = &cameras[i];
         char retain[16];
@@ -335,6 +338,19 @@ static int command_cameras(knvr_config *config, bool settings)
         }
         {
             char snaps[16];
+            char video[16];
+
+            /* Full video: continuous keeps it for RETAIN; clips keeps it
+             * for video_days, or only the pre-roll buffer. */
+            if (camera->record == KNVR_RECORD_CONTINUOUS) {
+                (void)snprintf(video, sizeof(video), "%s", retain);
+            } else if (camera->record == KNVR_RECORD_CLIPS &&
+                       camera->video_days > 0) {
+                (void)snprintf(video, sizeof(video), "%dd",
+                               camera->video_days);
+            } else {
+                (void)snprintf(video, sizeof(video), "-");
+            }
 
             if (camera->snapshot_days > 0) {
                 (void)snprintf(snaps, sizeof(snaps), "%dd",
@@ -342,11 +358,11 @@ static int command_cameras(knvr_config *config, bool settings)
             } else {
                 (void)snprintf(snaps, sizeof(snaps), "-");
             }
-            (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6.2f %s",
+            (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %-6.2f %s",
                          camera->name, knvr_record_mode_name(camera->record),
                          knvr_detect_policy_name(camera->detect),
                          camera->motion ? "on" : "off",
-                         camera->audio ? "on" : "off", retain, snaps,
+                         camera->audio ? "on" : "off", retain, video, snaps,
                          camera->min_score,
                          camera->objects[0] != '\0' ? camera->objects : "all");
         }

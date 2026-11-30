@@ -99,6 +99,10 @@ typedef struct knvr_camera {
     /* Days to keep the per-event snapshot, independent of the clip:
      * a picture of who came to the door outlives the minute of video. */
     int snapshot_days;
+
+    /* Days to keep the full video when recording clips (0 = only the
+     * short pre-roll buffer).  The clips themselves keep retain_days. */
+    int video_days;
 } knvr_camera;
 
 /* What a camera gets when it is added and nobody has said otherwise. */

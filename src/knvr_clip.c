@@ -296,7 +296,12 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
     int64_t keep_seconds;
 
     if (camera->record == KNVR_RECORD_CLIPS) {
+        /* The full video normally goes once clips are cut from it;
+         * video_days keeps it longer, alongside the clips. */
         keep_seconds = CLIP_SEGMENT_KEEP_SECONDS;
+        if ((int64_t)camera->video_days * 24 * 60 * 60 > keep_seconds) {
+            keep_seconds = (int64_t)camera->video_days * 24 * 60 * 60;
+        }
     } else if (camera->record == KNVR_RECORD_CONTINUOUS) {
         if (camera->retain_days <= 0) {
             /* No age rule for this camera, so the global size cap is the

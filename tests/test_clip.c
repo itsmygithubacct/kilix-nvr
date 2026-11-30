@@ -154,6 +154,33 @@ static bool test_continuous_keeps_segments_for_its_days(void)
     return true;
 }
 
+/* video_days keeps a clips camera's full video for that long, while
+ * its clips keep retain_days. */
+static bool test_clips_with_video_days_keeps_the_full_video(void)
+{
+    knvr_config *config = NULL;
+    knvr_prune_result result;
+    knvr_camera policy;
+
+    (void)remove(CONFIG);
+    CHECK(knvr_config_open(&config, CONFIG));
+    CHECK(camera(config, "bothcam", KNVR_RECORD_CLIPS, 90));
+    CHECK(knvr_config_get(config, "bothcam", &policy));
+    policy.video_days = 4;
+    CHECK(knvr_config_put(config, &policy));
+
+    CHECK(segment("bothcam", "threedays.mkv", NOW - 3 * DAY));
+    CHECK(segment("bothcam", "fivedays.mkv", NOW - 5 * DAY));
+
+    (void)memset(&result, 0, sizeof(result));
+    CHECK(knvr_clip_prune_segments(config, NOW, false, &result));
+    CHECK(exists("bothcam", "threedays.mkv"));
+    CHECK(!exists("bothcam", "fivedays.mkv"));
+    CHECK(result.media_removed == 1u);
+    knvr_config_close(config);
+    return true;
+}
+
 /*
  * Two ways to be left alone, and both matter.
  *
@@ -246,6 +273,8 @@ int main(void)
          test_clips_keeps_segments_only_long_enough_to_cut},
         {"continuous keeps segments for its days",
          test_continuous_keeps_segments_for_its_days},
+        {"clips with video_days keeps the full video",
+         test_clips_with_video_days_keeps_the_full_video},
         {"what is left alone", test_what_is_left_alone},
         {"a dry run removes nothing", test_a_dry_run_removes_nothing},
         {"rejections", test_rejections}
