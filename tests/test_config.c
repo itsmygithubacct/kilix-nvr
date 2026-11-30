@@ -28,7 +28,7 @@ static bool fresh_store(knvr_config **config)
  * starts filling a disk.
  */
 static bool
-test_a_new_camera_does_nothing(void)
+test_a_new_camera_records_continuously(void)
 {
     knvr_config *config = NULL;
     knvr_camera camera;
@@ -37,13 +37,12 @@ test_a_new_camera_does_nothing(void)
     CHECK(knvr_config_add(config, "hallway"));
     CHECK(knvr_config_get(config, "hallway", &camera));
 
-    CHECK(camera.record == KNVR_RECORD_OFF);
+    CHECK(camera.record == KNVR_RECORD_CONTINUOUS);
     CHECK(camera.detect == KNVR_DETECT_OFF);
     CHECK(!camera.motion);
     CHECK(!camera.audio);
     CHECK(!camera.sound_events);
-    /* Retention limits what is kept; with recording off it keeps nothing,
-     * so a default of two weeks does not make a new camera do anything. */
+    /* Continuous recording by default, kept for two weeks. */
     CHECK(camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
     CHECK(camera.retain_days == 14);
     CHECK(camera.snapshot_days == KNVR_DEFAULT_SNAPSHOT_DAYS);
@@ -297,7 +296,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
-        {"a new camera does nothing", test_a_new_camera_does_nothing},
+        {"a new camera does nothing", test_a_new_camera_records_continuously},
         {"names and duplicates", test_names_and_duplicates},
         {"settings parse and refuse", test_settings_parse_and_refuse},
         {"names round trip through their spellings",

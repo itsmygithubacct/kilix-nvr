@@ -195,7 +195,7 @@ bool knvr_config_add(knvr_config *config, const char *name)
                     "'-' or '_'");
     }
     if (sqlite3_prepare_v2(config->db,
-                           "INSERT INTO camera (name, retain_days) VALUES (?1, ?2);", -1,
+                           "INSERT INTO camera (name, retain_days, record) VALUES (?1, ?2, ?3);", -1,
                            &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot add");
     }
@@ -203,6 +203,8 @@ bool knvr_config_add(knvr_config *config, const char *name)
     /* Explicit rather than left to the column default: a store created
      * before the default changed still carries the old one in its DDL. */
     (void)sqlite3_bind_int(statement, 2, KNVR_DEFAULT_RETAIN_DAYS);
+    /* A new camera records continuously, kept for the default retention. */
+    (void)sqlite3_bind_int(statement, 3, KNVR_RECORD_CONTINUOUS);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status == SQLITE_CONSTRAINT) {

@@ -46,7 +46,8 @@ static int usage(FILE *stream)
         "  camera [tui|gui]        manage camera streams and recording policies\n"
         "  camera --help           list scriptable camera-management commands\n"
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
-        "  add <name>              onboard a camera; every capability off\n"
+        "  add <name>              onboard a camera; records continuously,\n"
+        "                          kept 14 days; everything else off\n"
         "  set <name> <k=v>...     change what it does\n"
         "  cameras                 what exists and what each one is doing\n"
         "  check <name> [--seconds N]\n"
@@ -395,8 +396,8 @@ static int selftest(void)
          !knvr_config_add(config, "../escape"));
 
     TEST("it reads back", knvr_config_get(config, "selftest-cam", &camera));
-    TEST("with everything off",
-         camera.record == KNVR_RECORD_OFF &&
+    TEST("recording continuously, everything else off",
+         camera.record == KNVR_RECORD_CONTINUOUS &&
              camera.detect == KNVR_DETECT_OFF && !camera.motion &&
              !camera.audio && !camera.sound_events &&
              camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);

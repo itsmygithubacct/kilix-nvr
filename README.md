@@ -61,7 +61,7 @@ it and watch it:
 kilix-nvr add doorway
 kilix-nvr check doorway --seconds 10
 kilix-nvr view doorway
-kilix-nvr set doorway record=continuous motion=on
+kilix-nvr set doorway detect=always motion=on   # records continuously by default
 kilix-nvr service install
 ```
 
