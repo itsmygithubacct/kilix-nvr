@@ -159,6 +159,13 @@ CREATE TABLE IF NOT EXISTS proposal (
   state TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE TABLE IF NOT EXISTS split (day TEXT PRIMARY KEY, part TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS verdict_import (
+  finding INTEGER PRIMARY KEY,      -- the recorder's finding id
+  decided REAL NOT NULL,            -- when the verdict was given
+  image INTEGER NOT NULL,
+  box INTEGER NOT NULL DEFAULT 0,
+  proposal INTEGER NOT NULL DEFAULT 0
+);
 """
 
 
@@ -449,6 +456,73 @@ class Project:
             if progress:
                 progress(done / max(1, len(image_ids)), f"{done}/{len(image_ids)} frames")
         return done
+
+    def import_verdicts(self, recorder, detector=None, progress=None, cancel=None):
+        """Turn verdicts given on the camera wall into labels.
+
+        Right: the finding's box becomes a box of its class.  "It is X": a
+        box of class X.  Wrong: the box becomes a rejected proposal, so a
+        frame with nothing else labelled is a hard negative.  A verdict
+        changed since the last import replaces what the old one added.
+        Returns counts by outcome."""
+        rows = recorder.archive("verdicts", detector or self.name) or []
+        outcome = Counter()
+        with self.lock:
+            done = {f: (d, i, b, p) for f, d, i, b, p in
+                    self.db.execute("SELECT finding, decided, image, box, proposal FROM verdict_import")}
+        for index, row in enumerate(rows):
+            if cancel and cancel.is_set():
+                break
+            previous = done.get(row["id"])
+            if previous and previous[0] == row["decided"]:
+                outcome["unchanged"] += 1
+                continue
+            if previous:
+                _, image_id, box, proposal = previous
+                with self.lock, self.db:
+                    self.db.execute("DELETE FROM box WHERE id=?", (box,))
+                    self.db.execute("DELETE FROM proposal WHERE id=?", (proposal,))
+                    if not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
+                        self.db.execute("UPDATE image SET done=0, negative=0 WHERE id=?", (image_id,))
+            try:
+                data = recorder.archive("finding_frame", row["camera"], row["at"])
+            except Problem:
+                outcome["video expired"] += 1
+                continue
+            said = (f"confirmed {row['label']}" if row["verdict"] == "agree"
+                    else f"{row['correct']}, not {row['label']}" if row["correct"]
+                    else f"not {row['label']}")
+            image_id, _ = self.add_frame(data, row["camera"], row["at"], "verdict",
+                                         f"{row['detector']}: {said}")
+            image = self.image(image_id)
+            box = None
+            if row.get("frame_w") and row.get("frame_h") and row["w"] > 0 and row["h"] > 0:
+                sx, sy = image["width"] / row["frame_w"], image["height"] / row["frame_h"]
+                box = (row["x"] * sx, row["y"] * sy, row["w"] * sx, row["h"] * sy)
+            box_id = proposal_id = 0
+            if box is None:
+                outcome["needs a box drawn"] += 1     # the frame waits in Label
+            elif row["verdict"] == "agree" or row["correct"]:
+                box_id = self.add_box(image_id, row["correct"] or row["label"], box,
+                                      origin="agreed" if row["verdict"] == "agree" else "corrected")
+                outcome["agreed" if row["verdict"] == "agree" else "corrected"] += 1
+            else:
+                if row["label"] not in self.classes():
+                    self.add_class(row["label"])
+                cls = self.classes().index(row["label"])
+                with self.lock, self.db:
+                    proposal_id = self.db.execute(
+                        """INSERT INTO proposal(image, model, class, score, x, y, w, h, state)
+                        VALUES (?,?,?,?,?,?,?,?, 'pending')""",
+                        (image_id, "wall", cls, row["score"], *box)).lastrowid
+                self.reject(proposal_id)
+                outcome["rejected"] += 1
+            with self.lock, self.db:
+                self.db.execute("INSERT OR REPLACE INTO verdict_import VALUES (?,?,?,?,?)",
+                                (row["id"], row["decided"], image_id, box_id, proposal_id))
+            if progress:
+                progress((index + 1) / max(1, len(rows)), f"{index + 1}/{len(rows)} verdicts")
+        return dict(outcome)
 
     def counts(self):
         """What the labels add up to: per class boxes and images, negatives."""
@@ -830,7 +904,7 @@ class Recorder:
         done = subprocess.run(cmd, input=self.script, capture_output=True, timeout=60)
         if done.returncode != 0:
             raise Problem(f"Recorder {action} failed: " + done.stderr.decode(errors="replace").strip()[-300:])
-        if action in ("frame", "snapshot", "thumbnail"):
+        if action in ("frame", "snapshot", "thumbnail", "finding_frame", "finding_thumbnail"):
             return done.stdout
         return json.loads(done.stdout or b"null")
 

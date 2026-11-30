@@ -257,6 +257,7 @@ static bool engine_open(kod_detector **out, const char *name, int size,
 
 size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
                           const kod_box *boxes, size_t count, int64_t at,
+                          int frame_w, int frame_h,
                           knvr_finding_sink sink, void *context)
 {
     size_t stored_count = 0u;
@@ -286,6 +287,8 @@ size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
         finding.y = boxes[i].at.y;
         finding.w = boxes[i].at.w;
         finding.h = boxes[i].at.h;
+        finding.frame_w = frame_w;
+        finding.frame_h = frame_h;
         {
             bool repeats = false;
 
@@ -432,6 +435,7 @@ typedef struct engine {
     kod_detector *detector;
     size_t waiting;          /* attachment index, valid while busy */
     int64_t offered_at;
+    int offered_w, offered_h; /* the frame on offer, for its findings */
 } engine;
 
 typedef struct attachment {
@@ -613,6 +617,8 @@ void knvr_custom_frame(knvr_custom *custom, const char *camera,
                       region_count)) {
             owner->waiting = a;
             owner->offered_at = now;
+            owner->offered_w = width;
+            owner->offered_h = height;
             item->last_offer = now;
             item->wanting_ms = 0;
         }
@@ -647,10 +653,9 @@ void knvr_custom_poll(knvr_custom *custom, knvr_store *store, bool verbose,
             continue;
         }
         if (done) {
-            const size_t stored = knvr_custom_record(store, policy, seen,
-                                                     count,
-                                                     owner->offered_at, sink,
-                                                     context);
+            const size_t stored = knvr_custom_record(
+                store, policy, seen, count, owner->offered_at,
+                owner->offered_w, owner->offered_h, sink, context);
 
             if (verbose && stored > 0u) {
                 (void)printf("  %s: %s found %zu\n", policy->camera,
@@ -860,7 +865,7 @@ static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
         }
         stats->findings += knvr_custom_record(
             store, policy, seen, count, start + index * policy->interval,
-            NULL, NULL);
+            geometry.width, geometry.height, NULL, NULL);
     }
     if (!clean) {
         (void)kill(child, SIGTERM);

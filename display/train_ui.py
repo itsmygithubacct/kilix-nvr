@@ -920,9 +920,13 @@ class App:
         ttk.Button(row, text="Refresh", command=self.guarded(self.sightings)).pack(side="left")
         ttk.Button(row, text="Pull checked sightings into Label",
                    command=self.guarded(self.pull_sightings)).pack(side="left", padx=6)
-        self.sight_tree = ttk.Treeview(tab, columns=("camera", "label", "detector"), selectmode="extended")
+        ttk.Button(row, text="Import verdicts from the camera wall",
+                   command=self.guarded(self.import_verdicts)).pack(side="left")
+        self.sight_tree = ttk.Treeview(tab, columns=("camera", "label", "detector", "verdict"),
+                                       selectmode="extended")
         for column, text, width in (("#0", "when", 180), ("camera", "camera", 120),
-                                    ("label", "label", 160), ("detector", "detector", 160)):
+                                    ("label", "label", 160), ("detector", "detector", 160),
+                                    ("verdict", "your verdict", 200)):
             self.sight_tree.heading(column, text=text)
             self.sight_tree.column(column, width=width)
         self.sight_tree.pack(fill="both", expand=True, pady=6)
@@ -942,11 +946,28 @@ class App:
             tree = self.sight_tree
             tree.delete(*tree.get_children())
             camera = self.sight_var.get().strip()
-            for i, (cam, at, label, name) in enumerate(r for r in rows or [] if len(r) == 4):
+            for i, row in enumerate(r for r in rows or [] if len(r) >= 4):
+                cam, at, label, name = row[:4]
+                verdict = row[5] if len(row) > 5 else ""
+                said = ("right" if verdict == "agree" else
+                        f"wrong: {row[6]}" if verdict and row[6] else "wrong" if verdict else "")
                 if name == detector and (not camera or cam == camera):
-                    tree.insert("", "end", iid=f"{i}", text=stamp(at), values=(cam, label, name),
+                    tree.insert("", "end", iid=f"{i}", text=stamp(at), values=(cam, label, name, said),
                                 tags=(json.dumps([cam, at]),))
         self.background("reading sightings", fn, done)
+
+    def import_verdicts(self):
+        project = self.need_project()
+        detector = self.detector_var.get().strip() or project.name
+
+        def fn(progress, cancel):
+            return project.import_verdicts(self.recorder, detector, progress, cancel)
+
+        def done(outcome):
+            self.message("Verdicts: " + (", ".join(f"{n} {k}" for k, n in outcome.items())
+                                         or "none new"))
+            self.filter_var.set("all")
+        self.background("importing verdicts", fn, done)
 
     def pull_sightings(self):
         project = self.need_project()

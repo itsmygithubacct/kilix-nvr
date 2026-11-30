@@ -89,6 +89,11 @@ fi
 test "$("$command_path" detector list porch --tsv)" = \
     "$(printf 'porch\tplates\tsweep\t0.50\t5\tplate\t30')"
 "$command_path" findings | grep -q '^no findings'
+# Verdicts need a real finding id; refusals say why.
+if "$command_path" verdict 7 agree 2>"$scratch/verdict.err"; then exit 1; fi
+grep -q "no finding has that id" "$scratch/verdict.err"
+if "$command_path" verdict seven agree 2>/dev/null; then exit 1; fi
+if "$command_path" verdict 7 maybe 2>/dev/null; then exit 1; fi
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
 "$command_path" remove porch
 test -z "$("$command_path" detector list --tsv)"

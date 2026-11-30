@@ -332,8 +332,11 @@ typedef struct knvr_finding {
     char label[KNVR_STORE_LABEL_MAX];
     float score;
     int x, y, w, h;        /* frame pixels */
+    int frame_w, frame_h;  /* the frame those pixels are of; 0 when stored
+                            * before this was recorded */
     char mode[8];          /* live, motion or sweep */
     int64_t event;         /* the event it opened or joined, 0 for none */
+    int64_t id;            /* set when read back */
 } knvr_finding;
 
 /* Would this finding repeat one already stored within `repeat` seconds
@@ -355,6 +358,16 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
 /* Delete one camera's findings older than `days`; 0 keeps them. */
 bool knvr_store_prune_findings(knvr_store *store, const char *camera,
                                int days, int64_t now, size_t *removed);
+
+/*
+ * A person's verdict on a finding, the review loop that grows a detector's
+ * training set: "agree" (it is what the detector said), "disagree" (it is
+ * not), optionally with `label`, the class it really is.  "clear" removes
+ * a verdict.  Fails when no finding has that id.
+ */
+bool knvr_store_set_verdict(knvr_store *store, int64_t finding,
+                            const char *verdict, const char *label,
+                            int64_t at);
 
 /* Sweep progress: whether `segment` (a file name, not a path) has been
  * run through `detector` for `camera`, and recording that it has. */

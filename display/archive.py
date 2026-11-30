@@ -167,6 +167,38 @@ def candidates(camera, spec):
     return rows
 
 
+def verdicts(con, detector=""):
+    """What people said about findings, for the training GUI: each finding's
+    box and the frame size it is in pixels of.  A finding stored before
+    frame sizes were recorded borrows the size of the nearest later finding
+    from the same camera, detector and mode (the decode size rarely
+    changes); 0 when there is none."""
+    try:
+        rows = con.execute(
+            """SELECT f.id, f.camera, f.detector, f.at, f.label, f.score,
+            f.x, f.y, f.w, f.h, f.mode, f.frame_w, f.frame_h,
+            v.verdict, v.label, v.at
+            FROM verdict v JOIN finding f ON f.id = v.finding
+            WHERE ? = '' OR f.detector = ? ORDER BY v.at""", (detector, detector)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    keys = ("id", "camera", "detector", "at", "label", "score", "x", "y", "w", "h",
+            "mode", "frame_w", "frame_h", "verdict", "correct", "decided")
+    out = []
+    for row in rows:
+        item = dict(zip(keys, row))
+        if not item["frame_w"]:
+            near = con.execute(
+                """SELECT frame_w, frame_h FROM finding WHERE camera=? AND detector=?
+                AND mode=? AND frame_w > 0 ORDER BY ABS(at - ?) LIMIT 1""",
+                (item["camera"], item["detector"], item["mode"], item["at"])).fetchone()
+            if near:
+                item["frame_w"], item["frame_h"] = near
+                item["frame_size_borrowed"] = True
+        out.append(item)
+    return out
+
+
 def footage_at(camera, at):
     """(path, offset) of the retained video holding moment `at`: a full-video
     segment, else an event clip; (None, 0) when none is kept."""
@@ -321,6 +353,11 @@ def read_archive(action, camera="", stamp=""):
         return candidates(camera, stamp)
     if action == "frame":
         return frame(stamp)
+    if action == "finding_frame":
+        path, offset = footage_at(camera, float(stamp))
+        if not path:
+            raise FileNotFoundError("no retained video at that moment")
+        return frame("%.3f|%s" % (offset, path))
     if action == "finding_thumbnail":
         return finding_thumbnail(camera, float(stamp))
     db = ROOT / "state/events.db"
@@ -375,12 +412,24 @@ def read_archive(action, camera="", stamp=""):
             if action == "findings":
                 # Custom detectors (docs/custom-detectors.md).  A store from
                 # before them has no table, which means no findings.
+                # camera, at, label, detector, id, verdict, verdict label;
+                # the last three are empty in a store from before verdicts.
                 try:
                     return [list(row) for row in con.execute(
+                        """SELECT f.camera, f.at, f.label, f.detector, f.id,
+                        COALESCE(v.verdict, ''), COALESCE(v.label, '')
+                        FROM finding f LEFT JOIN verdict v ON v.finding = f.id
+                        ORDER BY f.at DESC LIMIT 2000""")]
+                except sqlite3.OperationalError:
+                    pass
+                try:
+                    return [list(row) + [0, "", ""] for row in con.execute(
                         """SELECT camera,at,label,detector FROM finding
                         ORDER BY at DESC LIMIT 2000""")]
                 except sqlite3.OperationalError:
                     return []
+            if action == "verdicts":
+                return verdicts(con, camera)
             if action == "subjects":
                 return con.execute("""
                     SELECT DISTINCT e.camera,e.started,d.label
@@ -405,7 +454,7 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action in ("events", "subjects", "findings"):
+    if action in ("events", "subjects", "findings", "verdicts"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows

@@ -166,12 +166,12 @@ static bool test_findings_store(void)
     boxes[1].class_id = 3;
     boxes[1].score = 0.2f;   /* below min_score */
 
-    CHECK(knvr_custom_record(store, &detector, boxes, 2u, now - 100, NULL,
-                             NULL) == 1u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 2u, now - 100, 640, 360,
+                             NULL, NULL) == 1u);
     /* The same label inside the repeat window is not stored again. */
-    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 90, NULL,
-                             NULL) == 0u);
-    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now, NULL, NULL) ==
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 90, 640, 360,
+                             NULL, NULL) == 0u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now, 640, 360, NULL, NULL) ==
           1u);
 
     CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
@@ -180,16 +180,25 @@ static bool test_findings_store(void)
     CHECK(strcmp(rows[0].label, "plate") == 0);
     CHECK(strcmp(rows[0].mode, "motion") == 0);
     CHECK(rows[0].w == 10);
+    CHECK(rows[0].frame_w == 640 && rows[0].frame_h == 360);
+    CHECK(rows[0].id > 0 && rows[1].id > 0 && rows[0].id != rows[1].id);
+    /* A person's verdict on a finding. */
+    CHECK(knvr_store_set_verdict(store, rows[0].id, "disagree", "cat", now));
+    CHECK(knvr_store_set_verdict(store, rows[0].id, "agree", "", now));
+    CHECK(knvr_store_set_verdict(store, rows[1].id, "agree", "", now));
+    CHECK(knvr_store_set_verdict(store, rows[1].id, "clear", "", now));
+    CHECK(!knvr_store_set_verdict(store, rows[0].id, "maybe", "", now));
+    CHECK(!knvr_store_set_verdict(store, 999999, "agree", "", now));
     CHECK(knvr_store_findings(store, "", "other", rows, 8u, &count));
     CHECK(count == 0u);
 
     /* The window is the attachment's own; 0 keeps every one. */
     CHECK(knvr_detector_set(&detector, "repeat=0", NULL));
-    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now, NULL, NULL) ==
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now, 640, 360, NULL, NULL) ==
           1u);
     CHECK(knvr_detector_set(&detector, "repeat=500", NULL));
-    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 400, NULL,
-                             NULL) == 0u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 400, 640, 360,
+                             NULL, NULL) == 0u);
     CHECK(!knvr_detector_set(&detector, "repeat=-1", NULL));
     CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
     CHECK(count == 3u);

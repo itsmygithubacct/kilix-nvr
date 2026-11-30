@@ -38,9 +38,10 @@ typedef void (*knvr_finding_sink)(void *context, knvr_finding *finding);
 /* Store what one detector reported for one frame, after its min_score,
  * naming classes from its labels and skipping repeats.  Live and motion
  * findings are announced (knvr_custom_announce).  Returns how many were
- * stored. */
+ * stored.  frame_w x frame_h is the frame the boxes are in pixels of. */
 size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
                           const kod_box *boxes, size_t count, int64_t at,
+                          int frame_w, int frame_h,
                           knvr_finding_sink sink, void *context);
 
 /*

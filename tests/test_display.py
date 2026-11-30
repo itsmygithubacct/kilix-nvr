@@ -230,6 +230,37 @@ class DisplayTests(unittest.TestCase):
             wall.toggle_detector("plates")
             wall.draw(2400, 1400, font)
             self.assertEqual(len(wall.custom_rows), 2)
+            # Right-click a card: right, wrong, or another of its classes.
+            finding = ("side", now-5, "plate", "plates")
+            wall.finding_info[finding] = (41, "", "")
+            wall.findings.append(("front", now-50, "sign", "plates"))
+            wall.context = (10, 10, "side", ("finding", finding))
+            wall.draw(2400, 1400, font)
+            menu = [action for _, action in wall.context_targets]
+            self.assertEqual(menu[:3], ["✓ Right: plate", "✗ Wrong: not plate", "✗ It is sign"])
+            self.assertNotIn("Save as…", menu)
+            self.assertNotIn("Clear verdict", menu)
+            src.verdict = Mock(return_value="finding 41: disagree")
+            box = [b for b, a in wall.context_targets if a == "✗ Wrong: not plate"][0]
+            wall.input(1, box[0] + 1, box[1] + 1, 0)
+            self.assertIsNone(wall.command)          # handled here, not by the manager
+            wall.pool.shutdown(wait=True)
+            wall.pool = display.concurrent.futures.ThreadPoolExecutor(4)
+            src.verdict.assert_called_once_with(41, "disagree", "")
+            self.assertEqual(wall.finding_info[finding], (41, "disagree", ""))
+            self.assertEqual(display.verdict_text(wall.finding_info[finding], "plate"), "✗ not plate")
+            self.assertEqual(display.verdict_text((41, "disagree", "sign"), "plate"), "✗ sign, not plate")
+            self.assertEqual(display.verdict_text((41, "agree", ""), "plate"), "✓ confirmed")
+            self.assertIn("Clear verdict", display.verdict_options(finding, wall.finding_info[finding],
+                                                                   wall.findings))
+            # Until the recorder reports it, the wall keeps showing the verdict.
+            wall.results["Kilix findings"] = [["side", now-5, "plate", "plates", 41, "", ""]]
+            wall.tick()
+            self.assertEqual(wall.finding_info[finding][1], "disagree")
+            # An old recorder gives no ids: say so rather than fail.
+            wall.finding_info[finding] = (0, "", "")
+            wall.give_verdict("✓ Right: plate", finding)
+            self.assertIn("too old", wall.feedback)
             # Scrolling over the panel scrolls it.
             wall.focus_panel = "custom"
             wall.custom_page = 1

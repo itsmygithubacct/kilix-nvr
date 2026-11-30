@@ -122,6 +122,25 @@ moment from retained video (a full-video segment, else an event clip);
 clicking a card opens the camera's footage there. A finding whose video has
 expired keeps an empty thumbnail.
 
+Right-click a custom detection card to judge it: **✓ Right: LABEL**,
+**✗ Wrong: not LABEL**, or **✗ It is OTHER** for another class the detector
+reports; **Clear verdict** takes it back. The card then carries ✓ or ✗. The
+verdict is stored where the recorder runs (`kilix-nvr verdict FINDING
+agree|disagree|clear [--label CLASS]`, a `verdict` table beside the findings,
+expiring with them), so judging works from any wall and needs no training
+machine to be on.
+
+The training GUI's **Sightings → Import verdicts from the camera wall**
+turns them into labels: the finding's frame is pulled from retained video,
+and its box (scaled from the frame the detector saw, which findings record
+as `frame_w`×`frame_h`) becomes a box of its class when right, of the named
+class when "it is", or a rejected proposal when wrong, which makes a frame
+with nothing else labelled a hard negative. A verdict changed since the last
+import replaces what the earlier one added. Findings stored before frame
+sizes were recorded borrow the size of a later finding from the same
+camera, detector and mode; with none to borrow, the frame waits in Label
+for its box to be drawn.
+
 Camera recordings flows into a second column when its list is longer than
 the panel and the panel is wide enough for two.
 

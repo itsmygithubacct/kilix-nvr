@@ -87,6 +87,11 @@ whole frame, on motion crops, or as a sweep over retained segments. The hourly
 prune unit also runs `sweep --budget 3000`. Design, command lookup and
 settings: [custom-detectors.md](custom-detectors.md).
 
+`kilix-nvr findings` lists what custom detectors saw, each with its id;
+`kilix-nvr verdict ID agree|disagree|clear [--label CLASS]` records whether a
+finding was right (the camera wall's right-click menu on a custom detection
+does the same) for the training GUI to import.
+
 `kilix-nvr train [PROJECT]` opens the training GUI: pull frames from the
 recorder, label and review them, freeze datasets, train/evaluate/export
 (here or on a GPU host set in `~/.config/kilix-nvr/training.json`), and

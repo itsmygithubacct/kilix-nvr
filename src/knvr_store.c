@@ -152,6 +152,13 @@ static const char SCHEMA[] =
     "  event INTEGER NOT NULL DEFAULT 0"
     ");"
     "CREATE INDEX IF NOT EXISTS finding_by_time ON finding(camera, detector, at);"
+    /* A person's word on a finding; read by the training GUI. */
+    "CREATE TABLE IF NOT EXISTS verdict ("
+    "  finding INTEGER PRIMARY KEY,"
+    "  verdict TEXT NOT NULL,"
+    "  label TEXT NOT NULL DEFAULT '',"
+    "  at INTEGER NOT NULL"
+    ");"
     "CREATE TABLE IF NOT EXISTS swept ("
     "  camera TEXT NOT NULL,"
     "  detector TEXT NOT NULL,"
@@ -173,6 +180,10 @@ static bool migrate(sqlite3 *db)
            knvr_sqlite_add_column(db, "detection", "zone",
                                   "TEXT NOT NULL DEFAULT ''") &&
            knvr_sqlite_add_column(db, "finding", "event",
+                                  "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "finding", "frame_w",
+                                  "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "finding", "frame_h",
                                   "INTEGER NOT NULL DEFAULT 0");
 }
 
@@ -1319,8 +1330,9 @@ bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
     }
     if (sqlite3_prepare_v2(store->db,
                            "INSERT INTO finding (camera, detector, at, label, "
-                           "score, x, y, w, h, mode, event) VALUES "
-                           "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+                           "score, x, y, w, h, mode, event, frame_w, frame_h) "
+                           "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, "
+                           "?11, ?12, ?13);",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot store a finding");
     }
@@ -1339,6 +1351,8 @@ bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
     (void)sqlite3_bind_text(statement, 10, finding->mode, -1,
                             SQLITE_TRANSIENT);
     (void)sqlite3_bind_int64(statement, 11, finding->event);
+    (void)sqlite3_bind_int(statement, 12, finding->frame_w);
+    (void)sqlite3_bind_int(statement, 13, finding->frame_h);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -1374,7 +1388,8 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
     }
     if (sqlite3_prepare_v2(store->db,
                            "SELECT camera, detector, at, label, score, x, y, "
-                           "w, h, mode, event FROM finding "
+                           "w, h, mode, event, id, frame_w, frame_h "
+                           "FROM finding "
                            "WHERE (?1 = '' OR camera = ?1) AND "
                            "(?2 = '' OR detector = ?2) "
                            "ORDER BY at DESC, id DESC;",
@@ -1401,12 +1416,68 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
             row->h = sqlite3_column_int(statement, 8);
             copy_column(statement, 9, row->mode, sizeof(row->mode));
             row->event = sqlite3_column_int64(statement, 10);
+            row->id = sqlite3_column_int64(statement, 11);
+            row->frame_w = sqlite3_column_int(statement, 12);
+            row->frame_h = sqlite3_column_int(statement, 13);
         }
         total++;
     }
     sqlite3_finalize(statement);
     if (count != NULL) {
         *count = total;
+    }
+    return true;
+}
+
+bool knvr_store_set_verdict(knvr_store *store, int64_t finding,
+                            const char *verdict, const char *label,
+                            int64_t at)
+{
+    sqlite3_stmt *statement = NULL;
+    bool clear;
+    int status;
+
+    if (store == NULL || verdict == NULL) {
+        return false;
+    }
+    clear = strcmp(verdict, "clear") == 0;
+    if (!clear && strcmp(verdict, "agree") != 0 &&
+        strcmp(verdict, "disagree") != 0) {
+        (void)snprintf(store->error, sizeof(store->error), "%s",
+                       "a verdict is agree, disagree or clear");
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db, "SELECT 1 FROM finding WHERE id = ?1;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot read findings");
+    }
+    (void)sqlite3_bind_int64(statement, 1, finding);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status != SQLITE_ROW) {
+        (void)snprintf(store->error, sizeof(store->error), "%s",
+                       "no finding has that id");
+        return false;
+    }
+    if (sqlite3_prepare_v2(
+            store->db,
+            clear ? "DELETE FROM verdict WHERE finding = ?1;"
+                  : "INSERT OR REPLACE INTO verdict (finding, verdict, label, "
+                    "at) VALUES (?1, ?2, ?3, ?4);",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot store a verdict");
+    }
+    (void)sqlite3_bind_int64(statement, 1, finding);
+    if (!clear) {
+        (void)sqlite3_bind_text(statement, 2, verdict, -1, SQLITE_TRANSIENT);
+        (void)sqlite3_bind_text(statement, 3, label != NULL ? label : "", -1,
+                                SQLITE_TRANSIENT);
+        (void)sqlite3_bind_int64(statement, 4, at);
+    }
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot store a verdict");
     }
     return true;
 }
@@ -1441,6 +1512,11 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
     if (removed != NULL) {
         *removed = (size_t)sqlite3_changes(store->db);
     }
+    /* Verdicts go with their findings. */
+    (void)sqlite3_exec(store->db,
+                       "DELETE FROM verdict WHERE finding NOT IN "
+                       "(SELECT id FROM finding);",
+                       NULL, NULL, NULL);
     /* Sweep progress for segments retention has already taken.  Segment
      * names are local start times, so they compare as strings. */
     {

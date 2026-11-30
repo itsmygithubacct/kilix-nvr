@@ -164,6 +164,18 @@ class Sources:
             image.thumbnail((160, 100))
             return image.convert("RGB")
 
+    def verdict(self, finding_id, verdict, label=""):
+        """Record a person's verdict on a finding where the recorder is."""
+        args = ["verdict", str(int(finding_id)), verdict] + (["--label", label] if label else [])
+        if self.host:
+            cmd = self.ssh + ['PATH="$HOME/.local/bin:$PATH" ' + shlex.join(["kilix-nvr", *args])]
+        else:
+            cmd = [os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr"), *args]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if done.returncode != 0:
+            raise OSError((done.stderr or done.stdout).strip() or "kilix-nvr verdict failed")
+        return done.stdout.strip()
+
     def finding_thumbnail(self, finding):
         from PIL import Image
 
@@ -459,6 +471,8 @@ class Wall:
         self.custom_page = 1
         self.custom_rows = []
         self.custom_groups = {}
+        self.finding_info = {}
+        self.pending_verdicts = {}
         self.subjects = []
         self.findings = []
         self.policies = {}
@@ -535,9 +549,15 @@ class Wall:
         self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
                                key=lambda e: (-e[1], e[0], e[2]))
         found = self.update("Kilix findings", 12, src.archive, "findings") or []
-        self.findings = sorted({tuple(row) for row in found
-                                if len(row) == 4 and row[0] in self.names},
-                               key=lambda r: (-r[1], r[3], r[0], r[2]))
+        rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
+        # (id, verdict, the label a person gave) for each finding; verdicts
+        # given since the last read stay until the recorder reports them.
+        info = {tuple(row[:4]): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
+        for key, pending in self.pending_verdicts.items():
+            if key in info and info[key][1:] != pending[1:]:
+                info[key] = pending
+        self.finding_info = info
+        self.findings = sorted(info, key=lambda r: (-r[1], r[3], r[0], r[2]))
         self.detection_rows = detection_rows(self.subjects)
         inputs = []
         ready = True
@@ -696,6 +716,35 @@ class Wall:
         cam, stamp, _label, _detector = finding
         self.open(cam, stamp, keep_motion_list=True)
 
+    def give_verdict(self, action, finding):
+        """Act on a verdict chosen from a custom detection's menu."""
+        info = self.finding_info.get(finding)
+        if not info or not info[0]:
+            self.message("This recorder is too old to take verdicts; update it.")
+            return
+        label = ""
+        if action.startswith("✓"):
+            verdict = "agree"
+        elif action.startswith("✗ It is "):
+            verdict, label = "disagree", action[len("✗ It is "):]
+        elif action.startswith("✗"):
+            verdict = "disagree"
+        else:
+            verdict = "clear"
+        self.pending_verdicts[finding] = (info[0], "" if verdict == "clear" else verdict, label)
+        self.finding_info[finding] = self.pending_verdicts[finding]
+
+        def send():
+            try:
+                self.sources.verdict(info[0], verdict, label)
+                self.message(f"Saved: {finding[3]} {action.lower()} — kept for training")
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.pending_verdicts.pop(finding, None)
+                self.finding_info[finding] = info
+                self.message("Could not save the verdict: " + str(exc))
+            self.next["Kilix findings"] = 0
+        self.pool.submit(send)
+
     def toggle_recents(self):
         self.show_recents = not self.show_recents
 
@@ -804,7 +853,12 @@ class Wall:
             if kind == 1:
                 for (left, top, right, bottom), action in self.context_targets:
                     if left <= x < right and top <= y < bottom:
-                        self.command = (action, *self.context[2:])
+                        selection = self.context[3]
+                        if selection[0] == "finding" and (
+                                action[:1] in "✓✗" or action == "Clear verdict"):
+                            self.give_verdict(action, selection[1])
+                        else:
+                            self.command = (action, *self.context[2:])
                         break
                 self.context = None
             elif kind == 3 and value in (27, ord("q")):
@@ -1087,7 +1141,7 @@ class Wall:
             right = split + ((i % card_cols) + 1) * (w - split) // card_cols
             bottom = min(custom_bottom, y + clip_step)
             head = finding in self.custom_groups
-            self.media_targets.append(((left, y, right, bottom), cam, ("finding", None)))
+            self.media_targets.append(((left, y, right, bottom), cam, ("finding", finding)))
             inset = 0 if head else pad * 2
             thumb = (left + pad + inset, y, left + pad + inset + thumb_w, y + thumb_h)
             d.rectangle(thumb, fill="#253239")
@@ -1107,6 +1161,10 @@ class Wall:
             d.text((tx, y + card_font.size + 2),
                    f"{when} · {label}" + (f" · {cam}" if head else ""),
                    font=card_font, fill=accent)
+            said = verdict_text(self.finding_info.get(finding), label)
+            if said:
+                d.text((tx, y + 2 * (card_font.size + 2)), said, font=card_font,
+                       fill=accent if said.startswith("✓") else "#f0a35e")
             self.targets.append(((left, y, right, bottom), self.open_finding, (finding,)))
         text(
             split + pad,
@@ -1224,7 +1282,10 @@ class Wall:
         if self.context:
             x, y, camera, selection = self.context
             options = []
-            if selection[1] is not None:
+            if selection[0] == "finding":
+                options += verdict_options(selection[1], self.finding_info.get(selection[1]),
+                                           self.findings)
+            elif selection[1] is not None:
                 options.append("Save as…")
             if camera in self.local:
                 policy = self.policies.get(camera) if isinstance(self.policies, dict) else None
@@ -1271,6 +1332,27 @@ class Wall:
             self.export_path = result.read_text()
         self.message("Saving to " + self.export_path)
         self.export_job = self.pool.submit(copy_media, item, self.export_path, self.sources)
+
+
+def verdict_text(info, label):
+    """The mark a finding card carries once a person has judged it."""
+    if not info or not info[1]:
+        return ""
+    if info[1] == "agree":
+        return "✓ confirmed"
+    return f"✗ {info[2]}, not {label}" if info[2] else f"✗ not {label}"
+
+
+def verdict_options(finding, info, findings):
+    """Right-click entries for a custom detection: right, wrong, or another
+    of the detector's classes; and undo."""
+    cam, stamp, label, detector = finding
+    others = sorted({f[2] for f in findings if f[3] == detector and f[2] != label})
+    options = [f"✓ Right: {label}", f"✗ Wrong: not {label}"]
+    options += [f"✗ It is {other}" for other in others]
+    if info and info[1]:
+        options.append("Clear verdict")
+    return options
 
 
 def detector_options(custom, camera):

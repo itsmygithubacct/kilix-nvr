@@ -319,6 +319,72 @@ added, offered = project.pull(LocalRecorder(), "yard", start - 10, start + 700, 
 assert offered == 3 and 1 <= added <= 3 and progress[-1] == 1.0
 assert {r["source"] for r in project.images("todo")} <= {"recording", "finding"}
 
+# ------------------------------------------------ verdicts from the wall
+
+with sqlite3.connect(":memory:") as con:
+    con.executescript("""
+        CREATE TABLE finding (id INTEGER PRIMARY KEY, camera TEXT, detector TEXT, at INTEGER,
+            label TEXT, score REAL, x INTEGER, y INTEGER, w INTEGER, h INTEGER, mode TEXT,
+            event INTEGER DEFAULT 0, frame_w INTEGER DEFAULT 0, frame_h INTEGER DEFAULT 0);
+        CREATE TABLE verdict (finding INTEGER PRIMARY KEY, verdict TEXT, label TEXT, at INTEGER);
+        INSERT INTO finding VALUES (1, 'yard', 'pets', 100, 'dog', 0.8, 10, 10, 20, 20, 'motion', 0, 0, 0);
+        INSERT INTO finding VALUES (2, 'yard', 'pets', 200, 'dog', 0.8, 40, 20, 20, 20, 'motion', 0, 80, 45);
+        INSERT INTO verdict VALUES (1, 'disagree', '', 300);
+        INSERT INTO finding VALUES (3, 'yard', 'cars', 200, 'car', 0.8, 1, 1, 9, 9, 'live', 0, 0, 0);
+        INSERT INTO verdict VALUES (3, 'agree', '', 300);""")
+    said = archive.verdicts(con, "pets")
+    assert [v["id"] for v in said] == [1]
+    assert (said[0]["frame_w"], said[0]["frame_h"], said[0]["frame_size_borrowed"]) == (80, 45, True)
+    assert archive.verdicts(con, "cars")[0]["frame_w"] == 0     # nothing to borrow from
+
+
+class WallVerdicts:
+    """What the recorder reports: verdicts, and the frame of each finding."""
+    def __init__(self):
+        self.rows = []
+
+    def archive(self, action, camera="", spec=""):
+        if action == "verdicts":
+            return [dict(r) for r in self.rows]
+        if action == "finding_frame":
+            if float(spec) < 0:
+                raise Problem("no retained video at that moment")
+            return png(150 + int(float(spec)) % 50, (160, 90))
+        raise AssertionError(action)
+
+
+def verdict_row(finding, verdict, correct="", decided=1.0, at=None, frame=(80, 45), label="dog"):
+    return {"id": finding, "camera": "yard", "detector": "pets", "at": at if at is not None else finding * 10.0,
+            "label": label, "score": 0.7, "x": 10, "y": 5, "w": 20, "h": 10, "mode": "motion",
+            "frame_w": frame[0], "frame_h": frame[1], "verdict": verdict, "correct": correct,
+            "decided": decided}
+
+
+wall = WallVerdicts()
+wall.rows = [verdict_row(1, "agree"), verdict_row(2, "disagree", "cat"), verdict_row(3, "disagree"),
+             verdict_row(4, "agree", frame=(0, 0)), verdict_row(5, "agree", at=-1)]
+outcome = project.import_verdicts(wall, "pets")
+assert outcome == {"agreed": 1, "corrected": 1, "rejected": 1, "needs a box drawn": 1,
+                   "video expired": 1}, outcome
+by_time = {r["captured"]: r for r in project.images() if r["source"] == "verdict"}
+agreed = by_time[10.0]
+assert agreed["hint"] == "pets: confirmed dog"
+assert by_time[40.0]["done"] == 0              # no frame size: waits in Label for a box
+assert [(b["label"], b["box"], b["origin"]) for b in project.boxes(agreed["id"])] == \
+    [("dog", [20.0, 10.0, 40.0, 20.0], "agreed")]               # scaled 80x45 -> 160x90
+corrected = by_time[20.0]
+assert [b["label"] for b in project.boxes(corrected["id"])] == ["cat"]
+wrong = by_time[30.0]
+assert wrong["negative"] == 1 and project.proposals(wrong["id"], "rejected")
+assert agreed["done"] == 1
+assert project.import_verdicts(wall, "pets") == {"unchanged": 4, "video expired": 1}
+# Changing your mind replaces what the earlier verdict added.
+wall.rows[2] = verdict_row(3, "agree", decided=2.0)
+assert project.import_verdicts(wall, "pets")["agreed"] == 1
+wrong = project.image(wrong["id"])
+assert wrong["negative"] == 0 and [b["label"] for b in project.boxes(wrong["id"])] == ["dog"]
+assert not project.proposals(wrong["id"], "")
+
 # ------------------------------------------------------- the PNG reader
 
 runtime = subprocess.run([sys.executable, "-I", "-c", """

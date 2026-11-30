@@ -98,12 +98,17 @@ static int usage(FILE *stream)
         "                          custom detectors; docs/custom-detectors.md\n"
         "  findings [--camera NAME] [--detector D] [--limit N] [--tsv]\n"
         "                          what custom detectors saw, newest first\n"
+        "  verdict <finding> agree|disagree|clear [--label CLASS]\n"
+        "                          say whether a finding was right (and what\n"
+        "                          it really was), for training the detector\n"
         "  sweep [name] [--budget SECONDS] [--verbose]\n"
         "                          run sweep detectors over retained video\n"
         "  prune [--dry-run] [--cap-mb N]\n"
         "                          apply retention: per-camera days, then\n"
         "                          a global size cap behind it\n"
-        "  --selftest              check this build end to end\n"
+        "  --selftest              check this build end to end\n");
+    (void)fprintf(
+        stream,
         "\n"
         "Capabilities: record=off|stills|clips|continuous,\n"
         "detect=off|always|on-view, motion=on|off, audio=on|off,\n"
@@ -537,6 +542,7 @@ static int command_mask_polygon(knvr_config *config, int argc, char **argv);
 static int command_snapshots(int argc, char **argv);
 static int command_detector(knvr_config *config, int argc, char **argv);
 static int command_findings(int argc, char **argv);
+static int command_verdict(int argc, char **argv);
 static int command_sweep(knvr_config *config, int argc, char **argv);
 
 #define ZONE_POLYGON_MAX 64
@@ -693,6 +699,8 @@ int main(int argc, char **argv)
         status = command_detector(config, argc - 2, argv + 2);
     } else if (strcmp(command, "findings") == 0) {
         status = command_findings(argc - 2, argv + 2);
+    } else if (strcmp(command, "verdict") == 0) {
+        status = command_verdict(argc - 2, argv + 2);
     } else if (strcmp(command, "sweep") == 0) {
         status = command_sweep(config, argc - 2, argv + 2);
     } else if (strcmp(command, "remove") == 0) {
@@ -2029,9 +2037,10 @@ static int command_findings(int argc, char **argv)
         const knvr_finding *row = &rows[i];
 
         if (tsv) {
-            (void)printf("%s\t%s\t%lld\t%s\t%.2f\t%s\n", row->camera,
+            /* id last, so earlier readers of the columns still work */
+            (void)printf("%s\t%s\t%lld\t%s\t%.2f\t%s\t%lld\n", row->camera,
                          row->detector, (long long)row->at, row->label,
-                         (double)row->score, row->mode);
+                         (double)row->score, row->mode, (long long)row->id);
         } else {
             char when[32];
             const time_t at = (time_t)row->at;
@@ -2039,9 +2048,9 @@ static int command_findings(int argc, char **argv)
 
             (void)strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S",
                            localtime_r(&at, &local));
-            (void)printf("%s  %-16s %-12s %-16s %.2f %s\n", when,
+            (void)printf("%s  %-16s %-12s %-16s %.2f %-6s #%lld\n", when,
                          row->camera, row->detector, row->label,
-                         (double)row->score, row->mode);
+                         (double)row->score, row->mode, (long long)row->id);
         }
     }
     if (total == 0u && !tsv) {
@@ -2050,6 +2059,51 @@ static int command_findings(int argc, char **argv)
     free(rows);
     knvr_store_close(store);
     return 0;
+}
+
+static int command_verdict(int argc, char **argv)
+{
+    knvr_store *store = NULL;
+    const char *label = "";
+    char *end = NULL;
+    long long id;
+    bool ok;
+
+    if (argc < 2) {
+        return usage(stderr);
+    }
+    id = strtoll(argv[0], &end, 10);
+    if (*end != '\0' || id < 1) {
+        (void)fprintf(stderr, "kilix-nvr: a finding id is a positive number "
+                              "(kilix-nvr findings shows them)\n");
+        return 2;
+    }
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--label") == 0 && i + 1 < argc) {
+            label = argv[++i];
+        } else {
+            return usage(stderr);
+        }
+    }
+    if (strlen(label) >= KNVR_STORE_LABEL_MAX || strpbrk(label, "\t\n") != NULL) {
+        (void)fprintf(stderr, "kilix-nvr: that label is not usable\n");
+        return 2;
+    }
+    if (!knvr_store_open(&store, NULL)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        return 1;
+    }
+    ok = knvr_store_set_verdict(store, (int64_t)id, argv[1], label,
+                                (int64_t)time(NULL));
+    if (!ok) {
+        (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_store_error(store));
+    }
+    knvr_store_close(store);
+    if (ok) {
+        (void)printf("finding %lld: %s%s%s\n", id, argv[1],
+                     label[0] != '\0' ? ", it is " : "", label);
+    }
+    return ok ? 0 : 1;
 }
 
 static int command_sweep(knvr_config *config, int argc, char **argv)
