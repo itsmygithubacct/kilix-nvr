@@ -367,6 +367,30 @@ class DisplayTests(unittest.TestCase):
             wall.input(1, recording[0] + 8, recording[1] + 1, 0)
             self.assertEqual(wall.selected, old)
             self.assertEqual(wall.camera, camera)
+            # From a recording, Live returns to the camera's live picture.
+            wall.draw(800, 460, font)
+            live = next(box for box, action, _ in wall.targets if action == wall.go_live)
+            wall.input(1, live[0] + 1, live[1] + 1, 0)
+            self.assertTrue(wall.live)
+            self.assertIsNone(wall.selected)
+            # A camera tile opens live, its motion clips listed on the right.
+            wall.input(3, 0, 0, 27)
+            self.assertFalse(wall.live)
+            wall.draw(800, 460, font)
+            tile, name = wall.camera_tiles[0]
+            wall.input(1, tile[0] + 4, tile[1] + 4, 0)
+            self.assertEqual((wall.camera, wall.live, wall.motion_camera), (name, True, name))
+            src.snapshot.return_value = Image.new("RGB", (32, 24), "blue")
+            wall.next[("frame", name)] = 0
+            wait_for(lambda: (wall.results.get(("frame", name)) or Image.new("RGB", (1, 1))
+                              ).getpixel((0, 0)) == (0, 0, 255))
+            self.assertIsNone(wall.selected)
+            frame = wall.draw(800, 460, font)
+            self.assertEqual(frame.getpixel((wall.split // 2, 230))[:3], (0, 0, 255))
+            self.assertTrue(all(e[0] == name for e in wall.clips))
+            clip = next(box for box, action, _ in wall.targets if action == wall.open_clip)
+            wall.input(1, clip[0] + 8, clip[1] + 1, 0)
+            self.assertFalse(wall.live)
         finally:
             wall.pool.shutdown(cancel_futures=True)
 

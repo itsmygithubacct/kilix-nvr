@@ -418,6 +418,7 @@ class Wall:
         self.subject_offset = 0
         self.subjects = []
         self.subject_playback = False
+        self.live = False
 
     def update(self, key, seconds, fn, *args):
         future = self.jobs.get(key)
@@ -457,9 +458,9 @@ class Wall:
             data.extend(self.update("Frigate events", 12, src.objects) or [])
             data.extend(self.update("Archived objects", 900, src.objects, True) or [])
         for name in self.names:
-            if not self.camera:
+            if not self.camera or (self.live and name == self.camera):
                 self.update(
-                    ("frame", name), 1, src.snapshot, name,
+                    ("frame", name), 0.5 if self.live else 1, src.snapshot, name,
                     name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
                 )
             if name in self.frigate:
@@ -523,7 +524,7 @@ class Wall:
                         self.record_rows.append((cam, "No retained recordings"))
             self.history_signature = signature
         if self.camera:
-            if ready and self.history and self.selected is None:
+            if ready and self.history and self.selected is None and not self.live:
                 # Prefer a clip or segment covering the clicked instant.
                 row = min(
                     self.history,
@@ -583,6 +584,7 @@ class Wall:
             self.align_recording(item)
 
     def select(self, row):
+        self.live = False
         self.selected = row
         self.player.play(
             row, max(0, self.anchor - row[0]) if row[0] <= self.anchor < row[1] else 0
@@ -606,7 +608,18 @@ class Wall:
             if row:
                 self.select(row)
 
+    def open_live(self, cam):
+        self.open(cam, time.time())
+        self.live = True
+
+    def go_live(self):
+        self.player.stop()
+        self.selected = None
+        self.playing_event = None
+        self.live = True
+
     def open(self, cam, stamp, keep_motion_list=False):
+        self.live = False
         self.player.stop()
         self.subject_playback = False
         self.playing_event = None
@@ -737,6 +750,7 @@ class Wall:
             if self.camera:
                 self.player.stop()
                 self.camera = None
+                self.live = False
                 if self.motion_camera:
                     self.motion_camera = self.motion_anchor = None
                     self.events_offset = 0
@@ -822,9 +836,29 @@ class Wall:
             self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 4), self.camera))
             if self.selected:
                 self.media_targets.append((*self.camera_tiles[-1], ("row", self.selected)))
-            if self.player.frame:
-                picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
-            text(pad, h - line * 4, self.player.status, muted)
+            if self.live:
+                frame = self.results.get(("frame", self.camera))
+                if frame:
+                    picture(frame, (pad, line * 2, split - pad, h - line * 4))
+                failed = ("frame", self.camera) in self.errors
+                text(pad, h - line * 4,
+                     "Live picture unavailable · retrying" if failed
+                     else "● Live   ·   pick a motion clip on the right to play it",
+                     muted if failed else accent)
+            else:
+                if self.player.frame:
+                    picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
+                text(pad, h - line * 4, self.player.status, muted)
+                label = "● Live"
+                right = split - pad
+                left = right - int(d.textlength(label, font=font)) - 2 * pad
+                if self.selected:
+                    left -= sum(int(d.textlength(t, font=font)) + 3 * pad
+                                for t in ("Next ›", "‹ Previous"))
+                    right = left + int(d.textlength(label, font=font)) + 2 * pad
+                d.rectangle((left, line, right - 1, line * 2 - 1), fill="#345b57")
+                text(left + pad, line, label, accent)
+                self.targets.append(((left, line, right, line * 2), self.go_live, ()))
             if self.selected:
                 row = self.selected
                 text(
@@ -895,7 +929,7 @@ class Wall:
                 y = line + pad + (i // cols) * th
                 box = (x, y, x + tw - gap, y + th - gap)
                 self.camera_tiles.append((box, name))
-                self.targets.append((box, self.open, (name, time.time())))
+                self.targets.append((box, self.open_live, (name,)))
                 frame = self.results.get(("frame", name))
                 self.media_targets.append((box, name, ("snapshot", frame)))
                 failed = ("frame", name) in self.errors or (
