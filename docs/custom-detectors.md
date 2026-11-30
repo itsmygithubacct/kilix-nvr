@@ -144,6 +144,27 @@ sizes were recorded borrow the size of a later finding from the same
 camera, detector and mode; with none to borrow, the frame waits in Label
 for its box to be drawn.
 
+### Retraining automatically
+
+`kilix-nvr train PROJECT --auto [--detector NAME]` does the import and the
+rest without the GUI, and suits a user service on the training machine. It
+looks for new verdicts every two minutes (`--every`). After new ones arrive
+and `auto_quiet_minutes` (default 10) pass without more, so a burst of marks
+becomes one round, it:
+
+1. freezes a dataset with the new labels;
+2. fine-tunes the selected model on it for `auto_epochs` (default 30),
+   keeping that model's input size;
+3. evaluates the candidate and the current model on the same held-out frames;
+4. exports the candidate, and selects and installs it on the recorder only
+   if it is no worse: AP50 within 0.02 overall, and each class's AP50 and
+   recall at 0.3 within 0.05. With `restart_recorder` (default on), the
+   recorder is restarted so the new model runs.
+
+Each round, kept or installed, is a line in the project's `auto.jsonl` with
+its reason. A checkpoint trained outside the GUI can seed a project with
+`Project.adopt(checkpoint, (H, W), note)`.
+
 Camera recordings flows into a second column when its list is longer than
 the panel and the panel is wide enough for two.
 

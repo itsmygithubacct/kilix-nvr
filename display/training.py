@@ -79,6 +79,15 @@ DEFAULT_SETTINGS = {
     # Where the recorder runs: "" here, else ssh destination.  The camera
     # wall's recorder_ssh is used when this is unset.
     "recorder_ssh": None,
+    # Python with numpy + onnxruntime on the recorder, when it differs from
+    # runtime_python here.
+    "recorder_python": "",
+    # Automatic retraining (kilix-nvr train --auto): how long verdicts must
+    # be quiet before a round starts, epochs of fine-tuning per round, and
+    # whether to restart the recorder so an accepted model takes effect.
+    "auto_quiet_minutes": 10,
+    "auto_epochs": 30,
+    "restart_recorder": True,
 }
 
 
@@ -721,6 +730,20 @@ class Project:
             raise Problem(f"No model {version}.")
         return path
 
+    def adopt(self, checkpoint, size, note):
+        """Bring in a checkpoint trained elsewhere (same classes, YOLOX-s) as
+        the next model version, so later rounds can start from it."""
+        target = next_version(self.root / "models", "m")
+        path = self.root / "models" / target
+        path.mkdir()
+        shutil.copyfile(checkpoint, path / "checkpoint.pth")
+        (path / "labels.txt").write_text("\n".join(self.classes()) + "\n")
+        (path / "train.json").write_text(json.dumps({
+            "dataset": None, "adopted": note, "size": list(size),
+            "checkpoint_sha256": file_sha256(path / "checkpoint.pth")}, indent=2) + "\n")
+        make_private(path)
+        return target
+
     def models(self):
         rows = []
         for path in sorted((self.root / "models").glob("m*")):
@@ -843,7 +866,7 @@ class Project:
                 "onnx_sha256": file_sha256(package / "model.onnx"),
                 "installed": datetime.datetime.now().isoformat(timespec="seconds")}, indent=2))
             host = settings.get("recorder_ssh") or ""
-            python = settings.get("runtime_python") or "python3"
+            python = settings.get("recorder_python") or settings.get("runtime_python") or "python3"
             script = (
                 "set -e; umask 077; D=\"$HOME/.local/share/kilix-nvr/detectors\"; mkdir -p \"$D\"; "
                 f"rm -rf \"$D/{detector}.new\"; tar -C \"$D\" -xf - --transform 's,^{detector},{detector}.new,'; "
@@ -919,11 +942,144 @@ class Recorder:
             raise Problem((done.stderr or done.stdout).strip()[-400:] or f"kilix-nvr {argv[0]} failed")
         return done.stdout
 
+    def restart(self):
+        """Restart the recorder service so a newly installed detector runs;
+        a stopped recorder stays stopped."""
+        script = "systemctl --user try-restart kilix-nvr.service"
+        cmd = self.ssh + [script] if self.host else ["sh", "-c", script]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if done.returncode != 0:
+            raise Problem("Restarting the recorder failed: " + (done.stderr or "").strip()[-300:])
+
     def detectors(self, camera):
         keys = ("camera", "name", "mode", "min_score", "interval", "labels", "repeat")
         return [dict(zip(keys, line.split("\t")))
                 for line in self.cli("detector", "list", camera, "--tsv").splitlines()
                 if line.count("\t") == len(keys) - 1]
+
+
+def better_or_equal(new, old, overall=0.02, per_class=0.05):
+    """Whether a candidate's held-out results are no worse than the current
+    model's on the same images: AP50 within `overall`, and each class's
+    AP50 and recall at 0.3 within `per_class`.  Returns (ok, reason)."""
+    if not old:
+        return True, "no current model to compare with"
+    if not new:
+        return False, "the candidate was not evaluated"
+    worse = []
+    if new.get("AP50", 0) < old.get("AP50", 0) - overall:
+        worse.append(f"AP50 {new.get('AP50', 0):.2f} < {old.get('AP50', 0):.2f}")
+    for name, values in (old.get("per_class") or {}).items():
+        mine = (new.get("per_class") or {}).get(name, {})
+        if mine.get("AP50", 0) < values.get("AP50", 0) - per_class:
+            worse.append(f"{name} AP50 {mine.get('AP50', 0):.2f} < {values.get('AP50', 0):.2f}")
+        then = ((old.get("operating_points") or {}).get("0.3") or {}).get(name, {}).get("recall")
+        now = ((new.get("operating_points") or {}).get("0.3") or {}).get(name, {}).get("recall")
+        if then is not None and (now or 0) < then - per_class:
+            worse.append(f"{name} recall {now or 0:.2f} < {then:.2f}")
+    if worse:
+        return False, "worse than the current model: " + "; ".join(worse)
+    return True, (f"AP50 {new.get('AP50', 0):.2f} vs {old.get('AP50', 0):.2f} "
+                  "for the current model on the same held-out frames")
+
+
+class Auto:
+    """Automatic rounds: verdicts from the wall in, a better model out.
+
+    step() is one look: import new verdicts; once some have arrived and the
+    wall has been quiet for auto_quiet_minutes, freeze a dataset, fine-tune
+    the selected model on it, evaluate both models on its held-out frames,
+    export, and select and install the candidate only if it is no worse.
+    Each round's outcome is appended to auto.jsonl in the project."""
+
+    def __init__(self, project, settings=None, recorder=None, detector=None, log=print):
+        self.project = project
+        self.settings = settings or load_settings()
+        self.recorder = recorder or Recorder(self.settings.get("recorder_ssh") or "")
+        self.detector = detector or project.name
+        self.say = log
+
+    def state(self):
+        with self.project.lock:
+            row = self.project.db.execute("SELECT value FROM meta WHERE key='auto'").fetchone()
+        return json.loads(row[0]) if row else {"pending": 0, "last_verdict": 0}
+
+    def save(self, state):
+        with self.project.lock, self.project.db:
+            self.project.db.execute("INSERT OR REPLACE INTO meta VALUES ('auto', ?)",
+                                    (json.dumps(state),))
+
+    def record(self, outcome):
+        outcome["at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        with open(self.project.root / "auto.jsonl", "a") as stream:
+            stream.write(json.dumps(outcome) + "\n")
+        self.say(json.dumps(outcome))
+
+    def run_job(self, kind, **args):
+        job = self.project.start_job(kind, self.settings, **args)
+        job.thread.join()
+        if job.status["state"] != "done":
+            raise Problem(f"{kind} {job.status['state']}: {job.status['message']}")
+        return job
+
+    def step(self, now=None):
+        now = time.time() if now is None else now
+        state = self.state()
+        outcome = self.project.import_verdicts(self.recorder, self.detector)
+        fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected"))
+        if fresh:
+            state["pending"] = state.get("pending", 0) + fresh
+            state["last_verdict"] = now
+            self.save(state)
+            self.say(f"imported {fresh} new verdicts ({state['pending']} waiting)")
+        quiet = float(self.settings.get("auto_quiet_minutes", 10)) * 60
+        if not state.get("pending") or now - state.get("last_verdict", 0) < quiet:
+            return "waiting" if state.get("pending") else "idle"
+        return self.round(state)
+
+    def round(self, state):
+        project = self.project
+        current = project.selected()
+        version, audit = project.freeze(f"auto: {state['pending']} new verdicts from the wall")
+        state["pending"] = 0
+        self.save(state)
+        result = {"dataset": version, "current": current}
+        try:
+            job = self.run_job("train", dataset=version, base=current,
+                               epochs=int(self.settings.get("auto_epochs", 30)))
+            candidate = job.args["model"]
+            result["candidate"] = candidate
+            self.run_job("evaluate", model=candidate)
+            self.run_job("export", model=candidate, dataset=version)
+            new = json.loads((project.model_dir(candidate) / "evaluation.json").read_text())
+            old = None
+            if current:
+                self.run_job("evaluate", model=current, dataset=version)
+                old = json.loads((project.model_dir(current) / f"evaluation-{version}.json").read_text())
+            ok, why = better_or_equal(new, old)
+            result["accepted"], result["reason"] = ok, why
+            if ok:
+                project.select(candidate, f"auto round on {version}: {why}")
+                result["installed"] = project.install(candidate, self.detector, {}, self.settings,
+                                                      self.recorder)
+                if self.settings.get("restart_recorder", True):
+                    self.recorder.restart()
+                    result["recorder"] = "restarted"
+        except Problem as exc:
+            result["accepted"], result["error"] = False, str(exc)
+        self.record(result)
+        return "installed" if result.get("installed") else "kept"
+
+    def loop(self, every=120, stop=None):
+        while not (stop and stop.is_set()):
+            try:
+                self.step()
+            except (Problem, OSError, ValueError) as exc:
+                self.say(f"auto: {exc}")
+            if stop:
+                stop.wait(every)
+            else:
+                time.sleep(every)
 
 
 def next_version(directory, prefix):
@@ -1070,10 +1226,26 @@ class Job:
                     argv += ["--base", f"{m_arg}/base.pth"]
                 else:
                     argv += ["--base", str(base_model)]
+                # Fine-tuning keeps the base model's input size, so the
+                # detector costs the recorder what it did before.
+                try:
+                    size = json.loads((base_model.parent / "train.json").read_text()).get("size")
+                except (OSError, ValueError):
+                    size = None
+                if size:
+                    argv += ["--size", f"{int(size[0])}x{int(size[1])}"]
         elif self.kind == "evaluate":
             argv = words + ["evaluate", m_arg, d_arg]
         else:
             argv = words + ["export", m_arg, d_arg]
+        own = None
+        try:
+            own = json.loads((model_dir / "train.json").read_text()).get("dataset")
+        except (OSError, ValueError):
+            pass
+        foreign = self.kind == "evaluate" and dataset != own
+        kept = (model_dir / "evaluation.json").read_bytes() \
+            if foreign and (model_dir / "evaluation.json").is_file() else None
         if host:
             argv = ["ssh", "-oBatchMode=yes", "--", host, shlex.join(argv)]
         self.log("$ " + shlex.join(argv))
@@ -1090,6 +1262,12 @@ class Job:
         code = self.process.wait()
         if host:
             self.sync(["rsync", "-a", f"{host}:{m_arg}/", str(model_dir) + "/"])
+        if foreign and code == 0:
+            # Scored on another version's dataset: keep it beside, not over,
+            # the model's own evaluation.
+            os.replace(model_dir / "evaluation.json", model_dir / f"evaluation-{dataset}.json")
+            if kept is not None:
+                (model_dir / "evaluation.json").write_bytes(kept)
         if code != 0:
             raise Problem(f"{self.kind} exited with status {code}; see {self.dir / 'log.txt'}")
         make_private(model_dir)

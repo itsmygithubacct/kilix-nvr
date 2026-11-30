@@ -438,5 +438,44 @@ if root is not None:
 
 project.close()
 lonely.close()
+# ------------------------------------------------ automatic rounds
+
+good = {"AP50": 0.6, "per_class": {"dog": {"AP50": 0.6}},
+        "operating_points": {"0.3": {"dog": {"recall": 0.8}}}}
+assert training.better_or_equal(good, None)[0]
+assert training.better_or_equal(dict(good, AP50=0.59), good)[0]          # within noise
+assert not training.better_or_equal(dict(good, AP50=0.5), good)[0]
+worse_recall = dict(good, operating_points={"0.3": {"dog": {"recall": 0.6}}})
+ok, why = training.better_or_equal(worse_recall, good)
+assert not ok and "dog recall" in why
+
+project = Project("pets")
+installed = []
+project.install = lambda version, detector, cameras, settings=None, recorder=None: \
+    installed.append((version, detector)) or "installed"
+auto_log = []
+auto = training.Auto(project, dict(settings, auto_quiet_minutes=10, auto_epochs=2,
+                                   restart_recorder=False),
+                     recorder=wall, detector="pets", log=auto_log.append)
+assert auto.step(now=1000) == "idle"                 # everything already imported
+wall.rows.append(verdict_row(6, "agree", at=60.0, decided=3.0))
+assert auto.step(now=1000) == "waiting"              # new verdict: wait for quiet
+assert auto.state()["pending"] == 1
+assert auto.step(now=1300) == "waiting"
+before = project.selected()
+assert auto.step(now=1000 + 601) == "installed"
+rounds = [json.loads(line) for line in (project.root / "auto.jsonl").read_text().splitlines()]
+assert rounds[-1]["accepted"] and rounds[-1]["current"] == before, rounds[-1]
+assert project.selected() == rounds[-1]["candidate"] != before
+assert installed == [(rounds[-1]["candidate"], "pets")]
+adopted = project.adopt(project.model_dir(before) / "checkpoint.pth", (224, 320), "old run")
+assert json.loads((project.model_dir(adopted) / "train.json").read_text())["size"] == [224, 320]
+wait(project.start_job("train", settings, dataset=rounds[-1]["dataset"], base=adopted, epochs=1))
+assert "--size 224x320" in max((project.root / "jobs").glob("*train*"),
+                               key=lambda p: p.stat().st_mtime).joinpath("log.txt").read_text()
+assert (project.model_dir(before) / f"evaluation-{rounds[-1]['dataset']}.json").is_file()
+assert auto.step(now=5000) == "idle"                 # nothing new: no round
+project.close()
+
 print("ok training: frames, labels, review loop, frozen datasets, jobs here and remote, "
       "install, candidate frames" + (", gui" if root is not None else ""))

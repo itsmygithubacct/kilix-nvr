@@ -1000,10 +1000,29 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="kilix-nvr train", description=__doc__.split("\n\n")[0])
     parser.add_argument("project", nargs="?", help="Open this training project")
     parser.add_argument("--list", action="store_true", help="List training projects and exit")
+    parser.add_argument("--auto", action="store_true",
+                        help="Retrain automatically from camera-wall verdicts (no GUI)")
+    parser.add_argument("--once", action="store_true", help="With --auto: one look, then exit")
+    parser.add_argument("--detector", help="With --auto: the installed detector (default: project)")
+    parser.add_argument("--every", type=int, default=120, help="With --auto: seconds between looks")
     args = parser.parse_args(argv)
     if args.list:
         for name in training.projects():
             print(name)
+        return 0
+    if args.auto:
+        if not args.project:
+            parser.error("--auto needs a project")
+        try:
+            auto = training.Auto(training.Project(args.project), detector=args.detector,
+                                 log=lambda text: print(text, flush=True))
+            if args.once:
+                print(auto.step(), flush=True)
+            else:
+                auto.loop(args.every)
+        except Problem as exc:
+            print(f"kilix-nvr train: {exc}", file=sys.stderr)
+            return 1
         return 0
     import tkinter as tk
     try:
