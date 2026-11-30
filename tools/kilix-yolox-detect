@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Run a YOLOX model exported by kilix-train-yolox as a custom detector.
+
+    kilix-yolox-detect --model DIR --geometry WxH    the recorder's pipe
+    kilix-yolox-detect --model DIR --labels          class names, one a line
+    kilix-yolox-detect --model DIR --image F.png     JSON [[class, score, x, y, w, h], ...]
+
+DIR holds model.onnx (the raw heads, three per stride: reg, obj, cls),
+labels.txt and manifest.json, whose input_shape [1, 3, H, W] is the size the
+model was exported at.  The pipe contract is docs/custom-detectors.md's:
+BGRA frames in, 20 rows of six little-endian float32 (class, score, ymin,
+xmin, ymax, xmax) out, boxes normalised to the frame.  Needs numpy and
+onnxruntime only, so it runs on a recorder with no GPU and no OpenCV.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+import numpy as np
+
+SLOTS = 20
+STRIDES = (8, 16, 32)
+
+
+def read_image(path):
+    """BGR uint8 array: Pillow when present, else the PNG reader below."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return read_png(path)
+    return np.asarray(Image.open(path).convert("RGB"))[:, :, ::-1].copy()
+
+
+def read_png(path):
+    """BGR uint8 array from an 8-bit, non-interlaced PNG (what ffmpeg writes),
+    for a recorder with no Pillow."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    at, idat = 8, b""
+    width = height = channels = None
+    while at < len(data):
+        length, kind = struct.unpack(">I4s", data[at:at + 8])
+        body = data[at + 8:at + 8 + length]
+        if kind == b"IHDR":
+            width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(colour)
+            if depth != 8 or interlace or channels is None:
+                raise ValueError("only 8-bit non-interlaced grey/RGB/RGBA PNGs")
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"IEND":
+            break
+        at += 12 + length
+    raw = np.frombuffer(zlib.decompress(idat), np.uint8)
+    stride = width * channels
+    rows = raw.reshape(height, stride + 1)
+    out = np.zeros((height, stride), np.int32)
+    previous = np.zeros(stride, np.int32)
+    for y in range(height):
+        kind, line = rows[y, 0], rows[y, 1:].astype(np.int32)
+        if kind == 0:
+            current = line
+        elif kind == 2:
+            current = (line + previous) & 255
+        else:
+            # Sub, Average and Paeth depend on the pixel to the left: one
+            # pixel (all channels at once) at a time.
+            current = np.zeros(stride, np.int32)
+            left = np.zeros(channels, np.int32)
+            corner = np.zeros(channels, np.int32)
+            for x in range(0, stride, channels):
+                up = previous[x:x + channels]
+                if kind == 1:
+                    value = left
+                elif kind == 3:
+                    value = (left + up) >> 1
+                else:
+                    p = left + up - corner
+                    pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                    value = np.where((pa <= pb) & (pa <= pc), left, np.where(pb <= pc, up, corner))
+                left = (line[x:x + channels] + value) & 255
+                current[x:x + channels] = left
+                corner = up
+        out[y] = current
+        previous = current
+    image = out.astype(np.uint8).reshape(height, width, channels)
+    if channels <= 2:
+        image = np.repeat(image[:, :, :1], 3, axis=2)
+    return image[:, :, 2::-1][:, :, :3].copy() if channels >= 3 else image
+
+
+def resize(image, h, w):
+    """Bilinear resize, enough to match training's letterbox closely."""
+    ys = (np.arange(h) + 0.5) * image.shape[0] / h - 0.5
+    xs = (np.arange(w) + 0.5) * image.shape[1] / w - 0.5
+    y0 = np.clip(np.floor(ys).astype(int), 0, image.shape[0] - 1)
+    x0 = np.clip(np.floor(xs).astype(int), 0, image.shape[1] - 1)
+    y1, x1 = np.minimum(y0 + 1, image.shape[0] - 1), np.minimum(x0 + 1, image.shape[1] - 1)
+    fy = np.clip(ys - y0, 0, 1)[:, None, None]
+    fx = np.clip(xs - x0, 0, 1)[None, :, None]
+    img = image.astype(np.float32)
+    top = img[y0][:, x0] * (1 - fx) + img[y0][:, x1] * fx
+    bottom = img[y1][:, x0] * (1 - fx) + img[y1][:, x1] * fx
+    return top * (1 - fy) + bottom * fy
+
+
+class Model:
+    def __init__(self, directory, threads):
+        import onnxruntime as ort
+        self.dir = Path(directory)
+        self.names = labels(self.dir)
+        try:
+            shape = json.loads((self.dir / "manifest.json").read_text())["input_shape"]
+            self.h, self.w = int(shape[2]), int(shape[3])
+        except (OSError, ValueError, KeyError, IndexError):
+            self.h, self.w = 384, 640
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = threads
+        self.session = ort.InferenceSession(str(self.dir / "model.onnx"), sess_options=options,
+                                            providers=["CPUExecutionProvider"])
+        self.input = self.session.get_inputs()[0].name
+
+    def detect(self, bgr, floor):
+        """[(class, score, x1, y1, x2, y2)] in the frame's pixels."""
+        ratio = min(self.h / bgr.shape[0], self.w / bgr.shape[1])
+        h, w = max(1, int(bgr.shape[0] * ratio)), max(1, int(bgr.shape[1] * ratio))
+        canvas = np.full((self.h, self.w, 3), 114.0, np.float32)
+        canvas[:h, :w] = resize(bgr, h, w)
+        outputs = self.session.run(None, {self.input: canvas.transpose(2, 0, 1)[None]})
+        boxes, scores, ids = [], [], []
+        classes = len(self.names)
+        for i, stride in enumerate(STRIDES):
+            reg, obj, cls = outputs[3 * i:3 * i + 3]
+            gh, gw = reg.shape[2:]
+            gy, gx = np.meshgrid(np.arange(gh), np.arange(gw), indexing="ij")
+            cx, cy = (reg[0, 0] + gx) * stride, (reg[0, 1] + gy) * stride
+            bw, bh = np.exp(reg[0, 2]) * stride, np.exp(reg[0, 3]) * stride
+            prob = sigmoid(obj[0, 0])[None] * sigmoid(cls[0, :classes])
+            boxes.append(np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], -1).reshape(-1, 4))
+            scores.append(prob.max(0).reshape(-1))
+            ids.append(prob.argmax(0).reshape(-1))
+        boxes, scores, ids = np.concatenate(boxes) / ratio, np.concatenate(scores), np.concatenate(ids)
+        found = []
+        for c in range(classes):  # per class, so neighbours of different classes both survive
+            mask = (ids == c) & (scores >= floor)
+            b, s = boxes[mask], scores[mask]
+            for k in nms(b, s):
+                x1, y1, x2, y2 = b[k]
+                found.append((c, float(s[k]), max(0.0, float(x1)), max(0.0, float(y1)),
+                              min(float(bgr.shape[1]), float(x2)), min(float(bgr.shape[0]), float(y2))))
+        found.sort(key=lambda row: -row[1])
+        return found[:SLOTS]
+
+
+def labels(directory):
+    return [l.strip() for l in (Path(directory) / "labels.txt").read_text().splitlines() if l.strip()]
+
+
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+
+def nms(boxes, scores, threshold=0.5):
+    order, keep = scores.argsort()[::-1], []
+    area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    while order.size and len(keep) < SLOTS:
+        i, rest = order[0], order[1:]
+        keep.append(i)
+        w = np.clip(np.minimum(boxes[i, 2], boxes[rest, 2]) - np.maximum(boxes[i, 0], boxes[rest, 0]), 0, None)
+        h = np.clip(np.minimum(boxes[i, 3], boxes[rest, 3]) - np.maximum(boxes[i, 1], boxes[rest, 1]), 0, None)
+        iou = w * h / np.maximum(area[i] + area[rest] - w * h, 1e-6)
+        order = rest[iou < threshold]
+    return keep
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--model", default=os.environ.get("KILIX_YOLOX_MODEL"))
+    parser.add_argument("--geometry")
+    parser.add_argument("--labels", action="store_true")
+    parser.add_argument("--image")
+    parser.add_argument("--floor", type=float, default=0.25)
+    parser.add_argument("--threads", type=int, default=int(os.environ.get("KILIX_YOLOX_THREADS", "2")))
+    args = parser.parse_args()
+    if not args.model:
+        sys.exit("kilix-yolox-detect: --model DIR is required")
+    if args.labels:
+        print("\n".join(labels(args.model)))
+        return
+    model = Model(args.model, args.threads)
+    if args.image:
+        rows = [[c, s, x1, y1, x2 - x1, y2 - y1]
+                for c, s, x1, y1, x2, y2 in model.detect(read_image(args.image), args.floor)]
+        print(json.dumps(rows))
+        return
+    if not args.geometry:
+        sys.exit("kilix-yolox-detect: --geometry WxH is required")
+    w, h = (int(v) for v in args.geometry.lower().split("x"))
+    size = w * h * 4
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    while True:
+        frame = stdin.read(size)
+        if len(frame) < size:
+            return
+        bgr = np.frombuffer(frame, np.uint8).reshape(h, w, 4)[:, :, :3]
+        out = np.zeros((SLOTS, 6), "<f4")
+        for row, (c, s, x1, y1, x2, y2) in enumerate(model.detect(bgr, args.floor)):
+            out[row] = (c, s, y1 / h, x1 / w, y2 / h, x2 / w)
+        stdout.write(out.tobytes())
+        stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

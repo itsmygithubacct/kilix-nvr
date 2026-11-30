@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stands in for rsync: drops a leading HOST: from paths, then copies.
+args=""
+for a in "$@"; do
+    case "$a" in
+        -*) ;;
+        *:*) a=${a#*:}; args="$args $a" ;;
+        *) args="$args $a" ;;
+    esac
+done
+echo "rsync$args" >> "$FAKE_SSH_LOG"
+set -- $args
+eval "last=\${$#}"
+src=""
+while [ $# -gt 1 ]; do src="$src $1"; shift; done
+case "$last" in */) mkdir -p "$last" ;; esac
+for s in $src; do
+    case "$s" in
+        */) mkdir -p "$last"; cp -R "$s". "$last" ;;
+        *) cp -R "$s" "$last" ;;
+    esac
+done

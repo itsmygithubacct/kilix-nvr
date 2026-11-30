@@ -97,16 +97,23 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 .PHONY: all test test-install sanitize install clean
 
 DISPLAY_DIR := $(BUILD_DIR)/display
-DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py
+DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
+	training.py train_ui.py
+TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
+TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))
 MASK_EDITOR := $(DISPLAY_DIR)/kilix-mask
-all: $(COMMAND) $(DISPLAY_OUTPUT) $(MASK_EDITOR)
+all: $(COMMAND) $(DISPLAY_OUTPUT) $(TRAIN_OUTPUT) $(MASK_EDITOR)
 
 $(MASK_EDITOR): $(MASK)/Makefile $(wildcard $(MASK)/src/* $(MASK)/include/*)
 	$(MAKE) -C $(MASK) BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor) $(abspath $(BUILD_DIR)/mask-editor/kilix-mask)
 	$(INSTALL) -D -m 755 $(BUILD_DIR)/mask-editor/kilix-mask $@
 
 $(DISPLAY_DIR)/%.py: display/%.py
+	mkdir -p $(@D)
+	cp $< $@
+
+$(DISPLAY_DIR)/kilix-%: tools/kilix-%
 	mkdir -p $(@D)
 	cp $< $@
 
@@ -163,6 +170,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	python3 tests/test_display.py "$(COMMAND)"; \
 	python3 tests/test_archive.py; \
 	python3 tests/test_coral.py; \
+	python3 tests/test_training.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'
 
@@ -182,6 +190,8 @@ test-install: $(COMMAND)
 	env -u KILIX_OBJECT_DETECTOR KILIX_NVR_HOME="$$stage/state" \
 		"$$stage$(PREFIX)/bin/kilix-nvr" --selftest >/dev/null; \
 	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-detect"; \
+	test -x "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-yolox-detect"; \
+	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/train_ui.py"; \
 	"$$stage$(PREFIX)/bin/kilix-coral-install" --print-pins | grep -q edgetpu_model
 
 sanitize: CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -201,6 +211,7 @@ install: all
 	$(INSTALL) -m 755 $(MASK_EDITOR) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 644 tools/kilix-coral-detect $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	$(INSTALL) -m 755 $(TRAIN_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
 	$(INSTALL) -m 755 $(INSTALL_TOOLS) $(DESTDIR)$(PREFIX)/bin/

@@ -123,9 +123,133 @@ under **Detectors**. Like other settings it takes effect on **Apply changes**.
 The camera manager's camera menu gains **Detectors**, which lists a camera's
 attachments and adds, changes or removes one.
 
+## Training a detector
+
+`kilix-nvr train [PROJECT]` opens a GUI that takes a detector from no
+model to an installed one. It packages the workflow that produced the first
+private detector built this way: labelled frames with confirmed negatives →
+a frozen, hashed export → a date-grouped split with untouched validation
+and rare classes oversampled → fine-tuning COCO-pretrained YOLOX-s on a GPU
+→ per-class evaluation on held-out frames **and** on real recorded video →
+ONNX export checked against PyTorch → running live, with the sightings fed
+back for review.
+
+### Where things live
+
+A training project holds pictures of the owner's property, animals and
+people, so it is private by construction:
+
+- `~/.local/share/kilix-nvr/training/<project>/` (mode 700, override with
+  `KILIX_TRAIN_HOME`): `project.db` (frames, classes, boxes, proposals,
+  the held-out days), `images/`, `datasets/dNNN/` + `dNNN.zip` +
+  `dNNN.zip.sha256`, `models/mNNN/`, `jobs/<id>/` (status and log).
+- `~/.config/kilix-nvr/training.json`: where training runs and with what
+  (below). No host is built in.
+- Nothing from a project is ever written into the repository; the repo
+  holds only the generic tools.
+
+### The tabs
+
+| tab | does |
+|---|---|
+| **Frames** | for a camera and time range, pulls candidate frames from the recorder: motion clips, object detections, custom-detector findings, and frames every N seconds of retained full video, spread evenly up to a limit. Or imports image files. Each frame is stored once, by sha256, at full resolution. |
+| **Label** | draw a box by dragging, pick or type its class (1–9 picks), move or relabel it; **n** marks a confirmed negative (none of the classes here), **s** skips. A model's boxes appear dashed with their scores: **Enter**/**a** accept one or all, **x**/**r** reject one or all. A frame whose every proposal is rejected and has no box becomes a negative: a hard negative, the most useful kind. **Propose** runs the chosen model over this frame or the whole list. |
+| **Train** | **Freeze dataset** with a note; train from COCO weights or continue a previous version, for N epochs; evaluate; export; **Review on video** samples a camera's recorded video and keeps per-class counts and the best frame of each. Jobs run in the background with progress, a log and cancel. |
+| **Models** | each version with its dataset, held-out AP50 and recall at 0.3 per class, and video counts; **Select** records why (required, kept in `selection.json` with the metrics it was chosen on); **Install** with a detector name, a confidence slider (`min_score`) and a mode per camera (off, motion, live, sweep). |
+| **Sightings** | what the installed detector has reported (the `finding` table); pulling a selection brings those frames into Label with the selected model's proposals: the review loop that grows the dataset where the model is weakest. |
+
+### Datasets
+
+`freeze` writes COCO `instances_train.json` / `instances_val.json`, the
+images, `manifest.jsonl` (every image's sha256, day and split),
+`audit.json` (counts, warnings, repeats, note) and
+`instances_train_balanced.json`, then zips it and records the zip's sha256.
+Training refuses a dataset whose zip or images no longer match.
+
+- **Split by capture day**, so near-identical neighbouring frames never
+  straddle train and validation. New days are drawn in a stable hashed
+  order until about a fifth of frames validate; a class with no validation
+  example borrows its smallest day if training keeps one.
+- **Validation days are fixed forever**: once a day has validated, it
+  validates in every later dataset, so a new model is never scored on what
+  an older one trained on.
+- **Rare classes are oversampled in training only**: frames holding a
+  class repeat until it has about as many boxes as the commonest (at most
+  8×). More exposures, not more examples, which the audit says.
+- Negatives are images with no boxes in either split.
+
+### Jobs and where they run
+
+The GUI talks to a trainer through a three-command contract, so YOLOX is
+the shipped choice, not the only one:
+
+```
+TRAINER train    DATASET MODEL [--epochs N] [--base CKPT]   -> checkpoint.pth, labels.txt
+TRAINER evaluate MODEL DATASET                              -> evaluation.json
+TRAINER export   MODEL DATASET                              -> model.onnx, labels.txt, manifest.json
+```
+
+It prints `progress FRACTION TEXT` lines. The shipped trainer is
+`kilix-train-yolox` (libexec): YOLOX-s at 640×384 by default (the
+recorder's 16:9 frames with little padding), mosaic/mixup with modest
+viewpoint change, fp16 on CUDA, best checkpoint by validation; evaluation
+gives COCO AP and AP50 per class plus TP/FP/FN at 0.1–0.7 with a note when
+a class has under five held-out boxes; export writes the nine raw heads to
+ONNX and refuses if any output differs from PyTorch by more than 0.01 on
+the validation images. It needs torch, YOLOX (`KILIX_YOLOX_SRC` for a
+checkout), pycocotools, onnx and onnxruntime, and the COCO YOLOX-s weights
+(`KILIX_YOLOX_WEIGHTS`, else downloaded once).
+
+`training.json` settings:
+
+| key | meaning | default |
+|---|---|---|
+| `train_host` | ssh destination for train/evaluate/export; blank is this machine | blank |
+| `remote_dir` | work directory there | `~/.cache/kilix-nvr-train` |
+| `trainer` | the trainer command | `kilix-train-yolox` |
+| `runtime_python` | Python with numpy + onnxruntime, for proposals/review here and the detector on the recorder | `python3` |
+| `recorder_ssh` | where the recorder runs | the camera wall's `recorder_ssh` |
+
+With a `train_host`, a job rsyncs the dataset (and the base checkpoint)
+there, runs the trainer over ssh, and rsyncs the model directory back.
+Video review and proposals run here on the exported ONNX, with no GPU.
+
+### Models and installing
+
+`models/mNNN/` holds `train.json` (dataset and its sha256, base, epochs,
+start weights' sha256), `checkpoint.pth`, `evaluation.json`, `model.onnx`,
+`manifest.json` (input shape, classes, ONNX/checkpoint/dataset hashes,
+parity error), `review.json` and `selection.json`. A failed training run
+leaves no version behind; its job log remains.
+
+Install packages `model.onnx`, `labels.txt`, the manifests and
+`kilix-yolox-detect` into `~/.local/share/kilix-nvr/detectors/<name>/` where
+the recorder runs (over `recorder_ssh` if set), writes the launcher
+`~/.local/bin/kilix-detect-<name>`, checks it answers `--labels`, and sets
+each camera with `kilix-nvr detector add|set|remove`. The previous package
+is replaced only once the new one is in place. `kilix-yolox-detect` needs
+only numpy and onnxruntime (it reads PNGs itself when Pillow is absent), so
+a recorder needs no GPU and no OpenCV. **Apply changes** starts it.
+
 ## Open questions
 
 - Frigate rejects events for cameras it does not know; such findings are
   still stored here, and the failure is not reported.
 - `KILIX_NVR_NOTIFY` runs once per stored finding; `repeat` is its only
   rate limit.
+- Training-tool dependencies (torch, YOLOX, onnxruntime) are not
+  installed by `make install`: the GPU host and `runtime_python` are set
+  up by hand, as the Coral runtime is by `kilix-coral-install`. A
+  `kilix-train-install` could pin and build them.
+- Video review samples frames, not motion-weighted moments, and counts
+  predictions, not accuracy; a person still has to look. Labelling a
+  sample of reviewed video would turn it into a second held-out set.
+- One job per project at a time, and a job dies with the GUI that started
+  it (remote jobs too, since ssh carries them). Detaching jobs (systemd-run
+  or nohup on the host) would let a long training survive closing the GUI.
+- Proposal boxes from a model trained at 640×384 are run on full frames;
+  very small subjects may want the sweep's tiling here too.
+- A class renamed after a dataset was frozen keeps its old name in that
+  dataset and its models; installs read the model's own `labels.txt`.
+- Frames are pulled at full resolution from the recorder; for a remote
+  recorder that is one ssh round trip per frame.

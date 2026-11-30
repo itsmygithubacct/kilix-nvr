@@ -1,0 +1,12 @@
+#!/bin/sh
+# Stands in for ssh in tests/test_training.py: skips options and the host,
+# then runs the remote command here, as ssh would there.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --) shift; shift; break ;;
+        -*) shift ;;
+        *) shift; break ;;
+    esac
+done
+echo "ssh $*" >> "$FAKE_SSH_LOG"
+exec sh -c "$*"

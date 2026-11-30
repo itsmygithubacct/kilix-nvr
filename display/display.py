@@ -55,7 +55,7 @@ class Sources:
         args = [action] + ([camera] if camera else [])
         if stamp:
             args.append(str(stamp))
-        binary = action in ("snapshot", "thumbnail")
+        binary = action in ("snapshot", "thumbnail", "frame")
         if self.host or binary:
             cmd = (
                 self.ssh + [shlex.join(["python3", "-", *args])]

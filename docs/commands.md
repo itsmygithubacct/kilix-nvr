@@ -87,6 +87,13 @@ whole frame, on motion crops, or as a sweep over retained segments. The hourly
 prune unit also runs `sweep --budget 3000`. Design, command lookup and
 settings: [custom-detectors.md](custom-detectors.md).
 
+`kilix-nvr train [PROJECT]` opens the training GUI: pull frames from the
+recorder, label and review them, freeze datasets, train/evaluate/export
+(here or on a GPU host set in `~/.config/kilix-nvr/training.json`), and
+install a model as a custom detector on chosen cameras. Projects stay in
+`~/.local/share/kilix-nvr/training/`. Details in
+[custom-detectors.md](custom-detectors.md#training-a-detector).
+
 ## Optional USB Coral detector
 
 `kilix-coral-install` sets up a USB Coral (Edge TPU) object detector. Nothing

@@ -47,6 +47,8 @@ static int usage(FILE *stream)
         "  camera [tui|gui]        manage camera streams and recording policies\n"
         "  camera --help           list scriptable camera-management commands\n"
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
+        "  train [project]         label frames and train, review and install custom\n"
+        "                          detector models (docs/custom-detectors.md)\n"
         "  add <name>              onboard a camera; records continuously,\n"
         "                          kept 14 days; everything else off\n"
         "  set <name> <k=v>...     change what it does\n"
@@ -562,7 +564,8 @@ int main(int argc, char **argv)
         krtsp_config_free(sources);
         return 0;
     }
-    if (strcmp(command, "display") == 0 || strcmp(command, "camera") == 0) {
+    if (strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
+        strcmp(command, "train") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
         if (n <= 0 || (size_t)n >= sizeof(binary) - 1) return 1;
@@ -571,7 +574,9 @@ int main(int argc, char **argv)
         if (!slash) return 1;
         if (setenv("KILIX_NVR_EXECUTABLE", binary, 1) != 0) return 1;
         *slash = 0;
-        const char *module = strcmp(command, "camera") == 0 ? "manage.py" : "display.py";
+        const char *module = strcmp(command, "camera") == 0  ? "manage.py"
+                             : strcmp(command, "train") == 0 ? "train_ui.py"
+                                                             : "display.py";
         const char *locations[] = {"display", "../libexec/kilix-nvr"};
         for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
             int written = snprintf(script, sizeof(script), "%s/%s/%s", binary, locations[i], module);

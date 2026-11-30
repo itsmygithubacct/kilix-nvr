@@ -64,6 +64,129 @@ def custom_detectors():
     return {"available": sorted(found), "attached": attached}
 
 
+CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
+
+
+def segments(camera):
+    """(start, path) of a camera's retained full-video segments, oldest first."""
+    rows = []
+    if Path(camera).name != camera:
+        return rows
+    for path in (ROOT / "segments" / camera).glob("*.mkv"):
+        try:
+            start = datetime.datetime.strptime(path.stem, "%Y-%m-%d_%H.%M.%S").timestamp()
+            if path.stat().st_size and start < time.time() - 65:
+                rows.append((start, str(path)))
+        except (ValueError, OSError):
+            continue
+    return sorted(rows)
+
+
+def candidates(camera, spec):
+    """Frames worth labelling for the training GUI (docs/custom-detectors.md).
+
+    `spec` is "START,END[,KINDS[,LIMIT[,STEP]]]": epoch seconds, a
+    '+'-joined subset of motion, detection, finding and recording, the most
+    rows to return (spread evenly over the range), and the seconds between
+    frames sampled from full video.  Each row names a file under the
+    recorder's home and an offset into it; `frame` decodes one.
+    """
+    parts = (spec or "").split(",")
+    start, end = float(parts[0] or 0), float(parts[1] if len(parts) > 1 and parts[1] else time.time())
+    kinds = set((parts[2] if len(parts) > 2 and parts[2] else "+".join(CANDIDATE_KINDS)).split("+"))
+    limit = int(parts[3]) if len(parts) > 3 and parts[3] else 200
+    step = max(1.0, float(parts[4])) if len(parts) > 4 and parts[4] else 30.0
+    if kinds - set(CANDIDATE_KINDS) or limit < 1 or end < start:
+        raise ValueError("candidates: START,END[,KINDS[,LIMIT[,STEP]]]")
+    video = segments(camera)
+    clips = []
+    rows = []
+
+    def locate(at):
+        """The segment, else the event clip, holding moment `at`."""
+        for seg_start, path in reversed(video):
+            if seg_start <= at < seg_start + 60:
+                return path, at - seg_start
+            if seg_start <= at:
+                break
+        for clip_start, clip_end, path in clips:
+            if clip_start <= at <= max(clip_end, clip_start + 1):
+                return path, at - clip_start
+        return None, 0.0
+
+    db = ROOT / "state/events.db"
+    if db.exists():
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            for started, ended, path in con.execute(
+                    """SELECT e.started, e.ended, m.path FROM event e JOIN media m ON m.event=e.id
+                    WHERE e.camera=? AND m.kind='clip' AND e.started BETWEEN ? AND ?
+                    ORDER BY e.started""", (camera, start - 600, end)):
+                if Path(path).is_file():
+                    clips.append((started, ended, path))
+            if "motion" in kinds:
+                for started, ended, path in clips:
+                    if start <= started <= end:
+                        middle = min(2.0, max(0, (ended or started) - started) / 2)
+                        rows.append({"kind": "motion", "at": started + middle, "path": path,
+                                     "offset": middle, "label": ""})
+            queries = []
+            if "detection" in kinds:
+                queries.append(("detection", """SELECT d.at, d.label FROM detection d
+                    JOIN event e ON e.id=d.event WHERE e.camera=? AND d.at BETWEEN ? AND ?
+                    ORDER BY d.at"""))
+            if "finding" in kinds:
+                queries.append(("finding", """SELECT at, label || ' (' || detector || ')'
+                    FROM finding WHERE camera=? AND at BETWEEN ? AND ? ORDER BY at"""))
+            for kind, query in queries:
+                last = {}
+                try:
+                    found = con.execute(query, (camera, start, end)).fetchall()
+                except sqlite3.OperationalError:
+                    found = []  # a store from before this table
+                for at, label in found:
+                    if at - last.get(label, -1e18) < 5:
+                        continue  # one frame per label per five seconds
+                    last[label] = at
+                    path, offset = locate(at)
+                    if path:
+                        rows.append({"kind": kind, "at": float(at), "path": path,
+                                     "offset": offset, "label": label})
+    if "recording" in kinds:
+        for seg_start, path in video:
+            if seg_start + 60 < start or seg_start > end:
+                continue
+            at = max(start, seg_start)
+            at = seg_start + step * -(-(at - seg_start) // step)
+            while at < min(end, seg_start + 60):
+                rows.append({"kind": "recording", "at": at, "path": path,
+                             "offset": at - seg_start, "label": ""})
+                at += step
+    rows.sort(key=lambda row: row["at"])
+    if len(rows) > limit:
+        rows = [rows[i * len(rows) // limit] for i in range(limit)]
+    return rows
+
+
+def frame(spec):
+    """One full-resolution PNG from a recorder file, for the training GUI.
+
+    `spec` is "OFFSET|PATH"; the path must lie inside the recorder's home,
+    so this is no way to read arbitrary files over ssh.
+    """
+    offset, _, path = (spec or "").partition("|")
+    target = Path(path).resolve()
+    if not target.is_relative_to(ROOT.resolve()) or not target.is_file():
+        raise ValueError("frame: not a recorder file")
+    data = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "%.3f" % max(0.0, float(offset)),
+         "-i", str(target), "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"],
+        capture_output=True, timeout=30, check=True).stdout
+    if not data:
+        raise ValueError("frame: no picture at that offset")
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
 def cameras():
     root = Path(
         os.environ.get("KILIX_RTSP_HOME", "~/.local/gpu_terminal/kilix-rtsp")
@@ -161,6 +284,10 @@ def read_archive(action, camera="", stamp=""):
                     for name, motion in con.execute("SELECT name, motion FROM camera")}
     if action == "detectors":
         return custom_detectors()
+    if action == "candidates":
+        return candidates(camera, stamp)
+    if action == "frame":
+        return frame(stamp)
     db = ROOT / "state/events.db"
     rows = []
     if db.exists():
