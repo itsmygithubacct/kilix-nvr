@@ -274,7 +274,7 @@ static int command_add(knvr_config *config, int argc, char **argv)
                       "cameras.conf yet\n",
                       argv[0]);
     }
-    (void)printf("%s added; every capability is off\n", argv[0]);
+    (void)printf("%s added; recording continuously, kept %d days; everything else off\n", argv[0], KNVR_DEFAULT_RETAIN_DAYS);
     return 0;
 }
 
