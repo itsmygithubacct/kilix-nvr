@@ -214,6 +214,10 @@ bool knvr_store_open(knvr_store **out, const char *path)
         free(store);
         return false;
     }
+    /* The recorder and the command line (verdicts, prune) share the store:
+     * wait for the other's write instead of failing on SQLITE_BUSY.  Both
+     * hold the lock for milliseconds, so the wait is short in practice. */
+    (void)sqlite3_busy_timeout(store->db, 5000);
     if (sqlite3_exec(store->db, SCHEMA, NULL, NULL, &message) != SQLITE_OK) {
         (void)snprintf(store->error, sizeof(store->error),
                        "cannot prepare the event store: %s",

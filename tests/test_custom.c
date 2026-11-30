@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sqlite3.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <utime.h>
 #include <unistd.h>
@@ -189,6 +191,43 @@ static bool test_findings_store(void)
     CHECK(knvr_store_set_verdict(store, rows[1].id, "clear", "", now));
     CHECK(!knvr_store_set_verdict(store, rows[0].id, "maybe", "", now));
     CHECK(!knvr_store_set_verdict(store, 999999, "agree", "", now));
+    /* Another process mid-write (the recorder, for a command-line
+     * verdict) is waited for rather than failed on. */
+    {
+        int ready[2];
+        pid_t holder;
+        char byte = 0;
+
+        CHECK(pipe(ready) == 0);
+        holder = fork();
+        CHECK(holder >= 0);
+        if (holder == 0) {
+            sqlite3 *db = NULL;
+
+            (void)close(ready[0]);
+            if (sqlite3_open(EVENTS, &db) != SQLITE_OK ||
+                sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) !=
+                    SQLITE_OK) {
+                _exit(1);
+            }
+            (void)write(ready[1], "x", 1);
+            (void)usleep(300000);
+            (void)sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+            sqlite3_close(db);
+            _exit(0);
+        }
+        (void)close(ready[1]);
+        CHECK(read(ready[0], &byte, 1) == 1);
+        (void)close(ready[0]);
+        CHECK(knvr_store_set_verdict(store, rows[1].id, "disagree", "", now));
+        {
+            int status = 0;
+
+            CHECK(waitpid(holder, &status, 0) == holder && WIFEXITED(status) &&
+                  WEXITSTATUS(status) == 0);
+        }
+        CHECK(knvr_store_set_verdict(store, rows[1].id, "clear", "", now));
+    }
     CHECK(knvr_store_findings(store, "", "other", rows, 8u, &count));
     CHECK(count == 0u);
 
