@@ -1104,8 +1104,12 @@ class Wall:
                 thumb_h = max(thumb_w * 9 // 16, 2 * (compact.size + 3))
         clip_step = thumb_h + pad
         self.clip_page = card_cols * max(1, (boundary - line - pad) // clip_step)
-        self.custom_rows, self.custom_groups = custom_cards(self.findings, self.expanded_detectors,
-                                                       time.time(), self.show_recents)
+        # A finding someone marked wrong is training material now, not a
+        # detection: it leaves the panel (and its group's count) at once.
+        shown = [f for f in self.findings
+                 if (self.finding_info.get(f) or (0, "", ""))[1] != "disagree"]
+        self.custom_rows, self.custom_groups = custom_cards(shown, self.expanded_detectors,
+                                                            time.time(), self.show_recents)
         self.custom_page = card_cols * max(1, (custom_bottom - custom_top - line - pad) // clip_step)
         self.custom_offset = max(0, min(self.custom_offset, len(self.custom_rows) - self.custom_page))
         record_rows_fit = max(1, (h - record_top - line - pad) // line)
@@ -1131,7 +1135,7 @@ class Wall:
         d.line((split, 0, split, h), fill="#41545d")
         d.line((split, boundary, w, boundary), fill="#41545d")
         d.line((split, custom_bottom, w, custom_bottom), fill="#41545d")
-        text(split + pad, custom_top + pad, f"Custom detections   {len(self.findings)}", accent)
+        text(split + pad, custom_top + pad, f"Custom detections   {len(shown)}", accent)
         if not self.custom_rows:
             text(split + pad, custom_top + line + pad, "No custom detections", muted)
         for i, finding in enumerate(self.custom_rows[self.custom_offset:self.custom_offset + self.custom_page]):

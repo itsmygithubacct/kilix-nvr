@@ -253,6 +253,11 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(display.verdict_text((41, "agree", ""), "plate"), "✓ confirmed")
             self.assertIn("Clear verdict", display.verdict_options(finding, wall.finding_info[finding],
                                                                    wall.findings))
+            # A card marked wrong leaves the panel straight away.
+            wall.draw(2400, 1400, font)
+            self.assertNotIn(finding, wall.custom_rows)
+            self.assertNotIn(finding, [a[0] for _, act, a in wall.targets if act == wall.open_finding])
+            self.assertEqual(sum(wall.custom_groups.values()), len(wall.findings) - 1)
             # Until the recorder reports it, the wall keeps showing the verdict.
             wall.results["Kilix findings"] = [["side", now-5, "plate", "plates", 41, "", ""]]
             wall.tick()
@@ -261,6 +266,10 @@ class DisplayTests(unittest.TestCase):
             wall.finding_info[finding] = (0, "", "")
             wall.give_verdict("✓ Right: plate", finding)
             self.assertIn("too old", wall.feedback)
+            # Right, or cleared, it stays.
+            wall.finding_info[finding] = (41, "agree", "")
+            wall.draw(2400, 1400, font)
+            self.assertIn(finding, wall.custom_rows)
             # Scrolling over the panel scrolls it.
             wall.focus_panel = "custom"
             wall.custom_page = 1

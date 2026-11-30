@@ -124,7 +124,10 @@ expired keeps an empty thumbnail.
 
 Right-click a custom detection card to judge it: **✓ Right: LABEL**,
 **✗ Wrong: not LABEL**, or **✗ It is OTHER** for another class the detector
-reports; **Clear verdict** takes it back. The card then carries ✓ or ✗. The
+reports; **Clear verdict** takes it back. A card judged right carries ✓;
+one judged wrong (including "it is") leaves the panel at once, since it is
+training material now, not a detection. Its verdict stays listed in the
+training GUI's Sightings, and `kilix-nvr verdict ID clear` brings it back. The
 verdict is stored where the recorder runs (`kilix-nvr verdict FINDING
 agree|disagree|clear [--label CLASS]`, a `verdict` table beside the findings,
 expiring with them), so judging works from any wall and needs no training
