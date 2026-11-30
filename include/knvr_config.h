@@ -207,8 +207,13 @@ typedef struct knvr_detector {
     knvr_detector_mode mode;
     double min_score;
     int interval;            /* seconds; live and sweep */
-    char labels[192];        /* comma list naming class 0, 1, ... */
+    char labels[192];        /* comma list naming class 0, 1, ...; empty
+                              * asks the detector (`--labels`) */
+    int repeat;              /* seconds before the same label is stored
+                              * again; 0 stores every one */
 } knvr_detector;
+
+#define KNVR_DEFAULT_DETECTOR_REPEAT 30
 
 /* The defaults an attachment gets before any key=value is applied. */
 void knvr_detector_init(knvr_detector *detector, const char *camera,
@@ -216,7 +221,7 @@ void knvr_detector_init(knvr_detector *detector, const char *camera,
 bool knvr_detector_name_is_safe(const char *name);
 const char *knvr_detector_mode_name(knvr_detector_mode mode);
 
-/* mode=, min_score=, interval=, labels=; the same refusal rules as
+/* mode=, min_score=, interval=, labels=, repeat=; the same refusal rules as
  * knvr_camera_set. */
 bool knvr_detector_set(knvr_detector *detector, const char *assignment,
                        const char **reason);

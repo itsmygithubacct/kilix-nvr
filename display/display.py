@@ -432,6 +432,7 @@ class Wall:
         self.subject_offset = 0
         self.subjects = []
         self.findings = []
+        self.policies = {}
         self.detection_rows = []
         self.expanded_detectors = set()
         self.subject_playback = False
@@ -463,6 +464,7 @@ class Wall:
     def tick(self):
         src = self.sources
         self.local = self.update("Kilix cameras", 30, src.archive, "cameras") or []
+        self.policies = self.update("Kilix policies", 30, src.archive, "policies") or {}
         self.frigate = (
             (self.update("Frigate cameras", 5, src.frigate_cameras) or {})
             if src.api
@@ -1150,6 +1152,9 @@ class Wall:
             if selection[1] is not None:
                 options.append("Save as…")
             if camera in self.local:
+                policy = self.policies.get(camera) if isinstance(self.policies, dict) else None
+                if policy:
+                    options.append("Disable motion" if policy.get("motion") else "Enable motion")
                 options += ["Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]

@@ -48,8 +48,8 @@ sub = rtsp://127.0.0.1:18554/doorway
 The example requires an existing relay at that address. Keep the file mode
 `0600` and its component directories `0700`; then run `kilix-nvr add doorway`,
 `kilix-nvr check doorway`, and `kilix-nvr view doorway`. Adding policy starts
-continuous recording kept for 14 days (`retain_days`); detection, motion and
-audio stay off until configured. `set <name> record=clips` or `record=off`
+continuous recording kept for 14 days (`retain_days`) with motion detection
+on; object detection and audio stay off until configured. `set <name> record=clips` or `record=off`
 changes that.
 
 **Camera configuration is a secret file.** RTSP URLs embed credentials as

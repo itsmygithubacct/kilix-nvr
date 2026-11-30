@@ -69,6 +69,12 @@ grep -q '^would remove ' "$scratch/boundary"
 export KILIX_RTSP_HOME="$scratch/rtsp"
 "$command_path" add porch >/dev/null 2>&1
 "$command_path" detector add porch plates mode=motion labels=plate >"$scratch/det"
+# New cameras have motion on, so a motion detector needs no note.
+if grep -q 'motion=off' "$scratch/det"; then
+    printf 'a motion note on a camera with motion on\n' >&2; exit 1
+fi
+"$command_path" set porch motion=off
+"$command_path" detector set porch plates >"$scratch/det"
 grep -q 'note: porch has motion=off' "$scratch/det"
 if "$command_path" detector add porch plates >/dev/null 2>&1; then
     printf 'a duplicate detector was accepted\n' >&2; exit 1
@@ -81,7 +87,7 @@ if "$command_path" detector add nowhere plates >/dev/null 2>&1; then
 fi
 "$command_path" detector set porch plates mode=sweep interval=5 >/dev/null
 test "$("$command_path" detector list porch --tsv)" = \
-    "$(printf 'porch\tplates\tsweep\t0.50\t5\tplate')"
+    "$(printf 'porch\tplates\tsweep\t0.50\t5\tplate\t30')"
 "$command_path" findings | grep -q '^no findings'
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
 "$command_path" remove porch

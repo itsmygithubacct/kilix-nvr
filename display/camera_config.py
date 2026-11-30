@@ -274,7 +274,7 @@ class Manager:
 
     def detectors(self, name):
         """A camera's custom detectors as dicts (docs/custom-detectors.md)."""
-        keys = ("camera", "name", "mode", "min_score", "interval", "labels")
+        keys = ("camera", "name", "mode", "min_score", "interval", "labels", "repeat")
         rows = []
         for line in self.native("detector", "list", name, "--tsv").splitlines():
             values = line.split("\t")

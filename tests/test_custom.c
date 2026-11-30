@@ -46,6 +46,7 @@ static bool test_attachments_round_trip(void)
 
     knvr_detector_init(&detector, "porch", "plates");
     CHECK(detector.mode == KNVR_DETECTOR_MOTION);
+    CHECK(detector.repeat == KNVR_DEFAULT_DETECTOR_REPEAT);
     CHECK(knvr_detector_set(&detector, "mode=live", NULL));
     CHECK(knvr_detector_set(&detector, "interval=5", NULL));
     CHECK(knvr_detector_set(&detector, "labels=plate,sign", NULL));
@@ -67,9 +68,11 @@ static bool test_attachments_round_trip(void)
     CHECK(strcmp(detector.labels, "plate,sign") == 0);
 
     CHECK(knvr_detector_set(&detector, "min_score=0.8", NULL));
+    CHECK(knvr_detector_set(&detector, "repeat=120", NULL));
     CHECK(knvr_config_detector_put(config, &detector));
     CHECK(knvr_config_detector_get(config, "porch", "plates", &detector));
     CHECK(detector.min_score > 0.79 && detector.min_score < 0.81);
+    CHECK(detector.repeat == 120);
 
     CHECK(knvr_config_detector_list(config, NULL, listed, 4u, &count));
     CHECK(count == 2u);
@@ -163,10 +166,13 @@ static bool test_findings_store(void)
     boxes[1].class_id = 3;
     boxes[1].score = 0.2f;   /* below min_score */
 
-    CHECK(knvr_custom_record(store, &detector, boxes, 2u, now - 100) == 1u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 2u, now - 100, NULL,
+                             NULL) == 1u);
     /* The same label inside the repeat window is not stored again. */
-    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 90) == 0u);
-    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now) == 1u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 90, NULL,
+                             NULL) == 0u);
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now, NULL, NULL) ==
+          1u);
 
     CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
     CHECK(count == 2u);
@@ -177,10 +183,25 @@ static bool test_findings_store(void)
     CHECK(knvr_store_findings(store, "", "other", rows, 8u, &count));
     CHECK(count == 0u);
 
-    /* Expiry by the camera's days. */
+    /* The window is the attachment's own; 0 keeps every one. */
+    CHECK(knvr_detector_set(&detector, "repeat=0", NULL));
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now, NULL, NULL) ==
+          1u);
+    CHECK(knvr_detector_set(&detector, "repeat=500", NULL));
+    CHECK(knvr_custom_record(store, &detector, boxes, 1u, now - 400, NULL,
+                             NULL) == 0u);
+    CHECK(!knvr_detector_set(&detector, "repeat=-1", NULL));
+    CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
+    CHECK(count == 3u);
     CHECK(knvr_store_prune_findings(store, "porch", 1, now + 86400 - 50,
                                     &count));
     CHECK(count == 1u);
+    CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
+    CHECK(count == 2u);
+    /* Expiry by the camera's days. */
+    CHECK(knvr_store_prune_findings(store, "porch", 1, now + 86400 + 5,
+                                    &count));
+    CHECK(count == 2u);
 
     CHECK(knvr_store_swept(store, "porch", "plates", "a.mkv", &done));
     CHECK(!done);
@@ -210,6 +231,12 @@ static bool use_fake_detector(void)
            setenv("FAKE_DETECT_CLASS", "1", 1) == 0;
 }
 
+static void mark_event(void *context, knvr_finding *finding)
+{
+    ++*(int *)context;
+    finding->event = 77;
+}
+
 /* The live path: a frame in, a finding out, with no camera involved. */
 static bool test_live_frame_to_finding(void)
 {
@@ -222,16 +249,35 @@ static bool test_live_frame_to_finding(void)
     const int width = 64, height = 48;
     uint8_t *frame = calloc((size_t)width * (size_t)height * 4u, 1u);
     size_t count = 0u;
+    int sunk = 0;
     const int64_t now = (int64_t)time(NULL);
+    const char *notified = "build/test-custom-notified";
+    char hook[200];
 
     CHECK(frame != NULL);
+    (void)remove(notified);
+    {
+        FILE *script = fopen("build/test-custom-notify.sh", "w");
+
+        CHECK(script != NULL);
+        (void)fprintf(script, "#!/bin/sh\necho \"$KNVR_CAMERA $KNVR_DETECTOR "
+                              "$KNVR_LABEL $KNVR_MODE\" >%s.part && "
+                              "mv %s.part %s\n", notified, notified, notified);
+        (void)fclose(script);
+        CHECK(chmod("build/test-custom-notify.sh", 0700) == 0);
+        CHECK(getcwd(hook, sizeof(hook) - 40u) != NULL);
+        (void)strncat(hook, "/build/test-custom-notify.sh",
+                      sizeof(hook) - strlen(hook) - 1u);
+        CHECK(setenv("KILIX_NVR_NOTIFY", hook, 1) == 0);
+    }
     CHECK(use_fake_detector());
     CHECK(fresh(&config, &store));
     CHECK(knvr_config_add(config, "porch"));
     CHECK(knvr_config_add(config, "yard"));
     knvr_detector_init(&detector, "porch", "fake");
     CHECK(knvr_detector_set(&detector, "mode=live", NULL));
-    CHECK(knvr_detector_set(&detector, "labels=nothing,package", NULL));
+    /* No labels here: they come from the detector's --labels. */
+    CHECK(setenv("FAKE_DETECT_LABELS", "nothing,package", 1) == 0);
     CHECK(knvr_config_detector_add(config, &detector));
     knvr_detector_init(&detector, "yard", "fake");
     CHECK(knvr_detector_set(&detector, "mode=sweep", NULL));
@@ -248,7 +294,7 @@ static bool test_live_frame_to_finding(void)
     for (int tries = 0; tries < 500; tries++) {
         struct timespec pause = {0, 20 * 1000 * 1000};
 
-        knvr_custom_poll(custom, store, false);
+        knvr_custom_poll(custom, store, false, mark_event, &sunk);
         CHECK(knvr_store_findings(store, "", "", rows, 4u, &count));
         if (count > 0u) {
             break;
@@ -259,6 +305,96 @@ static bool test_live_frame_to_finding(void)
     CHECK(strcmp(rows[0].camera, "porch") == 0);
     CHECK(strcmp(rows[0].label, "package") == 0);
     CHECK(strcmp(rows[0].mode, "live") == 0);
+    /* The sink saw it first and its event id was stored with it. */
+    CHECK(sunk == 1);
+    CHECK(rows[0].event == 77);
+    /* And the notify hook was told. */
+    for (int tries = 0; tries < 250 && access(notified, F_OK) != 0;
+         tries++) {
+        struct timespec pause = {0, 20 * 1000 * 1000};
+
+        (void)nanosleep(&pause, NULL);
+    }
+    {
+        char said[128] = "";
+        FILE *file = fopen(notified, "r");
+
+        CHECK(file != NULL);
+        CHECK(fgets(said, sizeof(said), file) != NULL);
+        (void)fclose(file);
+        CHECK(strcmp(said, "porch fake package live\n") == 0);
+    }
+    CHECK(unsetenv("KILIX_NVR_NOTIFY") == 0);
+    CHECK(unsetenv("FAKE_DETECT_LABELS") == 0);
+
+    knvr_custom_close(custom);
+    knvr_store_close(store);
+    knvr_config_close(config);
+    free(frame);
+    return true;
+}
+
+static bool answered(knvr_custom *custom, knvr_store *store, size_t want)
+{
+    knvr_finding rows[8];
+    size_t count = 0u;
+
+    for (int tries = 0; tries < 500; tries++) {
+        struct timespec pause = {0, 20 * 1000 * 1000};
+
+        knvr_custom_poll(custom, store, false, NULL, NULL);
+        if (knvr_store_findings(store, "", "", rows, 8u, &count) &&
+            count >= want) {
+            return true;
+        }
+        (void)nanosleep(&pause, NULL);
+    }
+    return false;
+}
+
+/* A shared detector goes to the camera that has waited longest, not to
+ * whichever camera happens to be stepped first. */
+static bool test_shared_detector_takes_turns(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_custom *custom = NULL;
+    knvr_detector detector;
+    knvr_finding rows[8];
+    const char *cameras[] = {"porch", "yard"};
+    const int width = 64, height = 48;
+    uint8_t *frame = calloc((size_t)width * (size_t)height * 4u, 1u);
+    size_t count = 0u;
+    const int64_t now = (int64_t)time(NULL);
+
+    CHECK(frame != NULL);
+    CHECK(use_fake_detector());
+    CHECK(fresh(&config, &store));
+    for (size_t c = 0u; c < 2u; c++) {
+        CHECK(knvr_config_add(config, cameras[c]));
+        knvr_detector_init(&detector, cameras[c], "fake");
+        CHECK(knvr_detector_set(&detector, "mode=live", NULL));
+        CHECK(knvr_detector_set(&detector, "interval=1", NULL));
+        CHECK(knvr_detector_set(&detector, "repeat=0", NULL));
+        CHECK(knvr_config_detector_add(config, &detector));
+    }
+    CHECK(knvr_custom_open(&custom, config, cameras, 2u, 32, NULL));
+    CHECK(custom != NULL);
+
+    /* porch gets it; yard finds it busy and queues. */
+    knvr_custom_frame(custom, "porch", frame, width, height, NULL, 0u, now);
+    knvr_custom_frame(custom, "yard", frame, width, height, NULL, 0u, now);
+    CHECK(answered(custom, store, 1u));
+    /* porch is stepped first again, but yard has been waiting. */
+    knvr_custom_frame(custom, "porch", frame, width, height, NULL, 0u,
+                      now + 2);
+    knvr_custom_frame(custom, "yard", frame, width, height, NULL, 0u,
+                      now + 2);
+    CHECK(answered(custom, store, 2u));
+    CHECK(knvr_store_findings(store, "", "", rows, 8u, &count));
+    CHECK(count == 2u);
+    CHECK(strcmp(rows[0].camera, "yard") == 0);
+    CHECK(strcmp(rows[1].camera, "porch") == 0);
 
     knvr_custom_close(custom);
     knvr_store_close(store);
@@ -360,6 +496,7 @@ int main(void)
         {"command resolution", test_command_resolution},
         {"findings store", test_findings_store},
         {"live frame to finding", test_live_frame_to_finding},
+        {"shared detector takes turns", test_shared_detector_takes_turns},
         {"sweep segments", test_sweep_segments},
     };
 

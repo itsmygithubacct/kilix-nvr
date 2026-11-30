@@ -87,6 +87,7 @@ static const char SCHEMA[] =
     "  min_score REAL NOT NULL DEFAULT 0.5,"
     "  interval INTEGER NOT NULL DEFAULT 2,"
     "  labels TEXT NOT NULL DEFAULT '',"
+    "  repeat INTEGER NOT NULL DEFAULT 30,"
     "  PRIMARY KEY (camera, name)"
     ");";
 
@@ -106,7 +107,9 @@ static bool migrate(sqlite3 *db)
            knvr_sqlite_add_column(db, "camera", "threshold",
                                   "REAL NOT NULL DEFAULT 0.7") &&
            knvr_sqlite_add_column(db, "camera", "video_days",
-                                  "INTEGER NOT NULL DEFAULT 0");
+                                  "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "detector", "repeat",
+                                  "INTEGER NOT NULL DEFAULT 30");
 }
 
 bool knvr_config_open(knvr_config **out, const char *path)
@@ -207,7 +210,8 @@ bool knvr_config_add(knvr_config *config, const char *name)
                     "'-' or '_'");
     }
     if (sqlite3_prepare_v2(config->db,
-                           "INSERT INTO camera (name, retain_days, record) VALUES (?1, ?2, ?3);", -1,
+                           "INSERT INTO camera (name, retain_days, record, motion) "
+                           "VALUES (?1, ?2, ?3, 1);", -1,
                            &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot add");
     }
@@ -215,7 +219,9 @@ bool knvr_config_add(knvr_config *config, const char *name)
     /* Explicit rather than left to the column default: a store created
      * before the default changed still carries the old one in its DDL. */
     (void)sqlite3_bind_int(statement, 2, KNVR_DEFAULT_RETAIN_DAYS);
-    /* A new camera records continuously, kept for the default retention. */
+    /* A new camera records continuously, kept for the default retention,
+     * with motion detection on so motion detectors and events work from
+     * the start; `set NAME motion=off` turns it off. */
     (void)sqlite3_bind_int(statement, 3, KNVR_RECORD_CONTINUOUS);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
@@ -700,6 +706,7 @@ void knvr_detector_init(knvr_detector *detector, const char *camera,
     detector->mode = KNVR_DETECTOR_MOTION;
     detector->min_score = KNVR_DEFAULT_MIN_SCORE;
     detector->interval = DEFAULT_DETECTOR_INTERVAL;
+    detector->repeat = KNVR_DEFAULT_DETECTOR_REPEAT;
 }
 
 /* Lower case, digits, '-' and '_': the name becomes an environment
@@ -792,6 +799,16 @@ bool knvr_detector_set(knvr_detector *detector, const char *assignment,
         detector->interval = (int)seconds;
         return true;
     }
+    if (KEY_IS("repeat")) {
+        char *end = NULL;
+        const long seconds = strtol(value, &end, 10);
+
+        if (end == value || *end != '\0' || seconds < 0 || seconds > 86400) {
+            return refuse(reason, "repeat is 0 to 86400 seconds");
+        }
+        detector->repeat = (int)seconds;
+        return true;
+    }
     if (KEY_IS("labels")) {
         if (strlen(value) >= sizeof(detector->labels)) {
             return refuse(reason, "that label list is too long");
@@ -860,9 +877,9 @@ static bool detector_write(knvr_config *config, const knvr_detector *detector,
     if (sqlite3_prepare_v2(
             config->db,
             insert ? "INSERT INTO detector (camera, name, mode, min_score, "
-                     "interval, labels) VALUES (?1, ?2, ?3, ?4, ?5, ?6);"
+                     "interval, labels, repeat) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);"
                    : "UPDATE detector SET mode = ?3, min_score = ?4, "
-                     "interval = ?5, labels = ?6 "
+                     "interval = ?5, labels = ?6, repeat = ?7 "
                      "WHERE camera = ?1 AND name = ?2;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot write the detector");
@@ -876,6 +893,7 @@ static bool detector_write(knvr_config *config, const knvr_detector *detector,
     (void)sqlite3_bind_int(statement, 5, detector->interval);
     (void)sqlite3_bind_text(statement, 6, detector->labels, -1,
                             SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int(statement, 7, detector->repeat);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status == SQLITE_CONSTRAINT) {
@@ -945,10 +963,12 @@ static void read_detector(sqlite3_stmt *statement, knvr_detector *out)
     out->interval = sqlite3_column_int(statement, 4);
     (void)snprintf(out->labels, sizeof(out->labels), "%s",
                    labels != NULL ? (const char *)labels : "");
+    out->repeat = sqlite3_column_int(statement, 6);
 }
 
 #define DETECTOR_COLUMNS \
-    "SELECT camera, name, mode, min_score, interval, labels FROM detector "
+    "SELECT camera, name, mode, min_score, interval, labels, repeat " \
+    "FROM detector "
 
 bool knvr_config_detector_get(const knvr_config *config, const char *camera,
                               const char *name, knvr_detector *out)

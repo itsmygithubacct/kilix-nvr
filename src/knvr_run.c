@@ -1186,6 +1186,62 @@ static void camera_step(camera_run *run, kod_detector *detector,
     }
 }
 
+/*
+ * A custom detector's finding becomes part of the camera's event, opening
+ * one if none is open.  That is what gives a clips camera a clip of it
+ * and puts it in `events`; the event closes after the same quiet as one
+ * opened by motion, counted from the finding.
+ */
+typedef struct finding_context {
+    camera_run *runs;
+    size_t count;
+    knvr_store *store;
+    bool verbose;
+} finding_context;
+
+static void finding_event(void *context, knvr_finding *finding)
+{
+    finding_context *where = context;
+    knvr_detection detection;
+
+    for (size_t i = 0u; i < where->count; i++) {
+        camera_run *run = &where->runs[i];
+
+        if (strcmp(run->name, finding->camera) != 0) {
+            continue;
+        }
+        if (run->event_id == 0) {
+            if (!knvr_store_event_open(where->store, run->name,
+                                       KNVR_TRIGGER_DETECTOR, finding->at,
+                                       &run->event_id)) {
+                return;
+            }
+            run->still_saved = false;
+            run->snapshot_score = 0.0;
+            if (where->verbose) {
+                (void)printf("  %s: event %lld opened by %s\n", run->name,
+                             (long long)run->event_id, finding->detector);
+            }
+        } else {
+            (void)knvr_store_event_touch(where->store, run->event_id);
+        }
+        run->last_motion = time(NULL);
+        finding->event = run->event_id;
+        (void)memset(&detection, 0, sizeof(detection));
+        detection.event = run->event_id;
+        detection.at = finding->at;
+        (void)snprintf(detection.label, sizeof(detection.label), "%s",
+                       finding->label);
+        detection.score = (double)finding->score;
+        detection.x = finding->x;
+        detection.y = finding->y;
+        detection.w = finding->w;
+        detection.h = finding->h;
+        (void)knvr_store_add_detection(where->store, &detection);
+        return;
+    }
+}
+
 /* --------------------------------- running -------------------------------- */
 
 int knvr_run(knvr_config *config, const knvr_run_options *options)
@@ -1364,7 +1420,12 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                 waiting = NULL;
             }
         }
-        knvr_custom_poll(custom, store, options->verbose);
+        {
+            finding_context where = {runs, count, store, options->verbose};
+
+            knvr_custom_poll(custom, store, options->verbose, finding_event,
+                             &where);
+        }
         /*
          * Started from a different camera each time.  Without this the
          * first camera in the list takes the detector on every iteration

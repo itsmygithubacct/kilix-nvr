@@ -148,7 +148,8 @@ static const char SCHEMA[] =
     "  y INTEGER NOT NULL DEFAULT 0,"
     "  w INTEGER NOT NULL DEFAULT 0,"
     "  h INTEGER NOT NULL DEFAULT 0,"
-    "  mode TEXT NOT NULL DEFAULT ''"
+    "  mode TEXT NOT NULL DEFAULT '',"
+    "  event INTEGER NOT NULL DEFAULT 0"
     ");"
     "CREATE INDEX IF NOT EXISTS finding_by_time ON finding(camera, detector, at);"
     "CREATE TABLE IF NOT EXISTS swept ("
@@ -170,7 +171,9 @@ static bool migrate(sqlite3 *db)
     return knvr_sqlite_add_column(db, "detection", "track",
                                   "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "detection", "zone",
-                                  "TEXT NOT NULL DEFAULT ''");
+                                  "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "finding", "event",
+                                  "INTEGER NOT NULL DEFAULT 0");
 }
 
 bool knvr_store_open(knvr_store **out, const char *path)
@@ -1257,11 +1260,48 @@ bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
 
 /* ------------------------------- findings -------------------------------- */
 
+bool knvr_store_finding_repeats(const knvr_store *store,
+                                const knvr_finding *finding, int repeat,
+                                bool *repeats)
+{
+    knvr_store *mutable_store = (knvr_store *)store;
+    sqlite3_stmt *statement = NULL;
+
+    if (repeats != NULL) {
+        *repeats = false;
+    }
+    if (store == NULL || finding == NULL || repeats == NULL) {
+        return false;
+    }
+    if (repeat <= 0) {
+        return true;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "SELECT 1 FROM finding WHERE camera = ?1 AND "
+                           "detector = ?2 AND label = ?3 AND at > ?4 AND "
+                           "at < ?5 LIMIT 1;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_store, "cannot read findings");
+    }
+    (void)sqlite3_bind_text(statement, 1, finding->camera, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 2, finding->detector, -1,
+                            SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 3, finding->label, -1,
+                            SQLITE_TRANSIENT);
+    /* Both directions: a sweep can land behind what live already saw. */
+    (void)sqlite3_bind_int64(statement, 4, finding->at - repeat);
+    (void)sqlite3_bind_int64(statement, 5, finding->at + repeat);
+    *repeats = sqlite3_step(statement) == SQLITE_ROW;
+    sqlite3_finalize(statement);
+    return true;
+}
+
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
-                            bool *stored)
+                            int repeat, bool *stored)
 {
     sqlite3_stmt *statement = NULL;
-    bool repeat = false;
+    bool repeats = false;
     int status;
 
     if (stored != NULL) {
@@ -1271,33 +1311,16 @@ bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
         finding->detector[0] == '\0') {
         return false;
     }
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT 1 FROM finding WHERE camera = ?1 AND "
-                           "detector = ?2 AND label = ?3 AND at > ?4 AND "
-                           "at < ?5 LIMIT 1;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot read findings");
+    if (!knvr_store_finding_repeats(store, finding, repeat, &repeats)) {
+        return false;
     }
-    (void)sqlite3_bind_text(statement, 1, finding->camera, -1,
-                            SQLITE_TRANSIENT);
-    (void)sqlite3_bind_text(statement, 2, finding->detector, -1,
-                            SQLITE_TRANSIENT);
-    (void)sqlite3_bind_text(statement, 3, finding->label, -1,
-                            SQLITE_TRANSIENT);
-    /* Both directions: a sweep can land behind what live already saw. */
-    (void)sqlite3_bind_int64(statement, 4,
-                             finding->at - KNVR_FINDING_REPEAT_SECONDS);
-    (void)sqlite3_bind_int64(statement, 5,
-                             finding->at + KNVR_FINDING_REPEAT_SECONDS);
-    repeat = sqlite3_step(statement) == SQLITE_ROW;
-    sqlite3_finalize(statement);
-    if (repeat) {
+    if (repeats) {
         return true;
     }
     if (sqlite3_prepare_v2(store->db,
                            "INSERT INTO finding (camera, detector, at, label, "
-                           "score, x, y, w, h, mode) VALUES "
-                           "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+                           "score, x, y, w, h, mode, event) VALUES "
+                           "(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot store a finding");
     }
@@ -1315,6 +1338,7 @@ bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
     (void)sqlite3_bind_int(statement, 9, finding->h);
     (void)sqlite3_bind_text(statement, 10, finding->mode, -1,
                             SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 11, finding->event);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -1350,7 +1374,7 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
     }
     if (sqlite3_prepare_v2(store->db,
                            "SELECT camera, detector, at, label, score, x, y, "
-                           "w, h, mode FROM finding "
+                           "w, h, mode, event FROM finding "
                            "WHERE (?1 = '' OR camera = ?1) AND "
                            "(?2 = '' OR detector = ?2) "
                            "ORDER BY at DESC, id DESC;",
@@ -1376,6 +1400,7 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
             row->w = sqlite3_column_int(statement, 7);
             row->h = sqlite3_column_int(statement, 8);
             copy_column(statement, 9, row->mode, sizeof(row->mode));
+            row->event = sqlite3_column_int64(statement, 10);
         }
         total++;
     }

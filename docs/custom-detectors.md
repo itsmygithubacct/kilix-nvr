@@ -12,9 +12,14 @@ A custom detector is a command that reads BGRA frames of `--geometry WxH` on
 stdin and answers each with 20 rows of six little-endian float32: class,
 score, ymin, xmin, ymax, xmax, boxes normalised to the frame it was given.
 `tools/kilix-coral-detect` and `tests/fake_detect.py` both qualify. Class ids
-are the detector's own, not COCO's: the recorder opens it with `any_class`
-and names classes from the attachment's `labels` list (index order), falling
-back to `class N`.
+are the detector's own, not COCO's: the recorder opens it with `any_class`.
+
+Classes are named by the attachment's `labels` list (index order) when it
+has one. Otherwise the recorder asks the detector: run with `--labels`, it
+should print one class name per line, in class order, and exit. The ask
+happens when `run` or `sweep` opens the detector, and `detector add` shows
+the answer. A detector that says nothing gets `class N`.
+`tools/kilix-coral-detect --labels` prints its COCO table.
 
 A detector called `plates` is found the same way the main one is:
 
@@ -42,7 +47,8 @@ by camera and name, removed with the camera. Settings:
 | `mode` | `live`, `motion` or `sweep` | `motion` |
 | `min_score` | rows below it are dropped | 0.5 |
 | `interval` | seconds between frames for `live` and `sweep` | 2 |
-| `labels` | comma list naming class 0, 1, ... | empty |
+| `labels` | comma list naming class 0, 1, ... | empty: ask the detector |
+| `repeat` | seconds before the same label is stored again; 0 keeps all | 30 |
 
 ## Modes
 
@@ -51,11 +57,14 @@ by camera and name, removed with the camera. Settings:
   that do not move: a parked car, an open gate, smoke.
 - **motion** — the recorder offers the same crops around movement that the
   main detector gets, after preclusive and required zones. Costs nothing on
-  a still scene.
+  a still scene. Needs motion detection, which new cameras have on; the
+  live tile's right-click menu has **Disable motion** / **Enable motion**.
 - **sweep** — nothing at record time. `kilix-nvr sweep` walks the camera's
   retained segments (`record=continuous`, or `clips` with `video_days`),
-  decodes one frame per `interval` seconds with ffmpeg, and runs the
-  detector over each. Every segment is swept once per detector; progress is
+  decodes one frame per `interval` seconds with ffmpeg at the segment's own
+  aspect (no larger than 1280x720), and looks at each frame whole and in
+  overlapping square tiles across its long side, so a small subject in a
+  main-stream recording reaches the model near its own resolution. Every segment is swept once per detector; progress is
   in the event store, so an interrupted sweep resumes. The hourly prune unit
   runs `sweep --budget 3000` after pruning, so a backlog is worked through
   across hours instead of holding the timer.
@@ -63,6 +72,9 @@ by camera and name, removed with the camera. Settings:
 Live and motion detectors run inside `kilix-nvr run`. Each distinct detector
 name gets one process shared by every camera that attaches it, with the same
 offer/take split as the main detector so a slow model never stalls decoding.
+Cameras take turns: one that finds the detector busy queues by when it
+first asked, and the longest-waiting camera goes next, so a busy camera
+cannot starve a quiet one.
 A detector that fails is closed and reported; the camera keeps recording.
 
 ## Results
@@ -72,8 +84,24 @@ Findings are not events. An event is "something happened here"; a finding is
 hours after the fact for footage no event covers. They go in a `finding`
 table in `events.db` (camera, detector, time, label, score, box, mode) and
 expire with the camera's `retain_days`. A detector reporting the same label
-on the same camera is recorded at most once every 30 seconds, so a live
+on the same camera is recorded at most once per `repeat` seconds, so a live
 detector watching a parked car does not write 1800 rows an hour.
+
+A live or motion finding also:
+
+- **joins the camera's event**, opening one (trigger `detector`) if none is
+  open, with a detection row in it. The event closes after the usual quiet,
+  and a `clips` camera cuts a clip of it as it would for motion.
+- **runs `KILIX_NVR_NOTIFY`**, if set: a command (split on spaces) given
+  `KNVR_CAMERA`, `KNVR_DETECTOR`, `KNVR_LABEL`, `KNVR_SCORE`, `KNVR_AT` and
+  `KNVR_MODE` in its environment. It is not waited for.
+- **creates a Frigate event**, if `KILIX_NVR_FRIGATE_URL` is set, with
+  `POST /api/events/<camera>/<label>/create` (sub label: the detector),
+  on the Frigate camera of the same name.
+
+Both variables belong in the service's environment file, like
+`KILIX_OBJECT_DETECTOR`. Sweep findings are stored only: they describe
+footage hours old.
 
 `kilix-nvr findings [--camera C] [--detector D]` lists them, and the camera
 wall reads them through `archive.py findings`.
@@ -91,10 +119,7 @@ attachments and adds, changes or removes one.
 
 ## Open questions
 
-- Fairness: a shared custom detector takes the first camera that offers each
-  turn rather than rotating as the main detector does. Fine for a few
-  cameras; worth the rotation if one camera starves the rest.
-- Sweep geometry is fixed at 640x360 letterboxed, matching the substreams
-  in use; a high-resolution main-stream segment loses detail.
-- The 30 s repeat window is hard-coded; it may want to be a setting.
-- Findings do not open events, raise notifications or reach Frigate.
+- Frigate rejects events for cameras it does not know; such findings are
+  still stored here, and the failure is not reported.
+- `KILIX_NVR_NOTIFY` runs once per stored finding; `repeat` is its only
+  rate limit.

@@ -27,6 +27,11 @@ class CoralTests(unittest.TestCase):
         self.assertEqual(tuple(re.findall(r'"([^"]+)"', table)),
                          adapter().KILIX_CLASSES)
 
+    def test_names_its_classes_for_the_recorder(self):
+        result = subprocess.run(["python3", str(ROOT / "tools/kilix-coral-detect"), "--labels"],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(tuple(result.stdout.splitlines()), adapter().KILIX_CLASSES)
+
     def test_labels_map_by_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             labels = Path(tmp) / "labels.txt"

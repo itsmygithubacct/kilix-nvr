@@ -61,7 +61,7 @@ it and watch it:
 kilix-nvr add doorway
 kilix-nvr check doorway --seconds 10
 kilix-nvr view doorway
-kilix-nvr set doorway detect=always motion=on   # records continuously by default
+kilix-nvr set doorway detect=always   # records continuously, motion on, by default
 kilix-nvr service install
 ```
 
@@ -93,7 +93,7 @@ when you add the camera, and you can change any of them afterwards:
 | --- | --- | --- |
 | record | `none` / `stills` / `clips` / `continuous` | **`none`** |
 | pre-roll | seconds, `continuous` only | 10 s |
-| motion detection | on / off | off |
+| motion detection | on / off (right-click a live tile to toggle) | **on** |
 | object detection | `off` / `always` / `on-view` | off |
 | object classes | any COCO labels | person + animals |
 | audio record | on / off | off |

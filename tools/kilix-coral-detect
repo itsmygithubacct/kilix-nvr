@@ -67,8 +67,15 @@ def open_model(root, interpreter, load_delegate):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--geometry", required=True)
+    parser.add_argument("--geometry")
+    parser.add_argument("--labels", action="store_true",
+                        help="print the class names, one per line, and exit")
     args = parser.parse_args()
+    if args.labels:
+        print("\n".join(KILIX_CLASSES))
+        return 0
+    if not args.geometry:
+        parser.error("--geometry is required")
     width, height = map(int, args.geometry.split("x"))
     frame_bytes = width * height * 4
 

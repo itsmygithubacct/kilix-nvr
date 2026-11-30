@@ -78,3 +78,13 @@ with tempfile.TemporaryDirectory() as temp:
     manage_ui.edit_detectors(mgr, Scripted("remove plates"), "side")
     assert mgr.detectors("side") == []
     manage_ui.edit_detectors(mgr, Scripted(""), "side")
+
+    # The wall's motion toggle, through the same manager action.
+    manage_ui.camera_action(mgr, Scripted(), "Disable motion", "side", mgr.list())
+    assert mgr.list()["side"]["policy"]["motion"] == "off"
+    manage_ui.camera_action(mgr, Scripted(), "Enable motion", "side", mgr.list())
+    assert mgr.list()["side"]["policy"]["motion"] == "on"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "display"))
+    import archive
+    archive.ROOT = root / "nvr"
+    assert archive.read_archive("policies")["side"] == {"motion": True}

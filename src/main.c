@@ -89,7 +89,8 @@ static int usage(FILE *stream)
         "  clip <event>            cut it out of the segments, no re-encode\n"
         "  reanalyze <event>       run the detector over its still again\n"
         "  detector add|set <name> <detector> [mode=live|motion|sweep]\n"
-        "           [min_score=S] [interval=SECONDS] [labels=a,b,...]\n"
+        "           [min_score=S] [interval=SECONDS] [repeat=SECONDS]\n"
+        "           [labels=a,b,...]\n"
         "  detector remove <name> <detector>\n"
         "  detector list [name] [--tsv]\n"
         "                          custom detectors; docs/custom-detectors.md\n"
@@ -422,9 +423,9 @@ static int selftest(void)
          !knvr_config_add(config, "../escape"));
 
     TEST("it reads back", knvr_config_get(config, "selftest-cam", &camera));
-    TEST("recording continuously, everything else off",
+    TEST("recording continuously with motion, everything else off",
          camera.record == KNVR_RECORD_CONTINUOUS &&
-             camera.detect == KNVR_DETECT_OFF && !camera.motion &&
+             camera.detect == KNVR_DETECT_OFF && camera.motion &&
              !camera.audio && !camera.sound_events &&
              camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
 
@@ -1849,18 +1850,18 @@ static int command_snapshots(int argc, char **argv)
 static void print_detector(const knvr_detector *detector, bool tsv)
 {
     if (tsv) {
-        (void)printf("%s\t%s\t%s\t%.2f\t%d\t%s\n", detector->camera,
+        (void)printf("%s\t%s\t%s\t%.2f\t%d\t%s\t%d\n", detector->camera,
                      detector->name, knvr_detector_mode_name(detector->mode),
                      detector->min_score, detector->interval,
-                     detector->labels);
+                     detector->labels, detector->repeat);
         return;
     }
-    (void)printf("%-16s %-16s mode=%s min_score=%.2f interval=%d%s%s\n",
+    (void)printf("%-16s %-16s mode=%s min_score=%.2f interval=%d repeat=%d"
+                 "%s%s\n",
                  detector->camera, detector->name,
                  knvr_detector_mode_name(detector->mode), detector->min_score,
-                 detector->interval, detector->labels[0] != '\0'
-                                         ? " labels="
-                                         : "",
+                 detector->interval, detector->repeat,
+                 detector->labels[0] != '\0' ? " labels=" : "",
                  detector->labels);
 }
 
@@ -1946,6 +1947,17 @@ static int command_detector(knvr_config *config, int argc, char **argv)
             return 1;
         }
         print_detector(&detector, false);
+        if (detector.labels[0] == '\0') {
+            char named[192];
+
+            knvr_custom_probe_labels(detector.name, named, sizeof(named));
+            if (named[0] != '\0') {
+                (void)printf("labels from the detector: %s\n", named);
+            } else {
+                (void)printf("note: the detector names no classes; they "
+                             "show as \"class N\" until labels= is set\n");
+            }
+        }
         if (knvr_config_get(config, detector.camera, &camera)) {
             if (detector.mode == KNVR_DETECTOR_MOTION && !camera.motion) {
                 (void)printf("note: %s has motion=off, so a motion "

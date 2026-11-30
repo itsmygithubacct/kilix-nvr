@@ -14,6 +14,8 @@
 #include "knvr_paths.h"
 
 #include <ctype.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <dirent.h>
 #include <errno.h>
 #include <signal.h>
@@ -30,10 +32,18 @@
 #define ENGINE_MAX 16
 /* A segment younger than this may still be being written. */
 #define SEGMENT_SETTLE_SECONDS 65
-/* The sweep's frame: the substream geometry in use, letterboxed. */
-#define SWEEP_WIDTH 640
-#define SWEEP_HEIGHT 360
+/* The sweep decodes at the segment's own aspect, no larger than this,
+ * and looks at it in square tiles so a main-stream recording keeps its
+ * detail; the fallback when ffprobe cannot say is the substream size. */
+#define SWEEP_MAX_WIDTH 1280
+#define SWEEP_MAX_HEIGHT 720
+#define SWEEP_FALLBACK_WIDTH 640
+#define SWEEP_FALLBACK_HEIGHT 360
 #define SWEEP_SEGMENT_MAX 4096
+/* An attachment that wanted the detector longer ago than this has moved
+ * on; it no longer holds its place in the queue. */
+#define WANT_STALE_MS 3000
+#define LABEL_PROBE_SECONDS 10
 
 /* -------------------------------- commands ------------------------------- */
 
@@ -85,6 +95,145 @@ bool knvr_custom_command(const char *name, char *storage, size_t size,
     return true;
 }
 
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return (int64_t)time(NULL) * 1000;
+    }
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* Run `argv` with stdin from /dev/null and stderr discarded; returns the
+ * child, with its stdout on *read_end. */
+static pid_t spawn_reader(const char *const *argv, int *read_end)
+{
+    int fds[2];
+    pid_t child;
+
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    child = fork();
+    if (child < 0) {
+        (void)close(fds[0]);
+        (void)close(fds[1]);
+        return -1;
+    }
+    if (child == 0) {
+        const int quiet = open("/dev/null", O_RDWR);
+
+        if (quiet >= 0) {
+            (void)dup2(quiet, STDIN_FILENO);
+            (void)dup2(quiet, STDERR_FILENO);
+        }
+        (void)dup2(fds[1], STDOUT_FILENO);
+        (void)close(fds[0]);
+        (void)close(fds[1]);
+        (void)execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    (void)close(fds[1]);
+    *read_end = fds[0];
+    return child;
+}
+
+/* Everything a child prints within `seconds`, then it is stopped. */
+static size_t read_child(pid_t child, int fd, char *out, size_t size,
+                         int seconds)
+{
+    const int64_t deadline = monotonic_ms() + (int64_t)seconds * 1000;
+    size_t have = 0u;
+    int status = 0;
+
+    while (have + 1u < size) {
+        struct pollfd ready = {fd, POLLIN, 0};
+        const int64_t left = deadline - monotonic_ms();
+        ssize_t got;
+
+        if (left <= 0 || poll(&ready, 1, (int)left) <= 0) {
+            break;
+        }
+        got = read(fd, out + have, size - 1u - have);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            break;
+        }
+        have += (size_t)got;
+    }
+    out[have] = '\0';
+    (void)close(fd);
+    if (waitpid(child, &status, WNOHANG) == 0) {
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+    }
+    return have;
+}
+
+void knvr_custom_probe_labels(const char *name, char *out, size_t size)
+{
+    char storage[1024];
+    const char *argv[KNVR_CUSTOM_WORDS_MAX + 1];
+    char text[4096];
+    size_t words = 0u;
+    size_t at = 0u;
+    int fd = -1;
+    pid_t child;
+
+    if (out == NULL || size == 0u) {
+        return;
+    }
+    out[0] = '\0';
+    if (!knvr_custom_command(name, storage, sizeof(storage), argv,
+                             KNVR_CUSTOM_WORDS_MAX)) {
+        return;
+    }
+    while (argv[words] != NULL) {
+        words++;
+    }
+    argv[words] = "--labels";
+    argv[words + 1u] = NULL;
+    child = spawn_reader(argv, &fd);
+    if (child < 0) {
+        return;
+    }
+    (void)read_child(child, fd, text, sizeof(text), LABEL_PROBE_SECONDS);
+    for (char *line = text; *line != '\0';) {
+        char *end = strchr(line, '\n');
+        size_t kept = 0u;
+
+        if (end != NULL) {
+            *end = '\0';
+        }
+        if (at > 0u && at + 1u < size) {
+            out[at++] = ',';
+        }
+        for (const char *c = line; *c != '\0' && at + 1u < size; c++) {
+            if ((unsigned char)*c >= 0x20 && *c != ',') {
+                out[at++] = *c;
+                kept++;
+            }
+        }
+        /* Trailing spaces from a hand-written labels file. */
+        while (kept > 0u && out[at - 1u] == ' ') {
+            at--;
+            kept--;
+        }
+        if (end == NULL) {
+            break;
+        }
+        line = end + 1;
+    }
+    out[at] = '\0';
+    /* A trailing empty line is not a class. */
+    while (at > 0u && out[at - 1u] == ',') {
+        out[--at] = '\0';
+    }
+}
+
 static bool engine_open(kod_detector **out, const char *name, int size,
                         const char *log_path)
 {
@@ -107,7 +256,8 @@ static bool engine_open(kod_detector **out, const char *name, int size,
 }
 
 size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
-                          const kod_box *boxes, size_t count, int64_t at)
+                          const kod_box *boxes, size_t count, int64_t at,
+                          knvr_finding_sink sink, void *context)
 {
     size_t stored_count = 0u;
 
@@ -136,17 +286,149 @@ size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
         finding.y = boxes[i].at.y;
         finding.w = boxes[i].at.w;
         finding.h = boxes[i].at.h;
-        if (knvr_store_add_finding(store, &finding, &stored) && stored) {
+        {
+            bool repeats = false;
+
+            if (!knvr_store_finding_repeats(store, &finding, detector->repeat,
+                                            &repeats) ||
+                repeats) {
+                continue;
+            }
+        }
+        if (sink != NULL) {
+            sink(context, &finding);
+        }
+        if (knvr_store_add_finding(store, &finding, detector->repeat,
+                                   &stored) &&
+            stored) {
             stored_count++;
+            /* Sweep findings are hours old: worth keeping, not worth a
+             * notification. */
+            if (detector->mode != KNVR_DETECTOR_SWEEP) {
+                knvr_custom_announce(&finding);
+            }
         }
     }
     return stored_count;
+}
+
+/* Detached: the grandchild is reparented, so nothing waits on it. */
+static void spawn_detached(const char *const *argv,
+                           const char *const *environment)
+{
+    pid_t child = fork();
+
+    if (child < 0) {
+        return;
+    }
+    if (child == 0) {
+        if (fork() == 0) {
+            const int quiet = open("/dev/null", O_RDWR);
+
+            if (quiet >= 0) {
+                (void)dup2(quiet, STDIN_FILENO);
+                (void)dup2(quiet, STDOUT_FILENO);
+                (void)dup2(quiet, STDERR_FILENO);
+            }
+            for (size_t i = 0u; environment != NULL &&
+                                environment[i] != NULL;
+                 i += 2u) {
+                (void)setenv(environment[i], environment[i + 1u], 1);
+            }
+            (void)execvp(argv[0], (char *const *)argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    (void)waitpid(child, NULL, 0);
+}
+
+static void url_encode(const char *text, char *out, size_t size)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    size_t at = 0u;
+
+    for (const unsigned char *c = (const unsigned char *)text;
+         *c != '\0' && at + 4u < size; c++) {
+        if (isalnum(*c) || *c == '-' || *c == '_' || *c == '.') {
+            out[at++] = (char)*c;
+        } else {
+            out[at++] = '%';
+            out[at++] = hex[*c >> 4];
+            out[at++] = hex[*c & 15];
+        }
+    }
+    out[at] = '\0';
+}
+
+void knvr_custom_announce(const knvr_finding *finding)
+{
+    const char *notify = getenv("KILIX_NVR_NOTIFY");
+    const char *frigate = getenv("KILIX_NVR_FRIGATE_URL");
+    char score[16];
+    char at[32];
+
+    if (finding == NULL) {
+        return;
+    }
+    (void)snprintf(score, sizeof(score), "%.2f", (double)finding->score);
+    (void)snprintf(at, sizeof(at), "%lld", (long long)finding->at);
+    if (notify != NULL && notify[0] != '\0') {
+        char storage[1024];
+        const char *argv[KNVR_CUSTOM_WORDS_MAX];
+        const char *environment[] = {
+            "KNVR_CAMERA", finding->camera, "KNVR_DETECTOR", finding->detector,
+            "KNVR_LABEL", finding->label, "KNVR_SCORE", score,
+            "KNVR_AT", at, "KNVR_MODE", finding->mode, NULL};
+        size_t count = 0u;
+        char *save = NULL;
+
+        if (strlen(notify) < sizeof(storage)) {
+            (void)snprintf(storage, sizeof(storage), "%s", notify);
+            for (char *word = strtok_r(storage, " ", &save);
+                 word != NULL && count + 1u < KNVR_CUSTOM_WORDS_MAX;
+                 word = strtok_r(NULL, " ", &save)) {
+                argv[count++] = word;
+            }
+            argv[count] = NULL;
+            if (count > 0u) {
+                spawn_detached(argv, environment);
+            }
+        }
+    }
+    if (frigate != NULL && frigate[0] != '\0') {
+        char label[KNVR_STORE_LABEL_MAX * 3];
+        char detector[KNVR_STORE_LABEL_MAX * 3];
+        char url[1024];
+        char body[256];
+        const size_t base = strlen(frigate);
+        const char *argv[] = {"curl", "-fsS", "-m", "5", "-X", "POST",
+                              "-H", "Content-Type: application/json",
+                              "--data", body, url, NULL};
+
+        url_encode(finding->label, label, sizeof(label));
+        url_encode(finding->detector, detector, sizeof(detector));
+        /* Frigate's manual event API; the sub label says which detector,
+         * and the recording is kept as it would be for its own events. */
+        if (snprintf(url, sizeof(url), "%.*s/api/events/%s/%s/create",
+                     (int)(base > 0u && frigate[base - 1u] == '/' ? base - 1u
+                                                                  : base),
+                     frigate, finding->camera, label) < (int)sizeof(url) &&
+            snprintf(body, sizeof(body),
+                     "{\"sub_label\":\"%s\",\"score\":%s,"
+                     "\"duration\":30,\"include_recording\":true}",
+                     detector, score) < (int)sizeof(body)) {
+            spawn_detached(argv, NULL);
+        }
+    }
 }
 
 /* ------------------------------ live, motion ----------------------------- */
 
 typedef struct engine {
     char name[KNVR_DETECTOR_NAME_MAX];
+    char labels[192];        /* what `--labels` said, for attachments
+                              * that name none themselves */
     kod_detector *detector;
     size_t waiting;          /* attachment index, valid while busy */
     int64_t offered_at;
@@ -156,6 +438,7 @@ typedef struct attachment {
     knvr_detector policy;
     size_t engine;
     int64_t last_offer;
+    int64_t wanting_ms;      /* when it first found the detector busy */
 } attachment;
 
 struct knvr_custom {
@@ -221,6 +504,8 @@ bool knvr_custom_open(knvr_custom **out, const knvr_config *config,
             fresh = &custom->engines[e];
             (void)snprintf(fresh->name, sizeof(fresh->name), "%s",
                            all[i].name);
+            knvr_custom_probe_labels(all[i].name, fresh->labels,
+                                     sizeof(fresh->labels));
             if (!engine_open(&fresh->detector, all[i].name, size, log_path)) {
                 /* A degradation like the main detector's: the camera
                  * records whatever the rest of its policy says. */
@@ -229,6 +514,10 @@ bool knvr_custom_open(knvr_custom **out, const knvr_config *config,
                 fresh->detector = NULL;
             }
             custom->engine_count++;
+        }
+        if (all[i].labels[0] == '\0') {
+            (void)snprintf(all[i].labels, sizeof(all[i].labels), "%s",
+                           custom->engines[e].labels);
         }
         custom->attachments[custom->attachment_count].policy = all[i];
         custom->attachments[custom->attachment_count].engine = e;
@@ -268,7 +557,7 @@ void knvr_custom_frame(knvr_custom *custom, const char *camera,
         size_t region_count = 0u;
 
         if (strcmp(item->policy.camera, camera) != 0 ||
-            owner->detector == NULL || kod_busy(owner->detector)) {
+            owner->detector == NULL) {
             continue;
         }
         if (item->policy.mode == KNVR_DETECTOR_LIVE) {
@@ -288,16 +577,50 @@ void knvr_custom_frame(knvr_custom *custom, const char *camera,
         if (region_count == 0u) {
             continue;
         }
+        /*
+         * Fair turns, as the main detector takes them: a camera that
+         * wants a shared detector and finds it busy queues by when it
+         * first asked, and the longest-waiting camera goes next.  Without
+         * this the camera stepped first after every answer wins every
+         * time, and a busy driveway starves a quiet doorway.
+         */
+        {
+            const int64_t clock = monotonic_ms();
+            bool behind = false;
+
+            if (item->wanting_ms == 0) {
+                item->wanting_ms = clock;
+            }
+            for (size_t o = 0u; o < custom->attachment_count && !behind;
+                 o++) {
+                const attachment *other = &custom->attachments[o];
+
+                if (o == a || other->engine != item->engine ||
+                    other->wanting_ms == 0) {
+                    continue;
+                }
+                if (clock - other->wanting_ms > WANT_STALE_MS) {
+                    custom->attachments[o].wanting_ms = 0;
+                    continue;
+                }
+                behind = other->wanting_ms < item->wanting_ms;
+            }
+            if (behind || kod_busy(owner->detector)) {
+                continue;
+            }
+        }
         if (kod_offer(owner->detector, bgra, width, height, regions,
                       region_count)) {
             owner->waiting = a;
             owner->offered_at = now;
             item->last_offer = now;
+            item->wanting_ms = 0;
         }
     }
 }
 
-void knvr_custom_poll(knvr_custom *custom, knvr_store *store, bool verbose)
+void knvr_custom_poll(knvr_custom *custom, knvr_store *store, bool verbose,
+                      knvr_finding_sink sink, void *context)
 {
     if (custom == NULL) {
         return;
@@ -326,7 +649,8 @@ void knvr_custom_poll(knvr_custom *custom, knvr_store *store, bool verbose)
         if (done) {
             const size_t stored = knvr_custom_record(store, policy, seen,
                                                      count,
-                                                     owner->offered_at);
+                                                     owner->offered_at, sink,
+                                                     context);
 
             if (verbose && stored > 0u) {
                 (void)printf("  %s: %s found %zu\n", policy->camera,
@@ -358,17 +682,98 @@ static int64_t segment_start(const char *file, const struct stat *info)
     return (int64_t)info->st_mtime - 60;
 }
 
-static pid_t spawn_decoder(const char *path, int interval, int *read_end)
+typedef struct sweep_geometry {
+    int width;
+    int height;
+    bool letterbox;       /* only for the fallback size */
+} sweep_geometry;
+
+/* The segment's own size, scaled down to fit SWEEP_MAX_*. */
+static sweep_geometry probe_geometry(const char *path)
+{
+    const char *argv[] = {"ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=width,height", "-of",
+                          "csv=p=0:s=x", path, NULL};
+    sweep_geometry geometry = {SWEEP_FALLBACK_WIDTH, SWEEP_FALLBACK_HEIGHT,
+                               true};
+    char text[64];
+    int fd = -1;
+    int width = 0;
+    int height = 0;
+    const pid_t child = spawn_reader(argv, &fd);
+
+    if (child < 0) {
+        return geometry;
+    }
+    (void)read_child(child, fd, text, sizeof(text), 10);
+    if (sscanf(text, "%dx%d", &width, &height) == 2 && width >= 16 &&
+        height >= 16 && width <= 16384 && height <= 16384) {
+        double scale = 1.0;
+
+        if (width > SWEEP_MAX_WIDTH) {
+            scale = (double)SWEEP_MAX_WIDTH / width;
+        }
+        if (height * scale > SWEEP_MAX_HEIGHT) {
+            scale = (double)SWEEP_MAX_HEIGHT / height;
+        }
+        geometry.width = ((int)(width * scale)) & ~1;
+        geometry.height = ((int)(height * scale)) & ~1;
+        geometry.letterbox = false;
+    }
+    return geometry;
+}
+
+/*
+ * Where to look: the whole frame for anything large, plus overlapping
+ * squares across the long side so a small subject is seen at close to
+ * the model's own resolution.  kod_detect_regions merges what two tiles
+ * both saw.
+ */
+static size_t sweep_regions(const sweep_geometry *geometry, kod_rect *out,
+                            size_t capacity)
+{
+    const int width = geometry->width;
+    const int height = geometry->height;
+    const bool wide = width >= height;
+    const int side = wide ? height : width;
+    const int length = wide ? width : height;
+    size_t count = 0u;
+    int tiles;
+
+    out[count++] = (kod_rect){0, 0, width, height};
+    if (side <= 0 || length - side < side / 4) {
+        return count;     /* close enough to square: one look will do */
+    }
+    tiles = (length + side - 1) / side + 1;   /* one extra, for overlap */
+    if ((size_t)tiles > capacity - 1u) {
+        tiles = (int)capacity - 1;
+    }
+    for (int i = 0; i < tiles; i++) {
+        const int offset = tiles > 1 ? i * (length - side) / (tiles - 1) : 0;
+
+        out[count++] = wide ? (kod_rect){offset, 0, side, side}
+                            : (kod_rect){0, offset, side, side};
+    }
+    return count;
+}
+
+static pid_t spawn_decoder(const char *path, int interval,
+                           const sweep_geometry *geometry, int *read_end)
 {
     int fds[2];
-    char filter[160];
+    char filter[200];
     pid_t child;
 
-    (void)snprintf(filter, sizeof(filter),
-                   "fps=1/%d,scale=%d:%d:force_original_aspect_ratio="
-                   "decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2",
-                   interval, SWEEP_WIDTH, SWEEP_HEIGHT, SWEEP_WIDTH,
-                   SWEEP_HEIGHT);
+    if (geometry->letterbox) {
+        (void)snprintf(filter, sizeof(filter),
+                       "fps=1/%d,scale=%d:%d:force_original_aspect_ratio="
+                       "decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2",
+                       interval, geometry->width, geometry->height,
+                       geometry->width, geometry->height);
+    } else {
+        (void)snprintf(filter, sizeof(filter), "fps=1/%d,scale=%d:%d",
+                       interval, geometry->width, geometry->height);
+    }
     if (pipe(fds) != 0) {
         return -1;
     }
@@ -414,20 +819,31 @@ static bool read_frame(int fd, uint8_t *frame, size_t size, bool *ended)
 }
 
 /* One segment through one detector.  True when it reached the end. */
+/* One segment through one detector.  True when it reached the end. */
 static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
                           kod_detector *detector, const char *path,
-                          int64_t start, uint8_t *frame,
-                          knvr_sweep_stats *stats, bool *detector_failed)
+                          int64_t start, knvr_sweep_stats *stats,
+                          bool *detector_failed)
 {
-    const size_t size = (size_t)SWEEP_WIDTH * SWEEP_HEIGHT * 4u;
+    const sweep_geometry geometry = probe_geometry(path);
+    const size_t size = (size_t)geometry.width * (size_t)geometry.height * 4u;
+    kod_rect regions[KOD_REGION_MAX];
+    const size_t region_count = sweep_regions(&geometry, regions,
+                                              KOD_REGION_MAX);
+    uint8_t *frame = malloc(size);
     int fd = -1;
     int status = 0;
     bool ended = false;
     bool clean = true;
-    const pid_t child = spawn_decoder(path, policy->interval, &fd);
+    pid_t child;
 
     *detector_failed = false;
+    if (frame == NULL) {
+        return false;
+    }
+    child = spawn_decoder(path, policy->interval, &geometry, &fd);
     if (child < 0) {
+        free(frame);
         return false;
     }
     for (int64_t index = 0; read_frame(fd, frame, size, &ended); index++) {
@@ -435,20 +851,23 @@ static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
         size_t count = 0u;
 
         stats->frames++;
-        if (!kod_detect(detector, frame, SWEEP_WIDTH, SWEEP_HEIGHT, seen,
-                        KOD_BOX_MAX, &count)) {
+        if (!kod_detect_regions(detector, frame, geometry.width,
+                                geometry.height, regions, region_count, seen,
+                                KOD_BOX_MAX, &count)) {
             *detector_failed = true;
             clean = false;
             break;
         }
         stats->findings += knvr_custom_record(
-            store, policy, seen, count, start + index * policy->interval);
+            store, policy, seen, count, start + index * policy->interval,
+            NULL, NULL);
     }
     if (!clean) {
         (void)kill(child, SIGTERM);
     }
     (void)close(fd);
     (void)waitpid(child, &status, 0);
+    free(frame);
     return clean && ended && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
@@ -460,7 +879,6 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
     knvr_sweep_stats local;
     char root[KNVR_PATH_MAX];
     char (*names)[64] = NULL;
-    uint8_t *frame = NULL;
     size_t total = 0u;
     const time_t began = time(NULL);
     bool out_of_time = false;
@@ -476,10 +894,7 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
         return false;
     }
     names = calloc(SWEEP_SEGMENT_MAX, sizeof(*names));
-    frame = malloc((size_t)SWEEP_WIDTH * SWEEP_HEIGHT * 4u);
-    if (names == NULL || frame == NULL) {
-        free(names);
-        free(frame);
+    if (names == NULL) {
         return false;
     }
     for (size_t i = 0u; i < total && i < KNVR_DETECTOR_MAX && !out_of_time;
@@ -536,6 +951,16 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
                 time(NULL) - info.st_mtime < SEGMENT_SETTLE_SECONDS) {
                 continue;
             }
+            if (detector == NULL) {
+                knvr_detector *named = &all[i];
+
+                /* Labels the attachment does not give, asked of the
+                 * detector once per run. */
+                if (named->labels[0] == '\0') {
+                    knvr_custom_probe_labels(named->name, named->labels,
+                                             sizeof(named->labels));
+                }
+            }
             if (detector == NULL &&
                 !engine_open(&detector, policy->name, 320, NULL)) {
                 (void)fprintf(stderr, "kilix-nvr: detector %s will not "
@@ -543,7 +968,7 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
                 break;
             }
             if (sweep_segment(store, policy, detector, path,
-                              segment_start(names[s], &info), frame, stats,
+                              segment_start(names[s], &info), stats,
                               &failed)) {
                 (void)knvr_store_mark_swept(store, policy->camera,
                                             policy->name, names[s]);
@@ -571,6 +996,5 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
         kod_close(detector);
     }
     free(names);
-    free(frame);
     return true;
 }

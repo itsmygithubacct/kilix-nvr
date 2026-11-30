@@ -217,6 +217,15 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual((wall.camera, wall.anchor), ("side", now-5))
             wall.toggle_detector("plates")
             self.assertEqual(len(wall.detection_rows), 3)
+            # The camera menu offers the motion toggle that applies.
+            wall.local = ["front", "side"]
+            wall.policies = {"front": {"motion": True}, "side": {"motion": False}}
+            for camera, offered in (("front", "Disable motion"), ("side", "Enable motion")):
+                wall.context = (10, 10, camera, ("live", None))
+                wall.draw(2400, 1400, font)
+                actions = [action for _, action in wall.context_targets]
+                self.assertIn(offered, actions)
+                self.assertIn("Detectors", actions)
         finally:
             wall.pool.shutdown()
 

@@ -205,6 +205,9 @@ def camera_action(mgr, ui, action, name, rows):
             ui.notice(name, mgr.native("zone", "add", name, zone, *settings.split()))
     elif action == "Detectors":
         edit_detectors(mgr, ui, name)
+    elif action in ("Enable motion", "Disable motion"):
+        state = "on" if action == "Enable motion" else "off"
+        ui.notice(name, mgr.configure(name, ["motion=" + state]))
     elif action == "Paint zones":
         env = dict(os.environ, PATH=str(editor.parent) + os.pathsep + os.environ["PATH"])
         subprocess.run([mgr.binary, "zone", "paint", name], env=env, check=True)
@@ -216,7 +219,8 @@ def detector_summary(rows):
     if not rows:
         return "No custom detectors."
     return "\n".join(
-        f"{r['name']}: {r['mode']}, min_score {r['min_score']}, every {r['interval']}s"
+        f"{r['name']}: {r['mode']}, min_score {r['min_score']}, every {r['interval']}s,"
+        f" repeat {r['repeat']}s"
         + (f", labels {r['labels']}" if r["labels"] else "")
         for r in rows
     )
@@ -229,7 +233,7 @@ def edit_detectors(mgr, ui, name):
     words = ui.entry(
         name,
         current + "\n\nType add NAME mode=live|motion|sweep [labels=a,b] "
-        "[min_score=S] [interval=N], set NAME k=v..., or remove NAME.",
+        "[min_score=S] [interval=N] [repeat=S], set NAME k=v..., or remove NAME.",
     ).split()
     if not words:
         return

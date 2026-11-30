@@ -105,6 +105,14 @@ def read_archive(action, camera="", stamp=""):
             if manifest:
                 os.unlink(manifest)
         return
+    if action == "policies":
+        # What the camera menu needs to offer the right motion toggle.
+        policy = ROOT / "state/cameras.db"
+        if not policy.exists():
+            return {}
+        with sqlite3.connect(policy.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            return {name: {"motion": bool(motion)}
+                    for name, motion in con.execute("SELECT name, motion FROM camera")}
     db = ROOT / "state/events.db"
     rows = []
     if db.exists():

@@ -34,7 +34,8 @@ typedef struct knvr_store knvr_store;
  * detector made of it afterwards. */
 typedef enum knvr_trigger {
     KNVR_TRIGGER_MOTION = 0,
-    KNVR_TRIGGER_SOUND
+    KNVR_TRIGGER_SOUND,
+    KNVR_TRIGGER_DETECTOR   /* a custom detector's finding */
 } knvr_trigger;
 
 typedef struct knvr_event {
@@ -332,16 +333,19 @@ typedef struct knvr_finding {
     float score;
     int x, y, w, h;        /* frame pixels */
     char mode[8];          /* live, motion or sweep */
+    int64_t event;         /* the event it opened or joined, 0 for none */
 } knvr_finding;
 
-/* Seconds within which a repeat of the same camera, detector and label
- * is not stored again. */
-#define KNVR_FINDING_REPEAT_SECONDS 30
+/* Would this finding repeat one already stored within `repeat` seconds
+ * (same camera, detector and label)?  0 never repeats. */
+bool knvr_store_finding_repeats(const knvr_store *store,
+                                const knvr_finding *finding, int repeat,
+                                bool *repeats);
 
 /* Store one finding.  `stored` (may be NULL) says false when it fell
  * inside the repeat window of an earlier one. */
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
-                            bool *stored);
+                            int repeat, bool *stored);
 
 /* Newest first; "" or NULL for any camera or detector. */
 bool knvr_store_findings(const knvr_store *store, const char *camera,
