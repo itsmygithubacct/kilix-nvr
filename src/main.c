@@ -1420,6 +1420,48 @@ static bool zone_map_path(const char *camera, char *out, size_t size)
  * the connection grace alone is ten, and a camera that has not produced a
  * frame by then is not going to during this command.
  */
+/*
+ * The recorder's latest frame of `camera` from its shared ring, when it is
+ * running: no second session to the camera, which many cameras refuse
+ * while the recorder holds theirs.  False when there is no ring or no
+ * fresh frame in it.
+ */
+static bool grab_published(const char *camera, const char *ppm, int *width,
+                           int *height)
+{
+    char ring_name[KNVR_NAME_MAX + 32];
+    krtsp_frame *ring = NULL;
+    const int w = 640, h = 360; /* the recorder's decode size, as watch's */
+    bool ok = false;
+
+    if (!knvr_run_ring_name(camera, ring_name, sizeof(ring_name)) ||
+        !krtsp_frame_attach(&ring, ring_name)) {
+        return false;
+    }
+    if (krtsp_frame_size(ring) == (size_t)w * (size_t)h * 4u) {
+        for (int tries = 0; tries < 30 && !ok; tries++) {
+            uint64_t sequence = 0u;
+            int age_ms = 0;
+            const uint8_t *pixels = krtsp_frame_borrow(ring, &sequence, &age_ms);
+            struct timespec pause = {0, 100 * 1000 * 1000};
+
+            if (pixels != NULL) {
+                if (age_ms >= 0 && age_ms < 5000) {
+                    *width = w;
+                    *height = h;
+                    ok = ppm == NULL || write_ppm(ppm, pixels, w, h) == 0;
+                }
+                krtsp_frame_release(ring);
+            }
+            if (!ok) {
+                (void)nanosleep(&pause, NULL);
+            }
+        }
+    }
+    krtsp_frame_free(ring);
+    return ok;
+}
+
 static bool grab_frame(const char *camera, const char *ppm, int *width,
                        int *height)
 {
@@ -1430,6 +1472,9 @@ static bool grab_frame(const char *camera, const char *ppm, int *width,
     time_t deadline;
     bool ok = false;
 
+    if (grab_published(camera, ppm, width, height)) {
+        return true;
+    }
     if (!resolve_url(camera, true, url, sizeof(url))) {
         (void)fprintf(stderr,
                       "kilix-nvr: no stream URL for '%s' in cameras.conf\n",
