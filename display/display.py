@@ -33,6 +33,48 @@ CONFIG = (
 )
 
 
+def rotation_path():
+    """Per-camera view rotation: <KILIX_NVR_HOME>/rotation.json, e.g.
+    {"porch": 90} -- degrees clockwise, one of 0, 90, 180, 270."""
+    home = os.environ.get("KILIX_NVR_HOME")
+    return (Path(home) if home else Path.home() / ".local/gpu_terminal/kilix-nvr") / "rotation.json"
+
+
+def load_rotations(path):
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {name: value % 360 for name, value in raw.items()
+            if isinstance(name, str) and isinstance(value, int)
+            and not isinstance(value, bool) and value % 90 == 0 and value % 360}
+
+
+def save_rotations(path, rotations):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        try:
+            json.dump(dict(sorted(rotations.items())), f, indent=1)
+            f.write("\n")
+            f.flush()
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def rotate_box(degrees, x, y, w, h):
+    """A box (0..1 of the frame) after turning the frame `degrees` clockwise."""
+    if degrees == 90:
+        return 1 - y - h, x, h, w
+    if degrees == 180:
+        return 1 - x - w, 1 - y - h, w, h
+    if degrees == 270:
+        return y, 1 - x - w, h, w
+    return x, y, w, h
+
+
 def request(url, params=None, raw=False):
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -43,6 +85,7 @@ def request(url, params=None, raw=False):
 TIMELAPSE_FPS = 8
 LOOP_WHOLE_CLIP = 120  # seconds; shorter clips loop from their start
 LOOP_LEAD_IN = 10
+ROTATE_ACTIONS = {"↻ Rotate clockwise": 90, "↺ Rotate counter-clockwise": 270}
 SEEK_KEYS = {0xE006: -5, 0xE007: 5}  # Left / Right arrow
 
 
@@ -501,6 +544,9 @@ class Wall:
         # the layout), and the one pane filling the window, if any.
         self.show_boxes = True
         self.maximized = None
+        # How each camera's picture is turned (rotation.json, right-click).
+        self.rotation_file = rotation_path() if layout_path else None
+        self.rotations = load_rotations(self.rotation_file) if self.rotation_file else {}
         # The live grid's order (saved with the layout), its scroll in
         # rows, and a camera being dragged by its name to a new place.
         self.camera_order = []
@@ -1058,6 +1104,20 @@ class Wall:
         second = math.floor(at)
         return [r[2:8] for r in rows or [] if r[0] == camera and second - 1 <= r[1] <= second]
 
+    def rotate(self, camera, degrees):
+        turned = (self.rotations.get(camera, 0) + degrees) % 360
+        if turned:
+            self.rotations[camera] = turned
+        else:
+            self.rotations.pop(camera, None)
+        if self.rotation_file is not None:
+            try:
+                save_rotations(self.rotation_file, self.rotations)
+            except OSError as exc:
+                self.message("Could not save the rotation: " + str(exc))
+                return
+        self.message(f"{camera} turned to {turned}°")
+
     def save_layout(self):
         if self.layout_path is None:
             return
@@ -1177,6 +1237,8 @@ class Wall:
                             self.start_drawing(self.context[2], selection[1], detector, label)
                         elif action in ("Show detection boxes", "Hide detection boxes"):
                             self.toggle_boxes()
+                        elif action in ROTATE_ACTIONS:
+                            self.rotate(self.context[2], ROTATE_ACTIONS[action])
                         elif action == "Timelapse":
                             self.open_timelapse(self.context[2])
                         elif selection[0] == "finding" and action.startswith("↻ Retrain "):
@@ -1282,7 +1344,10 @@ class Wall:
         def text(x, y, s, color=ink):
             d.text((x, y), s, font=font, fill=color)
 
-        def picture(image, box):
+        def picture(image, box, camera=None):
+            turn = self.rotations.get(camera, 0)
+            if turn:
+                image = image.rotate(-turn, expand=True)
             fit = ImageOps.contain(
                 image, (max(1, box[2] - box[0]), max(1, box[3] - box[1]))
             )
@@ -1293,10 +1358,13 @@ class Wall:
 
         box_font = font.font_variant(size=max(10, round(unit * 0.6)))
 
-        def overlay(placed, boxes):
+        def overlay(placed, boxes, camera=None):
             """Boxes (label, score, x, y, w, h; 0..1 of the frame) over a
-            picture placed at `placed`."""
+            picture placed at `placed`, turned with the camera's picture."""
             left, top, right, bottom = placed
+            turn = self.rotations.get(camera, 0)
+            boxes = [(label, score, *rotate_box(turn, *where))
+                     for label, score, *where in boxes]
             for label, score, bx, by, bw, bh in boxes:
                 x0, y0 = left + bx * (right - left), top + by * (bottom - top)
                 x1, y1 = x0 + bw * (right - left), y0 + bh * (bottom - top)
@@ -1341,10 +1409,10 @@ class Wall:
             if self.live:
                 frame = self.results.get(("frame", self.camera))
                 if frame:
-                    placed = picture(frame, (pad, line * 3, split - pad, h - line * 4))
+                    placed = picture(frame, (pad, line * 3, split - pad, h - line * 4), self.camera)
                     self.media_targets.append((placed, self.camera, ("snapshot", frame)))
                     if not self.frigate_picture(self.camera):
-                        overlay(placed, self.boxes_at(self.camera))
+                        overlay(placed, self.boxes_at(self.camera), self.camera)
                 failed = ("frame", self.camera) in self.errors
                 text(pad, h - line * 4,
                      "Live picture unavailable · retrying" if failed
@@ -1352,10 +1420,11 @@ class Wall:
                      muted if failed else accent)
             else:
                 if self.player.frame:
-                    placed = picture(self.player.frame, (pad, line * 3, split - pad, bottom))
+                    placed = picture(self.player.frame, (pad, line * 3, split - pad, bottom), self.camera)
                     if self.selected:
                         overlay(placed, self.boxes_at(self.camera,
-                                                      self.selected[0] + self.player.position))
+                                                      self.selected[0] + self.player.position),
+                                self.camera)
                 text(pad, bottom, self.player.status, muted)
                 label = "● Live"
                 right = split - pad
@@ -1468,9 +1537,9 @@ class Wall:
                     muted if failed else ink,
                 )
                 if frame and box[3] - y > line + pad:
-                    placed = picture(frame, (x, y + line, box[2], box[3]))
+                    placed = picture(frame, (x, y + line, box[2], box[3]), name)
                     if not self.frigate_picture(name):
-                        overlay(placed, self.boxes_at(name))
+                        overlay(placed, self.boxes_at(name), name)
             if self.live_rows:
                 # Where the visible rows sit in the whole list.
                 track = h - top_edge
@@ -1609,10 +1678,10 @@ class Wall:
             d.rectangle(thumb, fill="#253239")
             image = self.cached_thumbnail(finding, finding=True)
             if image is not None:
-                placed = picture(image, thumb)
+                placed = picture(image, thumb, cam)
                 where = self.finding_boxes.get(finding)
                 if self.show_boxes and where:
-                    overlay(placed, [(label, 0, *where)])
+                    overlay(placed, [(label, 0, *where)], cam)
             tx = thumb[2] + pad
             if head:
                 marker = "▾" if detector in self.expanded_detectors else "▸"
@@ -1668,7 +1737,7 @@ class Wall:
             d.rectangle(thumb, fill="#253239")
             image = self.cached_thumbnail(tuple(item[:3]))
             if image is not None:
-                picture(image, thumb)
+                picture(image, thumb, cam)
             tx = thumb[2] + pad
             colour = accent if label == "person" else muted
             d.text((tx, y), cam, font=card_font, fill=ink)
@@ -1702,7 +1771,7 @@ class Wall:
             d.rectangle(thumb, fill="#253239")
             image = self.cached_thumbnail(event)
             if image is not None:
-                picture(image, thumb)
+                picture(image, thumb, event[0])
             tx = thumb[2] + pad
             if event in group_sizes:
                 marker = "▾" if cam in self.expanded_cameras else "▸"
@@ -1822,6 +1891,8 @@ class Wall:
                 if selection[0] in ("snapshot", "row") and self.attached_detectors(camera):
                     options.insert(0, "Add detection ›")
                 options.append("Hide detection boxes" if self.show_boxes else "Show detection boxes")
+                if selection[0] in ("snapshot", "row"):
+                    options += list(ROTATE_ACTIONS)
             options.append("Cancel")
             step = min(line + pad, max(1, h // (len(options) + 1)))
             width = min(w, int(max(d.textlength(label, font=font) for label in [camera, *options])) + 4 * pad)

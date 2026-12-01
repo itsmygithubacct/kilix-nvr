@@ -123,6 +123,10 @@ install a model as a custom detector on chosen cameras. Projects stay in
   from Detections or Custom detections and plays the whole clip (for a
   recording segment over two minutes, from 10 seconds before the detection);
   motion clips and recordings open with it off.
+- **Rotate:** right-click a camera's live picture (or a recording playing)
+  and pick **↻ Rotate clockwise** or **↺ Rotate counter-clockwise**. The
+  picture, its thumbnails and detection boxes turn on this wall; the choice is
+  kept in `rotation.json` (see configuration.md).
 - **Seeking and saving:** a row of ‹ 3s ‹ 2s ‹ 1s · 1s › 2s › 3s › buttons sits
   above the playback controls; the Left and Right arrow keys jump 5 seconds
   and Space pauses. **Save as…** in the controls saves the clip being played.

@@ -622,6 +622,36 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_rotation_from_the_menu_and_the_file(self):
+        self.assertEqual(display.rotate_box(90, 0.1, 0.2, 0.3, 0.4), (0.4, 0.1, 0.4, 0.3))
+        self.assertEqual(display.rotate_box(180, 0.1, 0.2, 0.3, 0.4)[2:], (0.3, 0.4))
+        self.assertEqual(display.rotate_box(270, 0.25, 0.5, 0.25, 0.25), (0.5, 0.5, 0.25, 0.25))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"KILIX_NVR_HOME": tmp}):
+            path = Path(tmp) / "rotation.json"
+            path.write_text('{"porch": 450, "bad": 45, "yard": true, "gate": 0}')
+            self.assertEqual(display.load_rotations(path), {"porch": 90})
+            src = Mock(api="")
+            src.archive.side_effect = {"cameras": ["gate"], "events": [], "subjects": [],
+                                       "findings": []}.__getitem__
+            wall = display.Wall(src, layout_path=Path(tmp) / "layout.json")
+            try:
+                self.assertEqual(wall.rotation_file, path)
+                self.assertEqual(wall.rotations, {"porch": 90})
+                wall.rotate("porch", 270)
+                wall.rotate("gate", 90)
+                self.assertEqual(json.loads(path.read_text()), {"gate": 90})
+                # Offered when right-clicking the live picture.
+                wall.results["Kilix cameras"] = ["gate"]
+                wall.tick()
+                wall.context = (10, 10, "gate", ("snapshot", None))
+                wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+                offered = [action for _, action in wall.context_targets]
+                self.assertIn("↻ Rotate clockwise", offered)
+                self.assertIn("↺ Rotate counter-clockwise", offered)
+            finally:
+                wall.pool.shutdown()
+
     def test_screensaver_choice_and_settings(self):
         import screensaver
         findings = [("a", 9, "rat", "pestbook"), ("b", 8, "rat", "pestbook"),

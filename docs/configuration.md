@@ -57,3 +57,17 @@ changes that.
 unless owned by you with no group or world permission bits, and is redacted
 everywhere it would otherwise be shown — logs, event records, error messages
 and the detector handoff included.
+
+## Camera rotation on the wall
+
+`<KILIX_NVR_HOME>/rotation.json` (by default
+`~/.local/gpu_terminal/kilix-nvr/rotation.json`) turns a camera's picture on
+the camera wall of that machine, in degrees clockwise:
+
+```json
+{"porch": 90, "garden": 270}
+```
+
+Values are 90, 180 or 270; anything else is ignored. The wall's right-click
+**Rotate** options write this file. Recording and detection are unaffected:
+only the view turns.
