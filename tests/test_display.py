@@ -1,6 +1,7 @@
 """Camera wall coverage without a network, camera or desktop session."""
 
 import fcntl
+import json
 import os
 import pty
 import select
@@ -331,6 +332,120 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(old.layout, [0.5, 0.32, 0.5, 0.8])
             old.pool.shutdown()
 
+    def test_detection_boxes_toggle_and_persist(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "layout.json"
+            src = Mock(api="")
+            src.archive.side_effect = lambda action, *args: []
+            src.snapshot.return_value = Image.new("RGB", (640, 360), "black")
+            wall = display.Wall(src, path)
+            try:
+                wall.local, wall.frigate, wall.names, wall.events = ["yard"], {}, ["yard"], []
+                wall.results[("frame", "yard")] = Image.new("RGB", (640, 360), "black")
+                # A dog seen this second, in the recorder's 640x360 frame.
+                wall.results["Kilix boxes"] = [["yard", int(now), "dog", 0.9, 0.25, 0.25, 0.5, 0.5],
+                                               ["yard", int(now) - 30, "cat", 0.8, 0, 0, 0.1, 0.1]]
+                self.assertEqual(wall.boxes_at("yard"), [["dog", 0.9, 0.25, 0.25, 0.5, 0.5]])
+                font = ImageFont.truetype("DejaVuSans.ttf", 16)
+                boxed = wall.draw(1000, 800, font)
+                yellow = (255, 209, 102, 255)
+                self.assertIn(yellow, set(boxed.getdata()))
+                # Right-click the picture: hide boxes.
+                (tile, _) = wall.camera_tiles[0]
+                wall.input(4, tile[0] + 5, tile[1] + 40, 0)
+                wall.draw(1000, 800, font)
+                menu = [a for _, a in wall.context_targets]
+                self.assertIn("Hide detection boxes", menu)
+                box = [b for b, a in wall.context_targets if a == "Hide detection boxes"][0]
+                wall.input(1, box[0] + 1, box[1] + 1, 0)
+                self.assertFalse(wall.show_boxes)
+                self.assertEqual(wall.boxes_at("yard"), [])
+                self.assertNotIn(yellow, set(wall.draw(1000, 800, font).getdata()))
+                self.assertEqual(json.loads(path.read_text())["show_boxes"], False)
+                # Plain thumbnails come from the clip, not the boxed snapshot.
+                src.thumbnail.return_value = Image.new("RGB", (16, 9))
+                wall.local_events = {("yard", now, "motion")}
+                wall.cached_thumbnail(("yard", now, "motion"))
+                wall.pool.shutdown(wait=True)
+                src.thumbnail.assert_called_with(("yard", now, "motion"), True, False)
+            finally:
+                wall.pool.shutdown()
+            restored = display.Wall(Mock(), path)
+            self.assertFalse(restored.show_boxes)
+            self.assertEqual(restored.layout, wall.layout)
+            restored.pool.shutdown()
+        # Playback: the boxes of the second being shown.
+        wall = display.Wall(Mock())
+        wall.selected = (now - 60, now - 50, "Motion clip", "p", "Kilix")
+        wall.results[("row boxes", "yard", now - 60)] = [
+            ["yard", int(now - 55), "person", 0.7, 0.1, 0.1, 0.2, 0.2]]
+        self.assertEqual(len(wall.boxes_at("yard", now - 55 + 0.4)), 1)
+        self.assertEqual(wall.boxes_at("yard", now - 52), [])
+        wall.pool.shutdown()
+
+    def test_archive_boxes_are_fractions_of_the_frame(self):
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.executescript("""
+            CREATE TABLE event (id INTEGER PRIMARY KEY, camera TEXT);
+            CREATE TABLE detection (event INTEGER, at INTEGER, label TEXT, score REAL,
+                                    x INTEGER, y INTEGER, w INTEGER, h INTEGER);
+            CREATE TABLE finding (camera TEXT, at INTEGER, detector TEXT, label TEXT, score REAL,
+                                  x INTEGER, y INTEGER, w INTEGER, h INTEGER,
+                                  frame_w INTEGER, frame_h INTEGER);
+            INSERT INTO event VALUES (1, 'yard'), (2, 'gate');
+            INSERT INTO detection VALUES (1, 100, 'dog', 0.9, 320, 180, 64, 36);
+            INSERT INTO detection VALUES (2, 100, 'cat', 0.9, 0, 0, 64, 36);
+            INSERT INTO detection VALUES (1, 500, 'dog', 0.9, 0, 0, 64, 36);
+            INSERT INTO finding VALUES ('yard', 101, 'pets', 'Rex', 0.6, 100, 50, 200, 100, 1000, 500);""")
+        import archive        # beside display.py, already on the path
+        rows = archive.boxes(con, "yard", "90|110")
+        self.assertEqual(rows, [["yard", 100, "dog", 0.9, 0.5, 0.5, 0.1, 0.1],
+                                ["yard", 101, "pets: Rex", 0.6, 0.1, 0.1, 0.2, 0.2]])
+        self.assertEqual(len(archive.boxes(con, "", "90|110")), 3)
+
+    def test_maximize_pane_and_escape(self):
+        wall = display.Wall(Mock())
+        try:
+            wall.names = wall.events = []
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.draw(1000, 800, font)
+            buttons = {args[0]: box for box, action, args in wall.targets
+                       if action == wall.toggle_maximized}
+            self.assertEqual(set(buttons), {"camera", "clips", "custom", "detections", "recordings"})
+            # Each button sits in its pane's top-right corner.
+            self.assertEqual(buttons["clips"][2], 1000)
+            self.assertEqual(buttons["camera"][2], wall.split)
+            self.assertEqual(buttons["detections"][1], wall.custom_boundary)
+            box = buttons["detections"]
+            wall.input(1, box[0] + 2, box[1] + 2, 0)
+            self.assertEqual(wall.maximized, "detections")
+            wall.draw(1000, 800, font)
+            self.assertEqual((wall.split, wall.custom_boundary, wall.record_boundary), (0, 0, 800))
+            shown = {args[0] for _, action, args in wall.targets if action == wall.toggle_maximized}
+            self.assertEqual(shown, {"detections"})
+            # Other panes draw nothing clickable; dividers cannot be dragged.
+            self.assertFalse([t for t in wall.targets if t[1] == wall.toggle_recents])
+            wall.input(1, 500, 0, 0)
+            self.assertIsNone(wall.drag_divider)
+            # Esc restores the saved layout; the layout itself never changed.
+            self.assertTrue(wall.input(3, 0, 0, 27))
+            self.assertIsNone(wall.maximized)
+            wall.draw(1000, 800, font)
+            self.assertEqual((wall.panel_boundary, wall.custom_boundary, wall.record_boundary),
+                             (288, 448, 608))
+            # The camera pane fills the window, and its button restores it.
+            wall.toggle_maximized("camera")
+            wall.draw(1000, 800, font)
+            self.assertEqual(wall.split, 1000)
+            box = [b for b, a, args in wall.targets if a == wall.toggle_maximized][0]
+            self.assertEqual(box[2], 1000)
+            wall.input(1, box[0] + 2, box[1] + 2, 0)
+            self.assertIsNone(wall.maximized)
+        finally:
+            wall.pool.shutdown()
+
     def test_drag_guide_coalesces_moves_and_commits_release(self):
         wall = display.Wall(Mock())
         wall.names = wall.events = []
@@ -412,8 +527,9 @@ class DisplayTests(unittest.TestCase):
         src.frigate_cameras.return_value = {camera: 5}
         src.objects.return_value = [(camera, now - 30, "person"), (camera, now - 60, "person")]
         src.motion.return_value = [(camera, now - 86401, "motion")]
-        src.archive.side_effect = lambda action: (
-            [camera] if action == "cameras" else [(camera, now - 10, "motion")]
+        src.archive.side_effect = lambda action, *args: (
+            [camera] if action == "cameras" else [] if action == "boxes"
+            else [(camera, now - 10, "motion")]
         )
         src.thumbnail.return_value = Image.new("RGB", (16, 9), "red")
         src.snapshot.return_value = Image.new("RGB", (32, 24))

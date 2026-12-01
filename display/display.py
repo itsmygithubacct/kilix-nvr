@@ -10,6 +10,7 @@ import json
 import math
 import os
 import shlex
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -148,12 +149,14 @@ class Sources:
             ]
         return [(*row, origin) for row in rows if row[1] >= after]
 
-    def thumbnail(self, event, local):
+    def thumbnail(self, event, local, boxes=True):
         from PIL import Image
 
         cam, stamp, _ = event
         if local:
-            data = self.archive("thumbnail", cam, stamp)
+            # The stored snapshot has its box burned in: without boxes, the
+            # clip's own first frame.
+            data = self.archive("thumbnail", cam, stamp if boxes else f"{stamp}|plain")
         elif event in self.object_ids[False] or event in self.object_ids[True]:
             event_id = urllib.parse.quote(self.object_ids[False].get(event) or self.object_ids[True][event], safe="")
             data = request(f"{self.api}/api/events/{event_id}/thumbnail.jpg", raw=True)
@@ -189,13 +192,13 @@ class Sources:
             image.thumbnail((160, 100))
             return image.convert("RGB")
 
-    def snapshot(self, cam, frigate):
+    def snapshot(self, cam, frigate, boxes=False):
         from PIL import Image
 
         data = (
             request(
                 f"{self.api}/api/{urllib.parse.quote(cam, safe='')}/latest.jpg",
-                {"h": 320},
+                {"h": 320, **({"bbox": 1} if boxes else {})},
                 True,
             )
             if frigate
@@ -422,9 +425,16 @@ class Wall:
         # detections and Detections; Camera recordings takes the rest.
         self.layout = [0.60, 0.36, 0.56, 0.76]
         self.drag_divider = None
+        # Detection boxes over pictures (right-click to toggle; saved with
+        # the layout), and the one pane filling the window, if any.
+        self.show_boxes = True
+        self.maximized = None
         if layout_path:
             try:
                 saved = json.loads(layout_path.read_text())
+                if isinstance(saved, dict):
+                    self.show_boxes = saved.get("show_boxes", True) is not False
+                    saved = saved.get("layout")
                 if (isinstance(saved, list) and len(saved) == 3
                         and all(type(v) in (int, float) and math.isfinite(v) for v in saved)
                         and 0 < saved[0] < 1 and 0 < saved[1] < saved[2] < 1):
@@ -476,6 +486,7 @@ class Wall:
         self.custom_rows = []
         self.custom_groups = {}
         self.finding_info = {}
+        self.finding_boxes = {}
         self.pending_verdicts = {}
         self.subjects = []
         self.findings = []
@@ -527,9 +538,11 @@ class Wall:
             data.extend(self.update("Archived objects", 900, src.objects, True) or [])
         for name in self.names:
             if not self.camera or (self.live and name == self.camera):
+                frigate = name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
                 self.update(
-                    ("frame", name), 0.5 if self.live else 1, src.snapshot, name,
-                    name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
+                    ("frame", name), 0.5 if self.live else 1, src.snapshot, name, frigate,
+                    # Frigate draws its own boxes; the recorder's are drawn here.
+                    frigate and self.show_boxes,
                 )
             if name in self.frigate:
                 data.extend(self.update(("motion", name), 60, src.motion, name) or [])
@@ -552,11 +565,20 @@ class Wall:
         self.local_events.update(extra)
         self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
                                key=lambda e: (-e[1], e[0], e[2]))
+        if self.show_boxes and self.local:
+            now = time.time()
+            if not self.camera or self.live:
+                self.update("Kilix boxes", 1, src.archive, "boxes", "", f"{now - 4:.0f}|{now + 1:.0f}")
+            elif self.selected and self.selected[4] == "Kilix":
+                row = self.selected
+                self.update(("row boxes", self.camera, row[0]), 30, src.archive, "boxes",
+                            self.camera, f"{row[0] - 1:.0f}|{row[1] + 1:.0f}")
         found = self.update("Kilix findings", 12, src.archive, "findings") or []
         rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
         # (id, verdict, the label a person gave) for each finding; verdicts
         # given since the last read stay until the recorder reports them.
         info = {tuple(row[:4]): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
+        self.finding_boxes = {tuple(row[:4]): row[7:11] for row in rows if len(row) >= 11}
         for key, pending in self.pending_verdicts.items():
             if key in info and info[key][1:] != pending[1:]:
                 info[key] = pending
@@ -802,11 +824,47 @@ class Wall:
         if event not in self.thumb_jobs and len(self.thumb_jobs) < 4:
             self.thumb_jobs[event] = (
                 self.pool.submit(self.sources.finding_thumbnail, event) if finding
-                else self.pool.submit(self.sources.thumbnail, event, event in self.local_events))
+                else self.pool.submit(self.sources.thumbnail, event, event in self.local_events,
+                                      self.show_boxes))
         return None
 
     def request_manager(self):
         self.manager_requested = True
+
+    def toggle_boxes(self):
+        self.show_boxes = not self.show_boxes
+        self.thumbnails.clear()       # thumbnails differ with and without boxes
+        self.thumb_jobs.clear()
+        for key in [k for k in self.results if isinstance(k, tuple) and k[0] == "frame"]:
+            self.next[key] = 0
+        self.message("Detection boxes " + ("shown" if self.show_boxes else "hidden"))
+        try:
+            self.save_layout()
+        except OSError as exc:
+            self.message("Could not save the setting: " + str(exc))
+
+    def frigate_picture(self, name):
+        """Whether `name`'s picture comes from Frigate (which draws its own
+        boxes) rather than the recorder."""
+        return name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
+
+    def toggle_maximized(self, pane):
+        self.maximized = None if self.maximized == pane else pane
+
+    def boxes_at(self, camera, at=None):
+        """Boxes to draw over `camera`'s picture: live (the newest second
+        seen in the last few), or at a moment of the playing recording."""
+        if not self.show_boxes:
+            return []
+        if at is None:
+            rows = [r for r in self.results.get("Kilix boxes") or [] if r[0] == camera]
+            newest = max((r[1] for r in rows), default=None)
+            if newest is None or newest < time.time() - 3:
+                return []
+            return [r[2:8] for r in rows if r[1] == newest]
+        rows = self.results.get(("row boxes", camera, self.selected[0])) if self.selected else None
+        second = math.floor(at)
+        return [r[2:8] for r in rows or [] if r[0] == camera and second - 1 <= r[1] <= second]
 
     def save_layout(self):
         if self.layout_path is None:
@@ -815,7 +873,7 @@ class Wall:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
             try:
-                json.dump(self.layout, f)
+                json.dump({"layout": self.layout, "show_boxes": self.show_boxes}, f)
                 f.flush()
                 os.replace(f.name, path)
             finally:
@@ -846,6 +904,13 @@ class Wall:
         if kind in (5, 6):
             return True
         if kind == 1 and not self.context:
+            # A pane's maximize button sits on the divider above it: the
+            # button wins.
+            for box, action, args in self.targets:
+                if action == self.toggle_maximized and box[0] <= x < box[2] and box[1] <= y < box[3]:
+                    action(*args)
+                    return True
+        if kind == 1 and not self.context and self.maximized is None:
             if abs(x - self.split) <= self.grip_radius:
                 self.drag_divider = 0
             elif x > self.split:
@@ -869,7 +934,9 @@ class Wall:
                 for (left, top, right, bottom), action in self.context_targets:
                     if left <= x < right and top <= y < bottom:
                         selection = self.context[3]
-                        if selection[0] == "finding" and action.startswith("↻ Retrain "):
+                        if action in ("Show detection boxes", "Hide detection boxes"):
+                            self.toggle_boxes()
+                        elif selection[0] == "finding" and action.startswith("↻ Retrain "):
                             self.request_retrain(selection[1][3])
                         elif selection[0] == "finding" and (
                                 action[:1] in "✓✗" or action == "Clear verdict"):
@@ -880,6 +947,9 @@ class Wall:
                 self.context = None
             elif kind == 3 and value in (27, ord("q")):
                 self.context = None
+            return True
+        if kind == 3 and value == 27 and self.maximized:
+            self.maximized = None
             return True
         if kind == 3 and value in (ord("m"), ord("M")):
             self.request_manager()
@@ -947,6 +1017,10 @@ class Wall:
         self.min_width = min(w // 3, max(150, 13 * unit))
         self.min_height = min(h // 3, 2 * line + 2 * pad)
         split = self.split = max(self.min_width, min(w - self.min_width, round(w * self.layout[0])))
+        if self.maximized == "camera":
+            split = self.split = w
+        elif self.maximized:
+            split = self.split = 0
         ink, muted, accent = "#edf4f3", "#a4b4bd", "#8fe3bc"
         self.targets = []
         self.camera_tiles = []
@@ -960,14 +1034,49 @@ class Wall:
             fit = ImageOps.contain(
                 image, (max(1, box[2] - box[0]), max(1, box[3] - box[1]))
             )
-            im.paste(
-                fit,
-                (
-                    box[0] + (box[2] - box[0] - fit.width) // 2,
-                    box[1] + (box[3] - box[1] - fit.height) // 2,
-                ),
-            )
+            left = box[0] + (box[2] - box[0] - fit.width) // 2
+            top = box[1] + (box[3] - box[1] - fit.height) // 2
+            im.paste(fit, (left, top))
+            return (left, top, left + fit.width, top + fit.height)
 
+        box_font = font.font_variant(size=max(10, round(unit * 0.6)))
+
+        def overlay(placed, boxes):
+            """Boxes (label, score, x, y, w, h; 0..1 of the frame) over a
+            picture placed at `placed`."""
+            left, top, right, bottom = placed
+            for label, score, bx, by, bw, bh in boxes:
+                x0, y0 = left + bx * (right - left), top + by * (bottom - top)
+                x1, y1 = x0 + bw * (right - left), y0 + bh * (bottom - top)
+                d.rectangle((x0, y0, x1, y1), outline="#ffd166", width=2)
+                caption = label + (f" {score:.0%}" if score else "")
+                cy = max(top, y0 - box_font.size - 3)
+                d.rectangle((x0, cy, x0 + d.textlength(caption, font=box_font) + 4,
+                             cy + box_font.size + 3), fill="#ffd166")
+                d.text((x0 + 2, cy + 1), caption, font=box_font, fill="#10171c")
+
+        hidden = []
+
+        def begin(pane):
+            """Draw a pane unless another fills the window: then into a
+            scrap canvas, with its click targets dropped afterwards."""
+            nonlocal d, im
+            if self.maximized in (None, pane):
+                hidden.append(None)
+                return
+            hidden.append((d, im, len(self.targets), len(self.media_targets)))
+            im = Image.new("RGB", (1, 1))
+            d = ImageDraw.Draw(im)
+
+        def end():
+            nonlocal d, im
+            saved = hidden.pop()
+            if saved:
+                d, im = saved[0], saved[1]
+                del self.targets[saved[2]:]
+                del self.media_targets[saved[3]:]
+
+        begin("camera")
         if self.camera:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line), self.input, (3, 0, 0, 27)))
@@ -978,7 +1087,9 @@ class Wall:
             if self.live:
                 frame = self.results.get(("frame", self.camera))
                 if frame:
-                    picture(frame, (pad, line * 2, split - pad, h - line * 4))
+                    placed = picture(frame, (pad, line * 2, split - pad, h - line * 4))
+                    if not self.frigate_picture(self.camera):
+                        overlay(placed, self.boxes_at(self.camera))
                 failed = ("frame", self.camera) in self.errors
                 text(pad, h - line * 4,
                      "Live picture unavailable · retrying" if failed
@@ -986,7 +1097,10 @@ class Wall:
                      muted if failed else accent)
             else:
                 if self.player.frame:
-                    picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
+                    placed = picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
+                    if self.selected:
+                        overlay(placed, self.boxes_at(self.camera,
+                                                      self.selected[0] + self.player.position))
                 text(pad, h - line * 4, self.player.status, muted)
                 label = "● Live"
                 right = split - pad
@@ -1051,10 +1165,10 @@ class Wall:
         else:
             text(pad, pad, "Live cameras", accent)
             label = "Manage cameras"
-            left = max(pad, split - pad - int(d.textlength(label, font=font)))
+            left = max(pad, split - line - pad - int(d.textlength(label, font=font)))
             text(left, pad, label, accent)
             self.targets.append(
-                ((left - pad, 0, split, line + pad), self.request_manager, ())
+                ((left - pad, 0, split - line, line + pad), self.request_manager, ())
             )
             cols = min(2, max(1, len(self.names)))
             nr = max(1, math.ceil(len(self.names) / cols))
@@ -1080,7 +1194,10 @@ class Wall:
                     muted if failed else ink,
                 )
                 if frame and th > line + pad:
-                    picture(frame, (x, y + line, box[2], box[3]))
+                    placed = picture(frame, (x, y + line, box[2], box[3]))
+                    if not self.frigate_picture(name):
+                        overlay(placed, self.boxes_at(name))
+        end()
         self.clips = [r for r in self.events if not self.motion_camera or r[0] == self.motion_camera]
         if self.motion_camera:
             known = {event[1] for event in self.clips}
@@ -1104,8 +1221,6 @@ class Wall:
                                                    max(boundary + self.min_height, round(h * self.layout[2])))
         record_top = self.record_boundary = min(h - self.min_height,
                                                 max(custom_bottom + self.min_height, round(h * self.layout[3])))
-        self.subject_page = max(0, (record_top - custom_bottom - line - pad) // line)
-        self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
         thumb_h = max(24, min(4 * unit, (boundary - line - pad) // 3 - 3))
         thumb_w = thumb_h * 16 // 9
         card_font = font
@@ -1119,6 +1234,16 @@ class Wall:
                 card_font = compact
                 thumb_w = min(thumb_w, room)
                 thumb_h = max(thumb_w * 9 // 16, 2 * (compact.size + 3))
+        # A maximized right-hand pane takes the whole height (thumbnails
+        # keep the size the layout gives them).
+        edges = {"clips": (h, h, h), "custom": (0, h, h), "detections": (0, 0, h),
+                 "recordings": (0, 0, 0)}.get(self.maximized)
+        if edges:
+            boundary, custom_bottom, record_top = edges
+            custom_top = self.panel_boundary = boundary
+            self.custom_boundary, self.record_boundary = custom_bottom, record_top
+        self.subject_page = max(0, (record_top - custom_bottom - line - pad) // line)
+        self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
         clip_step = thumb_h + pad
         self.clip_page = card_cols * max(1, (boundary - line - pad) // clip_step)
         # A finding someone marked wrong is training material now, not a
@@ -1149,9 +1274,13 @@ class Wall:
         self.record_scroll = max(
             0, min(self.record_scroll, len(self.record_rows) - self.record_page)
         )
+        begin("dividers")
         d.line((split, 0, split, h), fill="#41545d")
         d.line((split, boundary, w, boundary), fill="#41545d")
         d.line((split, custom_bottom, w, custom_bottom), fill="#41545d")
+        d.line((split, record_top, w, record_top), fill="#41545d")
+        end()
+        begin("custom")
         text(split + pad, custom_top + pad, f"Custom detections   {len(shown)}", accent)
         if not self.custom_rows:
             text(split + pad, custom_top + line + pad, "No custom detections", muted)
@@ -1168,7 +1297,10 @@ class Wall:
             d.rectangle(thumb, fill="#253239")
             image = self.cached_thumbnail(finding, finding=True)
             if image is not None:
-                picture(image, thumb)
+                placed = picture(image, thumb)
+                where = self.finding_boxes.get(finding)
+                if self.show_boxes and where:
+                    overlay(placed, [(label, 0, *where)])
             tx = thumb[2] + pad
             if head:
                 marker = "▾" if detector in self.expanded_detectors else "▸"
@@ -1187,6 +1319,8 @@ class Wall:
                 d.text((tx, y + 2 * (card_font.size + 2)), said, font=card_font,
                        fill=accent if said.startswith("✓") else "#f0a35e")
             self.targets.append(((left, y, right, bottom), self.open_finding, (finding,)))
+        end()
+        begin("clips")
         text(
             split + pad,
             pad,
@@ -1196,14 +1330,15 @@ class Wall:
         if not self.motion_camera:
             marker = "▾" if self.show_recents else "▸"
             label = f"{marker} Recents · 15m"
-            left = w - pad - int(d.textlength(label, font=font))
+            left = w - line - pad - int(d.textlength(label, font=font))
             # Keep the control usable when the sidebar is narrow.
             if left <= split + 2 * pad + d.textlength(f"Motion clips   {total_clips}", font=font):
                 label = f"{marker} 15m"
-                left = w - pad - int(d.textlength(label, font=font))
+                left = w - line - pad - int(d.textlength(label, font=font))
             text(left, pad, label, accent)
-            self.targets.append(((left - pad, 0, w, line + pad), self.toggle_recents, ()))
-        d.line((split, record_top, w, record_top), fill="#41545d")
+            self.targets.append(((left - pad, 0, w - line, line + pad), self.toggle_recents, ()))
+        end()
+        begin("detections")
         text(split + pad, custom_bottom + pad, f"Detections   {len(self.subjects)}", accent)
         if not self.detection_rows and self.subject_page:
             text(split + pad, custom_bottom + line + pad, "No retained detections", muted)
@@ -1216,12 +1351,16 @@ class Wall:
             text(split + pad, y, f"{when}   {cam} · {label}", ink)
             self.targets.append((box, self.open_subject, (item,)))
             self.media_targets.append((box, cam, ("event", item)))
+        end()
+        begin("recordings")
         text(
             split + pad,
             record_top + pad,
             f"Camera recordings   {len(self.names)} cameras",
             accent,
         )
+        end()
+        begin("clips")
         if not self.clips:
             text(split + pad, line + pad, "No clips available", muted)
         for i, event in enumerate(
@@ -1253,6 +1392,8 @@ class Wall:
             self.targets.append(
                 ((left, y, right, min(boundary, y + clip_step)), self.open_clip, (event, i))
             )
+        end()
+        begin("recordings")
         if not self.names:
             text(split + pad, record_top + line + pad, "No cameras available", muted)
         column_width = (w - split) // self.record_cols
@@ -1284,12 +1425,31 @@ class Wall:
             self.targets.append(
                 ((x0, y, x1, y + line), self.open_recording, (cam, row))
             )
+        end()
+        begin("dividers")
         for index, edge in enumerate((split, boundary, custom_bottom, record_top)):
             color = accent if self.drag_divider == index else "#81969e"
             center = (split + w) // 2
             grip = ((edge, h // 2 - unit, edge, h // 2 + unit) if index == 0
                     else (center - unit, edge, center + unit, edge))
             d.line(grip, fill=color, width=max(3, self.grip_radius))
+        end()
+        # Each shown pane's maximize (or restore) button, top right; ahead
+        # of every other target, so it wins over a header's own.
+        buttons = []
+        for pane, left, top, right in (("camera", 0, 0, split), ("clips", split, 0, w),
+                                       ("custom", split, custom_top, w),
+                                       ("detections", split, custom_bottom, w),
+                                       ("recordings", split, record_top, w)):
+            if self.maximized not in (None, pane) or right - left < 2 * line:
+                continue
+            box = (right - line, top, right, top + line)
+            d.rectangle((box[0] + 3, box[1] + 3, box[2] - 4, box[3] - 4),
+                        fill="#345b57" if self.maximized == pane else "#253239")
+            glyph = "▣" if self.maximized == pane else "□"
+            text(box[0] + (line - d.textlength(glyph, font=font)) / 2, box[1] + 3, glyph, accent)
+            buttons.append((box, self.toggle_maximized, (pane,)))
+        self.targets[:0] = buttons
         if self.export_job and self.export_job.done():
             try:
                 self.export_job.result()
@@ -1316,6 +1476,7 @@ class Wall:
                 options += ["Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
+            options.append("Hide detection boxes" if self.show_boxes else "Show detection boxes")
             options.append("Cancel")
             step = min(line + pad, max(1, h // (len(options) + 1)))
             width = min(w, int(max(d.textlength(label, font=font) for label in [camera, *options])) + 4 * pad)
@@ -1433,6 +1594,7 @@ def run(sources, config_path=CONFIG):
     wall = Wall(sources, config_path.with_name(config_path.name + ".layout.json"))
     w, h, x, y, v = (C.c_int() for _ in range(5))
     editor = None
+    editor_started = 0.0
     try:
         running = True
         while running:
@@ -1443,6 +1605,15 @@ def run(sources, config_path=CONFIG):
                 if not command and not sources.host and os.environ.get("DISPLAY"):
                     if editor is None or editor.poll() is not None:
                         editor = subprocess.Popen([binary, "camera", "gui"])
+                        editor_started = time.monotonic()
+                    elif time.monotonic() - editor_started > 2:
+                        # Already open, probably behind the wall: raise it.
+                        # (Not in its first seconds: until its handler is
+                        # in place, SIGUSR1 would end it.)
+                        try:
+                            editor.send_signal(signal.SIGUSR1)
+                        except OSError:
+                            pass
                 else:
                     # Give the manager a real terminal, including over SSH.
                     t.display_stop()

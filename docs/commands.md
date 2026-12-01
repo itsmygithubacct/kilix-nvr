@@ -99,6 +99,22 @@ install a model as a custom detector on chosen cameras. Projects stay in
 `~/.local/share/kilix-nvr/training/`. Details in
 [custom-detectors.md](custom-detectors.md#training-a-detector).
 
+## Camera wall controls
+
+- **Detection boxes:** any right-click menu on the wall has **Hide detection
+  boxes** / **Show detection boxes**. With boxes on, the recorder's
+  detections and custom findings are drawn (label and score) over live
+  pictures, recording playback and custom detection thumbnails; Frigate
+  cameras use Frigate's own boxed picture. With them off, pictures are
+  plain, and event thumbnails come from the clip rather than the stored
+  snapshot, which has its box burned in. The choice is saved with the panel
+  layout.
+- **Maximize:** the □ button at the top right of the camera pane, Motion
+  clips, Custom detections, Detections and Camera recordings fills the
+  window with that pane; ▣ or Esc returns to the saved layout.
+- **Manage cameras** while the camera manager is already open brings its
+  window to the front.
+
 ## Optional USB Coral detector
 
 `kilix-coral-install` sets up a USB Coral (Edge TPU) object detector. Nothing

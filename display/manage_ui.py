@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -300,6 +301,16 @@ def perform(mgr, ui, action, name, rows):
 
 
 class Graphical:
+    def bring_forward(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(500, lambda: self.root.attributes("-topmost", False))
+        self.root.after(50, self.root.focus_force)
+
+    def keep_signals(self):
+        self.root.after(250, self.keep_signals)
+
     def __init__(self, mgr):
         import tkinter as tk
         from tkinter import ttk, messagebox, simpledialog
@@ -310,10 +321,13 @@ class Graphical:
         self.root.minsize(620, 340)
         # Opened from the full-screen camera wall, a new window lands
         # behind it; bring it to the front and give it focus.
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after(500, lambda: self.root.attributes("-topmost", False))
-        self.root.after(50, self.root.focus_force)
+        self.bring_forward()
+        # The wall asks again (SIGUSR1) when Manage cameras is chosen while
+        # this window is open.  Tk's loop runs no Python of its own, so a
+        # short timer gives the handler a chance to run.
+        signal.signal(signal.SIGUSR1,
+                      lambda *_: self.root.after_idle(self.bring_forward))
+        self.root.after(250, self.keep_signals)
         self.mgr = mgr
         self.busy = False
         outer = ttk.Frame(self.root, padding=16)

@@ -112,3 +112,20 @@ with tempfile.TemporaryDirectory() as temp:
             pass
         else:
             raise AssertionError(bad)
+
+    # An open manager window comes forward when the wall asks again
+    # (SIGUSR1) rather than being ended by the signal.
+    if os.environ.get("DISPLAY"):
+        import signal
+        import time
+        gui = subprocess.Popen([binary, "camera", "gui"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            time.sleep(3)
+            assert gui.poll() is None, gui.stderr.read()
+            gui.send_signal(signal.SIGUSR1)
+            time.sleep(1)
+            assert gui.poll() is None, "the manager ended on SIGUSR1"
+        finally:
+            gui.terminate()
+            gui.wait(timeout=10)

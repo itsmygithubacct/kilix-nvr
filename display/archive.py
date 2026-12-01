@@ -167,6 +167,33 @@ def candidates(camera, spec):
     return rows
 
 
+def boxes(con, camera, span):
+    """What was boxed between two times ("T0|T1"), on one camera or all:
+    [camera, at, label, score, x, y, w, h] with the box as 0..1 of the
+    frame.  The recorder's detections are in its 640x360 decode; a custom
+    finding says its own frame size."""
+    start, end = (float(v) for v in span.split("|"))
+    out = []
+    try:
+        out += [list(r) for r in con.execute(
+            """SELECT e.camera, d.at, d.label, d.score, d.x / 640.0, d.y / 360.0,
+            d.w / 640.0, d.h / 360.0 FROM detection d JOIN event e ON e.id = d.event
+            WHERE d.at BETWEEN ? AND ? AND (? = '' OR e.camera = ?)
+            ORDER BY d.at LIMIT 4000""", (start, end, camera, camera))]
+    except sqlite3.OperationalError:
+        pass
+    try:
+        out += [list(r) for r in con.execute(
+            """SELECT camera, at, detector || ': ' || label, score,
+            x * 1.0 / COALESCE(NULLIF(frame_w, 0), 640), y * 1.0 / COALESCE(NULLIF(frame_h, 0), 360),
+            w * 1.0 / COALESCE(NULLIF(frame_w, 0), 640), h * 1.0 / COALESCE(NULLIF(frame_h, 0), 360)
+            FROM finding WHERE at BETWEEN ? AND ? AND (? = '' OR camera = ?)
+            ORDER BY at LIMIT 1000""", (start, end, camera, camera))]
+    except sqlite3.OperationalError:
+        pass
+    return out
+
+
 def verdicts(con, detector=""):
     """What people said about findings, for the training GUI: each finding's
     box and the frame size it is in pixels of.  A finding stored before
@@ -366,16 +393,19 @@ def read_archive(action, camera="", stamp=""):
         with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
             if action == "thumbnail":
                 row = None
+                stamp, _, plain = str(stamp).partition("|")
                 # Prefer the event's snapshot: the boxed best detection
-                # says more than whatever the clip's first frame shows.
-                try:
-                    row = con.execute(
-                        """SELECT s.path FROM snapshot s JOIN event e ON e.id=s.event
-                        WHERE e.camera=? AND e.started=? LIMIT 1""",
-                        (camera, float(stamp)),
-                    ).fetchone()
-                except sqlite3.OperationalError:
-                    row = None  # a store from before snapshots existed
+                # says more than whatever the clip's first frame shows -
+                # unless the wall is showing pictures without boxes.
+                if plain != "plain":
+                    try:
+                        row = con.execute(
+                            """SELECT s.path FROM snapshot s JOIN event e ON e.id=s.event
+                            WHERE e.camera=? AND e.started=? LIMIT 1""",
+                            (camera, float(stamp)),
+                        ).fetchone()
+                    except sqlite3.OperationalError:
+                        row = None  # a store from before snapshots existed
                 if row and not Path(row[0]).is_file():
                     row = None
                 row = row or con.execute(
@@ -415,9 +445,15 @@ def read_archive(action, camera="", stamp=""):
                 # camera, at, label, detector, id, verdict, verdict label;
                 # the last three are empty in a store from before verdicts.
                 try:
+                    # ...then the box, as 0..1 of the frame (a finding
+                    # from before frame sizes is in the 640x360 decode).
                     return [list(row) for row in con.execute(
                         """SELECT f.camera, f.at, f.label, f.detector, f.id,
-                        COALESCE(v.verdict, ''), COALESCE(v.label, '')
+                        COALESCE(v.verdict, ''), COALESCE(v.label, ''),
+                        f.x * 1.0 / COALESCE(NULLIF(f.frame_w, 0), 640),
+                        f.y * 1.0 / COALESCE(NULLIF(f.frame_h, 0), 360),
+                        f.w * 1.0 / COALESCE(NULLIF(f.frame_w, 0), 640),
+                        f.h * 1.0 / COALESCE(NULLIF(f.frame_h, 0), 360)
                         FROM finding f LEFT JOIN verdict v ON v.finding = f.id
                         ORDER BY f.at DESC LIMIT 2000""")]
                 except sqlite3.OperationalError:
@@ -430,6 +466,8 @@ def read_archive(action, camera="", stamp=""):
                     return []
             if action == "verdicts":
                 return verdicts(con, camera)
+            if action == "boxes":
+                return boxes(con, camera, stamp)
             if action == "retrain":
                 try:
                     row = con.execute("SELECT at FROM retrain WHERE detector=?",
@@ -461,7 +499,7 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action in ("events", "subjects", "findings", "verdicts", "retrain"):
+    if action in ("events", "subjects", "findings", "verdicts", "retrain", "boxes"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows
