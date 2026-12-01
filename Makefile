@@ -190,6 +190,8 @@ test-install: $(COMMAND)
 	env -u KILIX_OBJECT_DETECTOR KILIX_NVR_HOME="$$stage/state" \
 		"$$stage$(PREFIX)/bin/kilix-nvr" --selftest >/dev/null; \
 	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-detect"; \
+	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-serve"; \
+	test -x "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-export"; \
 	test -x "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-yolox-detect"; \
 	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/train_ui.py"; \
 	"$$stage$(PREFIX)/bin/kilix-coral-install" --print-pins | grep -q edgetpu_model
@@ -210,7 +212,8 @@ install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
 	$(INSTALL) -m 755 $(MASK_EDITOR) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	$(INSTALL) -m 644 tools/kilix-coral-detect $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	$(INSTALL) -m 644 tools/kilix-coral-detect tools/kilix-coral-serve $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	$(INSTALL) -m 755 tools/kilix-coral-export $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 755 $(TRAIN_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/

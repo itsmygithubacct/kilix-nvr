@@ -1,23 +1,72 @@
-"""The Coral adapter's class table, label mapping and the installer's pins."""
+"""The Coral adapter's class table, label mapping and the installer's pins;
+the shared Edge TPU server (kilix-coral-serve) against a stand-in
+tflite_runtime; and kilix-yolox-detect's letterbox, decoding and choice
+between the Edge TPU and the CPU."""
 import importlib.machinery
 import importlib.util
+import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "tools/kilix-coral-install"
 
 
-def adapter():
-    loader = importlib.machinery.SourceFileLoader(
-        "kilix_coral_detect", str(ROOT / "tools/kilix-coral-detect"))
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+def adapter():
+    return load("kilix_coral_detect", ROOT / "tools/kilix-coral-detect")
+
+
+def yolox():
+    return load("kilix_yolox_detect", ROOT / "tools/kilix-yolox-detect")
+
+
+# A tflite_runtime whose "Edge TPU" adds one to every byte of a 2x2x3
+# uint8 input and reports it as two outputs, so the server's plumbing can
+# be checked without a Coral.
+FAKE_TFLITE = """
+import numpy as np, os
+class Interpreter:
+    def __init__(self, model_path, experimental_delegates=None, num_threads=None):
+        self.data = open(model_path, "rb").read()
+        if self.data != b"model":
+            raise ValueError("not a model")
+        self.value = None
+    def allocate_tensors(self):
+        pass
+    def get_input_details(self):
+        return [{"name": "images", "index": 0, "shape": np.array([1, 2, 2, 3]),
+                 "dtype": np.uint8, "quantization": (1.0, 0)}]
+    def get_output_details(self):
+        return [{"name": "PartitionedCall:%d" % i, "index": 1 + i, "shape": np.array([1, 2, 2, 3]),
+                 "dtype": np.uint8, "quantization": (0.5, 1)} for i in range(2)]
+    def set_tensor(self, index, value):
+        self.value = value
+    def invoke(self):
+        pass
+    def get_tensor(self, index):
+        return self.value + index
+def load_delegate(path, options):
+    if os.environ.get("FAKE_NO_TPU"):
+        raise ValueError("Failed to load delegate from libedgetpu.so.1")
+    return object()
+"""
 
 
 class CoralTests(unittest.TestCase):
@@ -58,6 +107,164 @@ class CoralTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("must be absolute", result.stderr)
+
+
+class SharedTpuTests(unittest.TestCase):
+    """kilix-coral-serve, run as installed (serve.py in a runtime with
+    pylib/) against FAKE_TFLITE."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="kilix-coral-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        runtime = self.tmp / "runtime"
+        (runtime / "pylib/tflite_runtime").mkdir(parents=True)
+        (runtime / "lib").mkdir()
+        (runtime / "pylib/tflite_runtime/__init__.py").write_text("")
+        (runtime / "pylib/tflite_runtime/interpreter.py").write_text(FAKE_TFLITE)
+        shutil.copyfile(ROOT / "tools/kilix-coral-serve", runtime / "serve.py")
+        serve = runtime / "serve"
+        serve.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/serve.py" --idle 2 "$@"\n')
+        serve.chmod(0o755)
+        (self.tmp / "model.tflite").write_bytes(b"model")
+        self.runtime = runtime
+        self.env = {"KILIX_CORAL_SOCKET": str(self.tmp / "run" / "sock"),
+                    "KILIX_CORAL_HOME": str(runtime), "KILIX_CORAL_SERVE": str(serve)}
+        self.saved = {k: os.environ.get(k) for k in list(self.env) + ["FAKE_NO_TPU"]}
+        os.environ.update(self.env)
+        self.addCleanup(self.restore)
+        self.serve = load("kilix_coral_serve", ROOT / "tools/kilix-coral-serve")
+
+    def restore(self):
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        # Let an idle server exit before the directory goes.
+        deadline = time.monotonic() + 10
+        while (self.tmp / "run" / "sock").exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+
+    def test_starts_on_demand_and_serves_two_clients(self):
+        first = self.serve.Client()
+        second = self.serve.Client()
+        info = first.open(self.tmp / "model.tflite")
+        again = second.open(self.tmp / "model.tflite")
+        self.assertEqual(info["handle"], again["handle"])  # one interpreter, shared
+        self.assertEqual(info["inputs"][0]["shape"], [1, 2, 2, 3])
+        self.assertEqual(info["outputs"][1]["scale"], 0.5)
+        data = bytes(range(12))
+        outputs = second.invoke(info["handle"], data)
+        self.assertEqual([list(o) for o in outputs],
+                         [[b + 1 for b in data], [b + 2 for b in data]])
+        self.assertEqual(stat_mode(self.tmp / "run" / "sock"), 0o600)
+        first.close()
+        second.close()
+
+    def test_wrong_input_size_is_an_error_not_a_crash(self):
+        client = self.serve.Client()
+        handle = client.open(self.tmp / "model.tflite")["handle"]
+        with self.assertRaises(self.serve.Unavailable):
+            client.invoke(handle, b"short")
+        self.assertEqual(len(client.invoke(handle, bytes(12))), 2)  # still serving
+        client.close()
+
+    def test_no_device_is_reported_to_the_client(self):
+        os.environ["FAKE_NO_TPU"] = "1"
+        client = self.serve.Client()
+        with self.assertRaisesRegex(self.serve.Unavailable, "cannot be opened"):
+            client.open(self.tmp / "model.tflite")
+        client.close()
+
+    def test_no_runtime_means_unavailable(self):
+        os.environ["KILIX_CORAL_SERVE"] = str(self.tmp / "missing")
+        with self.assertRaises(self.serve.Unavailable):
+            self.serve.Client(wait=0.5)
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
+class YoloxTests(unittest.TestCase):
+    def test_letterbox_matches_bilinear_reference(self):
+        d = yolox()
+        rng = np.random.default_rng(1)
+        image = rng.integers(0, 256, (36, 64, 3), np.uint8)
+        canvas, ratio = d.Letterbox(32, 32)(image)
+        self.assertEqual(ratio, 0.5)
+        self.assertTrue((canvas[18:] == 114).all())
+        # cv2.INTER_LINEAR at exactly half size averages each 2x2 block.
+        blocks = image.reshape(18, 2, 32, 2, 3).astype(float).mean((1, 3))
+        self.assertLessEqual(np.abs(canvas[:18].astype(float) - blocks).max(), 0.5 + 1e-6)
+        same, _ = d.Letterbox(36, 64)(np.dstack([image, np.zeros((36, 64), np.uint8)]))
+        self.assertTrue((same == image).all())  # BGRA in, alpha dropped, no resampling
+
+    def test_decoding_logits_and_probabilities_agree(self):
+        d = yolox()
+        rng = np.random.default_rng(2)
+        heads = {}
+        for stride, n in ((8, 8), (16, 4), (32, 2)):
+            heads[f"reg_s{stride}"] = rng.normal(0, 0.5, (4, n, n)).astype(np.float32)
+            heads[f"obj_s{stride}"] = rng.normal(-3, 2, (1, n, n)).astype(np.float32)
+            heads[f"cls_s{stride}"] = rng.normal(0, 2, (2, n, n)).astype(np.float32)
+        logits = d.Decoder(["a", "b"], (64, 64))(heads, 1.0, (64, 64, 3), 0.05)
+        probs = {k: (d.sigmoid(v) if not k.startswith("reg") else v) for k, v in heads.items()}
+        same = d.Decoder(["a", "b"], (64, 64), probabilities=True)(probs, 1.0, (64, 64, 3), 0.05)
+        self.assertTrue(logits)
+        self.assertEqual(len(logits), len(same))
+        for x, y in zip(logits, same):
+            self.assertEqual(x[0], y[0])
+            self.assertTrue(np.allclose(x[1:], y[1:], atol=1e-4))
+
+    def test_converter_output_names_map_to_heads(self):
+        d = yolox()
+        order = ["reg_s8", "obj_s8", "cls_s8"]
+        self.assertEqual(d.head_name("PartitionedCall:2", order), "cls_s8")
+        self.assertEqual(d.head_name("obj_s8", order), "obj_s8")
+        self.assertEqual(d.head_name("StatefulPartitionedCall:9", order), "StatefulPartitionedCall:9")
+
+    def test_uses_the_edge_tpu_only_for_a_usable_build(self):
+        d = yolox()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self.assertIn("coral.json", d.coral_usable(tmp))
+            (tmp / "coral.json").write_text(json.dumps({"usable": False, "reason": "AP50 0.70 vs 0.90"}))
+            (tmp / "model_edgetpu.tflite").write_bytes(b"x")
+            self.assertIn("AP50 0.70", d.coral_usable(tmp))
+            (tmp / "coral.json").write_text(json.dumps({"usable": True}))
+            self.assertIsNone(d.coral_usable(tmp))
+            (tmp / "model_edgetpu.tflite").unlink()
+            self.assertIn("missing", d.coral_usable(tmp))
+
+    def test_falls_back_to_the_cpu_when_the_tpu_fails_mid_run(self):
+        d = yolox()
+
+        class Broken:
+            where, names = "edge tpu", ["a"]
+
+            def detect(self, bgr, floor):
+                raise RuntimeError("usb unplugged")
+
+        class Cpu:
+            where, names = "cpu", ["a"]
+
+            def __init__(self, directory, threads):
+                pass
+
+            def detect(self, bgr, floor):
+                return [(0, 0.9, 1, 2, 3, 4)]
+
+        said = []
+        detector = d.Detector.__new__(d.Detector)
+        detector.dir, detector.threads, detector.say, detector.model = "m", 1, said.append, Broken()
+        original, d.Model = d.Model, Cpu
+        try:
+            self.assertEqual(detector.detect(None, 0.5), [(0, 0.9, 1, 2, 3, 4)])
+            self.assertEqual(detector.model.where, "cpu")
+        finally:
+            d.Model = original
+        self.assertIn("usb unplugged", said[0])
 
 
 if __name__ == "__main__":

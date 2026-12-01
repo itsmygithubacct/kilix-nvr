@@ -136,3 +136,7 @@ self-tested before it replaces anything. The adapter answers on the same
 detector pipe as the CPU detector. If the Coral is missing or busy it says so
 on stderr and runs the CPU build of the same model; `KILIX_CORAL=off` forces
 that. `kilix-coral-install --uninstall` removes the runtime and the drop-in.
+
+The runtime also holds `serve`, which owns the Coral and shares it with
+custom detectors trained for the Edge TPU (docs/custom-detectors.md, "On a
+USB Coral"); `serve --status` says what it has loaded.

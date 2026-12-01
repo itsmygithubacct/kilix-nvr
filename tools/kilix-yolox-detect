@@ -11,6 +11,11 @@ model was exported at.  The pipe contract is docs/custom-detectors.md's:
 BGRA frames in, 20 rows of six little-endian float32 (class, score, ymin,
 xmin, ymax, xmax) out, boxes normalised to the frame.  Needs numpy and
 onnxruntime only, so it runs on a recorder with no GPU and no OpenCV.
+
+When DIR also holds model_edgetpu.tflite and a coral.json that calls it
+usable (kilix-coral-export), and the Coral runtime is installed, it runs
+on the USB Coral through kilix-coral-serve and needs no onnxruntime until
+the Coral fails; --backend cpu|coral|auto chooses (default auto).
 """
 import argparse
 import json
@@ -94,67 +99,255 @@ def read_png(path):
     return image[:, :, 2::-1][:, :, :3].copy() if channels >= 3 else image
 
 
-def resize(image, h, w):
-    """Bilinear resize, enough to match training's letterbox closely."""
-    ys = (np.arange(h) + 0.5) * image.shape[0] / h - 0.5
-    xs = (np.arange(w) + 0.5) * image.shape[1] / w - 0.5
-    y0 = np.clip(np.floor(ys).astype(int), 0, image.shape[0] - 1)
-    x0 = np.clip(np.floor(xs).astype(int), 0, image.shape[1] - 1)
-    y1, x1 = np.minimum(y0 + 1, image.shape[0] - 1), np.minimum(x0 + 1, image.shape[1] - 1)
-    fy = np.clip(ys - y0, 0, 1)[:, None, None]
-    fx = np.clip(xs - x0, 0, 1)[None, :, None]
-    img = image.astype(np.float32)
-    top = img[y0][:, x0] * (1 - fx) + img[y0][:, x1] * fx
-    bottom = img[y1][:, x0] * (1 - fx) + img[y1][:, x1] * fx
-    return top * (1 - fy) + bottom * fy
+class Letterbox:
+    """BGR frame -> (uint8 HxWx3 canvas, ratio): scaled to fit, top-left,
+    the rest filled with 114, as training letterboxes.  Bilinear without
+    antialiasing (cv2.INTER_LINEAR's sampling), with the sampling positions
+    worked out once per frame size rather than per frame."""
+
+    def __init__(self, h, w):
+        self.h, self.w = h, w
+        self.plans = {}
+
+    def plan(self, src_h, src_w):
+        ratio = min(self.h / src_h, self.w / src_w)
+        h, w = max(1, int(src_h * ratio)), max(1, int(src_w * ratio))
+
+        def axis(n, src):
+            pos = (np.arange(n, dtype=np.float32) + 0.5) * src / n - 0.5
+            lo = np.clip(np.floor(pos).astype(np.intp), 0, src - 1)
+            hi = np.minimum(lo + 1, src - 1)
+            return lo, hi, np.clip(pos - lo, 0, 1).astype(np.float32)
+
+        return ratio, h, w, axis(h, src_h), axis(w, src_w)
+
+    def __call__(self, bgr):
+        key = bgr.shape[:2]
+        plan = self.plans.get(key)
+        if plan is None:
+            plan = self.plans[key] = self.plan(*key)
+        ratio, h, w, (y0, y1, fy), (x0, x1, fx) = plan
+        canvas = np.full((self.h, self.w, 3), 114, np.uint8)
+        if (h, w) == key:
+            canvas[:h, :w] = bgr[:, :, :3]
+            return canvas, ratio
+        fy, fx = fy[:, None, None], fx[None, :, None]
+        top, bottom = bgr[y0, :, :3].astype(np.float32), bgr[y1, :, :3].astype(np.float32)
+        rows = top + (bottom - top) * fy
+        left, right = rows[:, x0], rows[:, x1]
+        canvas[:h, :w] = np.rint(left + (right - left) * fx).astype(np.uint8)
+        return canvas, ratio
+
+
+class Decoder:
+    """The raw heads -> [(class, score, x1, y1, x2, y2)] in frame pixels.
+    Grids are built once.  `probabilities` says obj/cls already went
+    through the sigmoid (the Edge TPU model)."""
+
+    def __init__(self, names, size, probabilities=False):
+        self.classes = len(names)
+        self.probabilities = probabilities
+        h, w = size
+        grids, strides = [], []
+        for stride in STRIDES:
+            gy, gx = np.meshgrid(np.arange(h // stride), np.arange(w // stride), indexing="ij")
+            grids.append(np.stack([gx.ravel(), gy.ravel()], 1).astype(np.float32))
+            strides.append(np.full((gx.size, 1), stride, np.float32))
+        self.grid, self.stride = np.concatenate(grids), np.concatenate(strides)
+
+    def __call__(self, heads, ratio, shape, floor):
+        """`heads` maps reg_sN / obj_sN / cls_sN to (C, H, W) arrays."""
+        reg = np.concatenate([heads[f"reg_s{s}"].reshape(4, -1).T for s in STRIDES])
+        obj = np.concatenate([heads[f"obj_s{s}"].reshape(1, -1).T for s in STRIDES])
+        cls = np.concatenate([heads[f"cls_s{s}"][:self.classes].reshape(self.classes, -1).T
+                              for s in STRIDES])
+        if not self.probabilities:
+            obj, cls = sigmoid(obj), sigmoid(cls)
+        prob = obj * cls
+        ids = prob.argmax(1)
+        scores = prob[np.arange(len(prob)), ids]
+        keep = scores >= floor
+        if not keep.any():
+            return []
+        reg, ids, scores = reg[keep], ids[keep], scores[keep]
+        grid, stride = self.grid[keep], self.stride[keep]
+        centre = (reg[:, :2] + grid) * stride
+        half = np.exp(np.minimum(reg[:, 2:], 10.0)) * stride / 2
+        boxes = np.concatenate([centre - half, centre + half], 1) / ratio
+        found = []
+        for c in np.unique(ids):  # per class, so neighbours of different classes both survive
+            mask = ids == c
+            b, s = boxes[mask], scores[mask]
+            for k in nms(b, s):
+                x1, y1, x2, y2 = b[k]
+                found.append((int(c), float(s[k]), max(0.0, float(x1)), max(0.0, float(y1)),
+                              min(float(shape[1]), float(x2)), min(float(shape[0]), float(y2))))
+        found.sort(key=lambda row: -row[1])
+        return found[:SLOTS]
+
+
+def head_name(name, order):
+    """A TFLite output's head name: its own, or, from TensorFlow's
+    converter, PartitionedCall:N for the Nth of the manifest's outputs."""
+    tail = name.rsplit(":", 1)
+    if name not in order and len(tail) == 2 and tail[1].isdigit() and int(tail[1]) < len(order):
+        return order[int(tail[1])]
+    return name
+
+
+def output_order(directory):
+    try:
+        return json.loads((Path(directory) / "manifest.json").read_text())["output_names"]
+    except (OSError, ValueError, KeyError):
+        return [f"{k}_s{s}" for s in STRIDES for k in ("reg", "obj", "cls")]
+
+
+def input_size(directory):
+    try:
+        shape = json.loads((Path(directory) / "manifest.json").read_text())["input_shape"]
+        return int(shape[2]), int(shape[3])
+    except (OSError, ValueError, KeyError, IndexError):
+        return 384, 640
 
 
 class Model:
+    """model.onnx on the CPU (onnxruntime)."""
+    where = "cpu"
+
     def __init__(self, directory, threads):
         import onnxruntime as ort
         self.dir = Path(directory)
         self.names = labels(self.dir)
-        try:
-            shape = json.loads((self.dir / "manifest.json").read_text())["input_shape"]
-            self.h, self.w = int(shape[2]), int(shape[3])
-        except (OSError, ValueError, KeyError, IndexError):
-            self.h, self.w = 384, 640
+        self.h, self.w = input_size(self.dir)
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
         self.session = ort.InferenceSession(str(self.dir / "model.onnx"), sess_options=options,
                                             providers=["CPUExecutionProvider"])
         self.input = self.session.get_inputs()[0].name
+        self.output_names = [o.name for o in self.session.get_outputs()]
+        self.letterbox = Letterbox(self.h, self.w)
+        self.decoder = Decoder(self.names, (self.h, self.w))
 
     def detect(self, bgr, floor):
         """[(class, score, x1, y1, x2, y2)] in the frame's pixels."""
-        ratio = min(self.h / bgr.shape[0], self.w / bgr.shape[1])
-        h, w = max(1, int(bgr.shape[0] * ratio)), max(1, int(bgr.shape[1] * ratio))
-        canvas = np.full((self.h, self.w, 3), 114.0, np.float32)
-        canvas[:h, :w] = resize(bgr, h, w)
-        outputs = self.session.run(None, {self.input: canvas.transpose(2, 0, 1)[None]})
-        boxes, scores, ids = [], [], []
-        classes = len(self.names)
-        for i, stride in enumerate(STRIDES):
-            reg, obj, cls = outputs[3 * i:3 * i + 3]
-            gh, gw = reg.shape[2:]
-            gy, gx = np.meshgrid(np.arange(gh), np.arange(gw), indexing="ij")
-            cx, cy = (reg[0, 0] + gx) * stride, (reg[0, 1] + gy) * stride
-            bw, bh = np.exp(reg[0, 2]) * stride, np.exp(reg[0, 3]) * stride
-            prob = sigmoid(obj[0, 0])[None] * sigmoid(cls[0, :classes])
-            boxes.append(np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], -1).reshape(-1, 4))
-            scores.append(prob.max(0).reshape(-1))
-            ids.append(prob.argmax(0).reshape(-1))
-        boxes, scores, ids = np.concatenate(boxes) / ratio, np.concatenate(scores), np.concatenate(ids)
-        found = []
-        for c in range(classes):  # per class, so neighbours of different classes both survive
-            mask = (ids == c) & (scores >= floor)
-            b, s = boxes[mask], scores[mask]
-            for k in nms(b, s):
-                x1, y1, x2, y2 = b[k]
-                found.append((c, float(s[k]), max(0.0, float(x1)), max(0.0, float(y1)),
-                              min(float(bgr.shape[1]), float(x2)), min(float(bgr.shape[0]), float(y2))))
-        found.sort(key=lambda row: -row[1])
-        return found[:SLOTS]
+        canvas, ratio = self.letterbox(bgr)
+        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], np.float32)
+        outputs = self.session.run(None, {self.input: tensor})
+        heads = {name: value[0] for name, value in zip(self.output_names, outputs)}
+        return self.decoder(heads, ratio, bgr.shape, floor)
+
+
+def coral_client_module():
+    """Client from kilix-coral-serve: beside this file in a checkout or
+    libexec, else in the Coral runtime (kilix-coral-install)."""
+    import importlib.machinery
+    import importlib.util
+    runtime = Path(os.environ.get("KILIX_CORAL_HOME")
+                   or Path.home() / ".local/gpu_terminal/runtimes/coral-detector")
+    here = Path(__file__).resolve().parent
+    for path in (runtime / "serve.py", here / "kilix-coral-serve",
+                 here.parent / "libexec" / "kilix-nvr" / "kilix-coral-serve"):
+        if path.is_file():
+            loader = importlib.machinery.SourceFileLoader("kilix_coral_serve", str(path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+            return module
+    return None
+
+
+class CoralModel:
+    """model_edgetpu.tflite on the shared Edge TPU (kilix-coral-serve)."""
+    where = "edge tpu"
+
+    def __init__(self, directory):
+        self.dir = Path(directory)
+        self.names = labels(self.dir)
+        self.h, self.w = input_size(self.dir)
+        serve = coral_client_module()
+        if serve is None:
+            raise RuntimeError("the Coral runtime is not installed (kilix-coral-install)")
+        self.unavailable = serve.Unavailable
+        try:
+            self.client = serve.Client()
+            info = self.client.open(self.dir / "model_edgetpu.tflite")
+        except serve.Unavailable as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.handle = info["handle"]
+        spec = info["inputs"][0]
+        if spec["dtype"] != "uint8" or spec["shape"] != [1, self.h, self.w, 3]:
+            raise RuntimeError(f"model_edgetpu.tflite takes {spec['shape']} {spec['dtype']}")
+        if abs(spec["scale"] - 1.0) > 1e-6 or spec["zero"] != 0:
+            raise RuntimeError("model_edgetpu.tflite's input is not raw 0..255")
+        order = output_order(self.dir)
+        self.outputs = [(head_name(o["name"], order), o["shape"], np.dtype(o["dtype"]),
+                         o["scale"], o["zero"]) for o in info["outputs"]]
+        self.letterbox = Letterbox(self.h, self.w)
+        self.decoder = Decoder(self.names, (self.h, self.w), probabilities=True)
+
+    def detect(self, bgr, floor):
+        canvas, ratio = self.letterbox(bgr)
+        try:
+            blobs = self.client.invoke(self.handle, canvas.tobytes())
+        except self.unavailable as exc:
+            raise RuntimeError(str(exc)) from exc
+        heads = {}
+        for (name, shape, dtype, scale, zero), blob in zip(self.outputs, blobs):
+            value = np.frombuffer(blob, dtype).reshape(shape)[0].astype(np.float32)
+            if scale:
+                value = (value - zero) * scale
+            heads[name] = value.transpose(2, 0, 1)
+        return self.decoder(heads, ratio, bgr.shape, floor)
+
+
+def coral_usable(directory):
+    """Why not, or None when model_edgetpu.tflite may be used."""
+    directory = Path(directory)
+    try:
+        info = json.loads((directory / "coral.json").read_text())
+    except (OSError, ValueError):
+        return "no Edge TPU build (coral.json)"
+    if not (directory / "model_edgetpu.tflite").is_file():
+        return "model_edgetpu.tflite is missing"
+    if not info.get("usable"):
+        return "its Edge TPU build was not good enough: " + str(info.get("reason", ""))
+    return None
+
+
+class Detector:
+    """The Edge TPU when it can, else the CPU; a Coral that fails mid-run
+    hands over to the CPU instead of stopping the detector."""
+
+    def __init__(self, directory, threads, backend="auto", say=None):
+        self.dir, self.threads = directory, threads
+        self.say = say or (lambda text: print(text, file=sys.stderr, flush=True))
+        self.model = None
+        if backend in ("auto", "coral"):
+            why = coral_usable(directory)
+            if why is None:
+                try:
+                    self.model = CoralModel(directory)
+                except RuntimeError as exc:
+                    why = str(exc)
+            if self.model is None:
+                if backend == "coral":
+                    raise SystemExit(f"kilix-yolox-detect: no Edge TPU: {why}")
+                self.say(f"kilix-yolox-detect: cpu ({why})")
+        if self.model is None:
+            self.model = Model(directory, threads)
+        else:
+            self.say("kilix-yolox-detect: edge tpu")
+        self.names = self.model.names
+
+    def detect(self, bgr, floor):
+        try:
+            return self.model.detect(bgr, floor)
+        except RuntimeError as exc:
+            if self.model.where == "cpu":
+                raise
+            self.say(f"kilix-yolox-detect: the Edge TPU failed ({exc}); using the cpu")
+            self.model = Model(self.dir, self.threads)
+            return self.model.detect(bgr, floor)
 
 
 def labels(directory):
@@ -186,13 +379,16 @@ def main():
     parser.add_argument("--image")
     parser.add_argument("--floor", type=float, default=0.25)
     parser.add_argument("--threads", type=int, default=int(os.environ.get("KILIX_YOLOX_THREADS", "2")))
+    parser.add_argument("--backend", choices=("auto", "coral", "cpu"),
+                        default=os.environ.get("KILIX_YOLOX_BACKEND", "auto"),
+                        help="auto: the Edge TPU when the model has a usable build and a Coral is free")
     args = parser.parse_args()
     if not args.model:
         sys.exit("kilix-yolox-detect: --model DIR is required")
     if args.labels:
         print("\n".join(labels(args.model)))
         return
-    model = Model(args.model, args.threads)
+    model = Detector(args.model, args.threads, args.backend)
     if args.image:
         rows = [[c, s, x1, y1, x2 - x1, y2 - y1]
                 for c, s, x1, y1, x2, y2 in model.detect(read_image(args.image), args.floor)]
@@ -207,7 +403,7 @@ def main():
         frame = stdin.read(size)
         if len(frame) < size:
             return
-        bgr = np.frombuffer(frame, np.uint8).reshape(h, w, 4)[:, :, :3]
+        bgr = np.frombuffer(frame, np.uint8).reshape(h, w, 4)
         out = np.zeros((SLOTS, 6), "<f4")
         for row, (c, s, x1, y1, x2, y2) in enumerate(model.detect(bgr, args.floor)):
             out[row] = (c, s, y1 / h, x1 / w, y2 / h, x2 / w)

@@ -46,6 +46,8 @@ NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
 CLASS = re.compile(r"[^\s,]{1,40}")
 VALIDATION_SHARE = 0.2
 JOB_KINDS = ("train", "evaluate", "export", "review")
+# What kilix-coral-export adds to a model that the recorder needs.
+CORAL_FILES = ("model_edgetpu.tflite", "coral.json")
 
 
 class Problem(Exception):
@@ -95,6 +97,11 @@ DEFAULT_SETTINGS = {
     # Run where the recorder is after restarting it, e.g. to restart a
     # camera wall so it reads the recorder afresh.
     "after_restart": "",
+    # Build an Edge TPU copy after each export (tools/kilix-coral-export,
+    # split on spaces, given MODEL_DIR DATASET_DIR), e.g. "PYTHON
+    # kilix-coral-export --compiler PATH".  Empty: CPU only.  The recorder
+    # uses it only when coral.json says it scored close to model.onnx.
+    "coral_export": "",
 }
 
 
@@ -862,7 +869,7 @@ class Project:
         try:
             package = staging / detector
             package.mkdir()
-            for name in ("model.onnx", "labels.txt", "manifest.json", "selection.json"):
+            for name in ("model.onnx", "labels.txt", "manifest.json", "selection.json") + CORAL_FILES:
                 if (source / name).is_file():
                     shutil.copyfile(source / name, package / name)
             if not (package / "labels.txt").is_file():
@@ -1291,7 +1298,28 @@ class Job:
                 (model_dir / "evaluation.json").write_bytes(kept)
         if code != 0:
             raise Problem(f"{self.kind} exited with status {code}; see {self.dir / 'log.txt'}")
+        if self.kind == "export":
+            self.coral(model_dir, dataset_dir)
         make_private(model_dir)
+
+    def coral(self, model_dir, dataset_dir):
+        """The Edge TPU build, when coral_export is set.  A failure leaves
+        the model CPU-only rather than failing the export."""
+        for name in CORAL_FILES + ("model_int8.tflite",):
+            (model_dir / name).unlink(missing_ok=True)
+        words = shlex.split(self.settings.get("coral_export") or "")
+        if not words:
+            return
+        argv = words + [str(model_dir), str(dataset_dir)]
+        self.log("$ " + shlex.join(argv))
+        done = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        for line in (done.stdout + done.stderr).splitlines():
+            if line.startswith(("progress", "rewrite", "layout", "edge tpu", "{", "kilix-coral-export")):
+                self.log(line)
+        if done.returncode != 0:
+            self.log("Edge TPU build failed; the model stays CPU-only")
+            for name in CORAL_FILES + ("model_int8.tflite",):
+                (model_dir / name).unlink(missing_ok=True)
 
     def sync(self, argv):
         self.log("$ " + shlex.join(argv))

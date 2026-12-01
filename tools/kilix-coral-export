@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Build an Edge TPU (USB Coral) copy of a model exported by kilix-train-yolox.
+
+    kilix-coral-export MODEL_DIR DATASET_DIR [--compiler PATH] [--calibration N]
+
+MODEL_DIR holds model.onnx and manifest.json (kilix-train-yolox export);
+DATASET_DIR is a frozen dataset (images/, manifest.jsonl, annotations/).
+Writes, beside model.onnx:
+
+    model_int8.tflite     full-integer model (uint8 in and out), any CPU
+    model_edgetpu.tflite  the same, compiled for the Edge TPU
+    coral.json            what was built and how it scored against model.onnx
+
+Three changes make the model run whole on the Edge TPU and survive 8 bits:
+
+* YOLOX's Focus stem (four strided slices and a concat, which the Edge TPU
+  cannot run and which would leave the whole network on the CPU) becomes
+  the identical 6x6 stride-2 convolution.
+* The objectness and class heads end in a sigmoid, so they leave the model
+  as probabilities with a fixed 0..1 range instead of logits whose range
+  calibration has to guess (a head that saw no large objects would clip
+  every positive logit to 0).
+* Quantisation is TensorFlow's converter's, not onnx2tf's own writer,
+  which loses two to four times as much on these heads.
+* Calibration uses the dataset's own training frames, letterboxed the way
+  kilix-yolox-detect feeds the model.
+
+Then the validation frames are run through model.onnx and model_int8.tflite
+and both are scored (COCO AP50, pycocotools); coral.json keeps both numbers
+and `usable` says whether the int8 model lost no more than --max-drop.
+kilix-yolox-detect only uses the Edge TPU model when it is usable.
+
+Needs: numpy, onnx, onnxruntime, onnx2tf, tensorflow, pycocotools, Pillow,
+and edgetpu_compiler (google-coral/edgetpu, compiler/x86_64), found as
+--compiler, $KILIX_EDGETPU_COMPILER, or on PATH.
+"""
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def detector_module():
+    """kilix-yolox-detect, for its letterbox and decoding: the numbers here
+    are the numbers the recorder will see."""
+    for path in (HERE / "kilix-yolox-detect", HERE.parent / "libexec" / "kilix-nvr" / "kilix-yolox-detect"):
+        if path.is_file():
+            loader = importlib.machinery.SourceFileLoader("kilix_yolox_detect", str(path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            module = importlib.util.module_from_spec(spec)
+            loader.exec_module(module)
+            return module
+    sys.exit("kilix-coral-export: kilix-yolox-detect is not beside it")
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+# ------------------------------------------------------------------ graph
+
+def rewrite(source, target):
+    """model.onnx -> an Edge TPU friendly model.onnx; see the module doc."""
+    import onnx
+    from onnx import helper, numpy_helper
+
+    model = onnx.load(str(source))
+    graph = model.graph
+    constants = {n.output[0]: numpy_helper.to_array(n.attribute[0].t)
+                 for n in graph.node if n.op_type == "Constant"}
+    initial = {i.name: i for i in graph.initializer}
+    producer = {o: n for n in graph.node for o in n.output}
+    image = graph.input[0].name
+
+    def phase(name):
+        """(row, col) offset of a stride-2 slice chain back to the image."""
+        offset = {2: 0, 3: 0}
+        while name != image:
+            node = producer.get(name)
+            if node is None or node.op_type != "Slice":
+                return None
+            start, _, axis, step = (int(constants[i].reshape(-1)[0]) for i in node.input[1:5])
+            if step != 2 or axis not in offset:
+                return None
+            offset[axis] = start
+            name = node.input[0]
+        return offset[2], offset[3]
+
+    focus = None
+    for node in graph.node:
+        if node.op_type == "Concat" and len(node.input) == 4:
+            phases = [phase(i) for i in node.input]
+            if None not in phases and sorted(phases) == [(0, 0), (0, 1), (1, 0), (1, 1)]:
+                focus = (node, phases)
+                break
+    if focus is not None:
+        concat, phases = focus
+        conv = next(n for n in graph.node if n.op_type == "Conv" and concat.output[0] in n.input)
+        attributes = {a.name: helper.get_attribute_value(a) for a in conv.attribute}
+        if attributes.get("strides", [1, 1]) != [1, 1] or attributes.get("group", 1) != 1:
+            sys.exit("kilix-coral-export: unexpected Focus convolution")
+        weight = numpy_helper.to_array(initial[conv.input[1]])
+        out, channels4, kh, kw = weight.shape
+        channels = channels4 // 4
+        pad = attributes.get("pads", [kh // 2] * 4)
+        wide = np.zeros((out, channels, 2 * kh, 2 * kw), weight.dtype)
+        for q, (oy, ox) in enumerate(phases):
+            wide[:, :, oy::2, ox::2] = weight[:, q * channels:(q + 1) * channels]
+        name = conv.input[1] + "_focus"
+        graph.initializer.append(numpy_helper.from_array(wide, name))
+        conv.input[0], conv.input[1] = image, name
+        del conv.attribute[:]
+        conv.attribute.extend([
+            helper.make_attribute("kernel_shape", [2 * kh, 2 * kw]),
+            helper.make_attribute("strides", [2, 2]),
+            # Slice row a, tap dy reads image row 2(a + dy - p) + oy.
+            helper.make_attribute("pads", [2 * p for p in pad]),
+            helper.make_attribute("dilations", [1, 1]),
+            helper.make_attribute("group", 1)])
+    # Probabilities out, not logits.
+    for output in graph.output:
+        if re.match(r"(obj|cls)_s\d+$", output.name):
+            logits = output.name + "_logits"
+            for node in graph.node:
+                node.output[:] = [logits if o == output.name else o for o in node.output]
+                node.input[:] = [logits if i == output.name else i for i in node.input]
+            graph.node.append(helper.make_node("Sigmoid", [logits], [output.name],
+                                               name=output.name + "_sigmoid"))
+    # Heads leave channel-last, the layout TensorFlow works in, so the
+    # converter has no reason to transpose them back.
+    for output in graph.output:
+        inner = output.name + "_nchw"
+        for node in graph.node:
+            node.output[:] = [inner if o == output.name else o for o in node.output]
+            node.input[:] = [inner if i == output.name else i for i in node.input]
+        graph.node.append(helper.make_node("Transpose", [inner], [output.name], perm=[0, 2, 3, 1],
+                                           name=output.name + "_nhwc"))
+        dims = [d.dim_value for d in output.type.tensor_type.shape.dim]
+        output.type.tensor_type.shape.ClearField("dim")
+        for value in (dims[0], dims[2], dims[3], dims[1]):
+            output.type.tensor_type.shape.dim.add().dim_value = value
+    # Drop what no output needs (the Focus slices).
+    live = {o.name for o in graph.output}
+    keep = []
+    for node in reversed(graph.node):
+        if any(o in live for o in node.output):
+            keep.append(node)
+            live.update(node.input)
+    del graph.node[:]
+    graph.node.extend(reversed(keep))
+    used = {i for n in graph.node for i in n.input}
+    kept = [i for i in graph.initializer if i.name in used]
+    del graph.initializer[:]
+    graph.initializer.extend(kept)
+    del graph.value_info[:]
+    onnx.checker.check_model(model)
+    onnx.save(model, str(target))
+    return focus is not None
+
+
+def parity(source, rewritten, shape):
+    """Largest difference between the two graphs on random input, after
+    taking the sigmoid of the original's obj/cls logits."""
+    import onnxruntime as ort
+    x = np.random.default_rng(0).uniform(0, 255, shape).astype(np.float32)
+    a_session, b_session = ort.InferenceSession(str(source)), ort.InferenceSession(str(rewritten))
+    a = dict(zip([o.name for o in a_session.get_outputs()], a_session.run(None, {"images": x})))
+    b = dict(zip([o.name for o in b_session.get_outputs()], b_session.run(None, {"images": x})))
+    worst = 0.0
+    for name, value in a.items():
+        if re.match(r"(obj|cls)_s\d+$", name):
+            value = 1.0 / (1.0 + np.exp(-value))
+        worst = max(worst, float(np.abs(value.transpose(0, 2, 3, 1) - b[name]).max()))
+    return worst
+
+
+# ------------------------------------------------------------ calibration
+
+def dataset_rows(dataset, split):
+    rows = [json.loads(l) for l in (dataset / "manifest.jsonl").read_text().splitlines() if l.strip()]
+    return [r for r in rows if r.get("split") == split]
+
+
+def calibration(dataset, detect, size, count):
+    rows = dataset_rows(dataset, "train")
+    if not rows:
+        sys.exit("kilix-coral-export: the dataset has no training frames to calibrate with")
+    picks = np.random.default_rng(0).choice(len(rows), min(count, len(rows)), replace=False)
+    letterbox = detect.Letterbox(*size)
+    frames = [letterbox(detect.read_image(dataset / rows[i]["file"]))[0] for i in sorted(picks)]
+    return np.stack(frames).astype(np.float32)
+
+
+def untranspose(source, target):
+    """TensorFlow's converter keeps a few channel concats in NCHW, wrapping
+    them in TRANSPOSEs the Edge TPU cannot run (and one unsupported op
+    sends everything after it to the CPU).  transpose(NHWC->NCHW) on every
+    input, concat on axis 1, transpose back is concat on axis 3: rewrite
+    those in the flatbuffer.  Returns how many were rewritten."""
+    import flatbuffers
+    from tensorflow.lite.python import schema_py_generated as schema
+
+    model = schema.ModelT.InitFromObj(schema.Model.GetRootAsModel(Path(source).read_bytes(), 0))
+    graph = model.subgraphs[0]
+    ops = schema.BuiltinOperator
+
+    def code(op):
+        c = model.operatorCodes[op.opcodeIndex]
+        return max(c.builtinCode, c.deprecatedBuiltinCode)
+
+    def perm(op):
+        data = model.buffers[graph.tensors[op.inputs[1]].buffer].data
+        return None if data is None else np.frombuffer(bytes(bytearray(data)), np.int32).tolist()
+
+    producer = {o: i for i, op in enumerate(graph.operators) for o in op.outputs}
+    consumers = {}
+    for i, op in enumerate(graph.operators):
+        for x in op.inputs:
+            consumers.setdefault(x, []).append(i)
+    drop, rewritten = set(), 0
+    for op in graph.operators:
+        if code(op) != ops.CONCATENATION or op.builtinOptions.axis not in (1, -3):
+            continue
+        sources = [producer.get(x) for x in op.inputs]
+        if any(p is None or code(graph.operators[p]) != ops.TRANSPOSE
+               or perm(graph.operators[p]) != [0, 3, 1, 2]
+               or len(consumers[graph.operators[p].outputs[0]]) != 1 for p in sources):
+            continue
+        after = consumers.get(op.outputs[0], [])
+        if len(after) != 1 or code(graph.operators[after[0]]) != ops.TRANSPOSE \
+                or perm(graph.operators[after[0]]) != [0, 2, 3, 1]:
+            continue
+        op.inputs = [graph.operators[p].inputs[0] for p in sources]
+        op.outputs = [graph.operators[after[0]].outputs[0]]
+        op.builtinOptions.axis = 3
+        drop.update(sources)
+        drop.add(after[0])
+        rewritten += 1
+    graph.operators = [op for i, op in enumerate(graph.operators) if i not in drop]
+    builder = flatbuffers.Builder(1 << 20)
+    builder.Finish(model.Pack(builder), file_identifier=b"TFL3")
+    Path(target).write_bytes(builder.Output())
+    return rewritten
+
+
+# ---------------------------------------------------------------- compile
+
+def find_compiler(given):
+    for candidate in (given, os.environ.get("KILIX_EDGETPU_COMPILER"), shutil.which("edgetpu_compiler")):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    sys.exit("kilix-coral-export: edgetpu_compiler not found (--compiler, KILIX_EDGETPU_COMPILER, PATH)")
+
+
+def compile_tpu(compiler, int8, out_dir):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    done = subprocess.run([compiler, "-s", "-o", str(out_dir), str(int8)],
+                          capture_output=True, text=True)
+    text = done.stdout + done.stderr
+    if done.returncode != 0:
+        sys.exit("kilix-coral-export: edgetpu_compiler failed:\n" + text[-2000:])
+    report = {"compiler": (re.search(r"Compiler version (\S+)", text) or [None, ""])[1]}
+    for key, pattern in (("subgraphs", r"Number of Edge TPU subgraphs: (\d+)"),
+                         ("operations", r"Total number of operations: (\d+)")):
+        m = re.search(pattern, text)
+        report[key] = int(m[1]) if m else None
+    for key, pattern in (("cached_mib", r"On-chip memory used for caching model parameters: ([\d.]+)(\w+)"),
+                         ("streamed_mib", r"Off-chip memory used for streaming uncached model parameters: ([\d.]+)(\w+)")):
+        m = re.search(pattern, text)
+        if m:
+            report[key] = round(float(m[1]) / (1024 if m[2].lower().startswith("k") else 1), 2)
+    off = [line.split()[0] for line in text.splitlines()
+           if re.search(r"\d+\s+.*(not supported|will run on CPU|Operation is otherwise)", line)]
+    report["cpu_operations"] = sorted(set(off))
+    compiled = out_dir / (int8.stem + "_edgetpu.tflite")
+    if not compiled.is_file():
+        sys.exit("kilix-coral-export: edgetpu_compiler wrote nothing:\n" + text[-2000:])
+    return compiled, report
+
+
+# ---------------------------------------------------------------- scoring
+
+def score(dataset, detect, runners, classes):
+    """COCO AP50 on the validation split for each runner (name -> model with
+    .detect(bgr, floor))."""
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+    import contextlib
+    import io
+
+    val_path = dataset / "annotations" / "instances_val.json"
+    val = json.loads(val_path.read_text())
+    if not val.get("annotations"):
+        return {name: None for name in runners}
+    with contextlib.redirect_stdout(io.StringIO()):
+        truth = COCO(str(val_path))
+    results = {}
+    for name, model in runners.items():
+        found = []
+        for image in val["images"]:
+            bgr = detect.read_image(dataset / "images" / image["file_name"])
+            for c, s, x1, y1, x2, y2 in model.detect(bgr, 0.01):
+                found.append({"image_id": image["id"], "category_id": int(c) + 1, "score": s,
+                              "bbox": [x1, y1, x2 - x1, y2 - y1]})
+        if not found:
+            results[name] = 0.0
+            continue
+        with contextlib.redirect_stdout(io.StringIO()):
+            guess = truth.loadRes(found)
+            ev = COCOeval(truth, guess, "bbox")
+            ev.evaluate()
+            ev.accumulate()
+            ev.summarize()
+        results[name] = float(ev.stats[1])
+    return results
+
+
+class Int8Runner:
+    """model_int8.tflite on this CPU, through kilix-yolox-detect's decoding."""
+
+    def __init__(self, detect, path, names, size, order):
+        import tensorflow as tf
+        # Without XNNPack, which refuses some of onnx2tf's quantised PADs.
+        self.interpreter = tf.lite.Interpreter(
+            model_path=str(path), num_threads=os.cpu_count(),
+            experimental_op_resolver_type=tf.lite.experimental.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
+        self.interpreter.allocate_tensors()
+        self.input = self.interpreter.get_input_details()[0]
+        self.outputs = self.interpreter.get_output_details()
+        self.lib = detect
+        self.decoder = detect.Decoder(names, size, probabilities=True)
+        self.letterbox = detect.Letterbox(*size)
+        self.order = order
+
+    def detect(self, bgr, floor):
+        canvas, ratio = self.letterbox(bgr)
+        self.interpreter.set_tensor(self.input["index"], canvas[None])
+        self.interpreter.invoke()
+        heads = {}
+        for o in self.outputs:
+            scale, zero = o["quantization"]
+            value = self.interpreter.get_tensor(o["index"])[0].astype(np.float32)
+            heads[self.lib.head_name(o["name"], self.order)] = ((value - zero) * scale if scale else value).transpose(2, 0, 1)
+        return self.decoder(heads, ratio, bgr.shape, floor)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("model")
+    parser.add_argument("dataset")
+    parser.add_argument("--compiler")
+    parser.add_argument("--calibration", type=int, default=200, help="training frames to calibrate with")
+    parser.add_argument("--max-drop", type=float, default=0.03, help="AP50 the int8 model may lose")
+    args = parser.parse_args()
+    model_dir, dataset = Path(args.model), Path(args.dataset)
+    compiler = find_compiler(args.compiler)
+    detect = detector_module()
+    manifest = json.loads((model_dir / "manifest.json").read_text())
+    shape = manifest["input_shape"]
+    size = (int(shape[2]), int(shape[3]))
+    names = detect.labels(model_dir)
+    say("progress 0.05 rewriting the graph")
+    with tempfile.TemporaryDirectory(prefix="kilix-coral-") as tmp:
+        tmp = Path(tmp)
+        rewritten = tmp / "model.onnx"
+        focus = rewrite(model_dir / "model.onnx", rewritten)
+        worst = parity(model_dir / "model.onnx", rewritten, shape)
+        say(f"rewrite: focus {'replaced' if focus else 'absent'}, max difference {worst:.2e}")
+        if worst > 1e-3:
+            sys.exit(f"kilix-coral-export: the rewritten graph differs from model.onnx by {worst}")
+        say("progress 0.15 calibrating")
+        np.save(tmp / "calibration.npy", calibration(dataset, detect, size, args.calibration))
+        say("progress 0.25 quantizing (onnx2tf)")
+        done = subprocess.run(
+            # TensorFlow's converter calibrates far better than onnx2tf's
+            # own flatbuffer writer (a third of the error on YOLOX heads).
+            [sys.executable, "-m", "onnx2tf", "-i", str(rewritten), "-o", str(tmp / "tf"),
+             "-tb", "tf_converter", "-oiqt", "-qt", "per-channel", "-iqd", "uint8", "-oqd", "uint8", "-n",
+             "-cind", "images", str(tmp / "calibration.npy"), "[[[[0,0,0]]]]", "[[[[1,1,1]]]]"],
+            capture_output=True, text=True)
+        converted = tmp / "tf" / "model_full_integer_quant.tflite"
+        if done.returncode != 0 or not converted.is_file():
+            sys.exit("kilix-coral-export: onnx2tf failed:\n" + (done.stdout + done.stderr)[-2000:])
+        int8 = tmp / "model_int8.tflite"
+        say(f"layout: {untranspose(converted, int8)} channel concats moved to NHWC")
+        say("progress 0.6 compiling for the Edge TPU")
+        compiled, report = compile_tpu(compiler, int8, tmp / "tpu")
+        say(f"edge tpu: {report}")
+        say("progress 0.7 scoring onnx and int8 on the validation frames")
+        reference = detect.Model(model_dir, os.cpu_count() or 2)
+        runner = Int8Runner(detect, int8, names, size, detect.output_order(model_dir))
+        scores = score(dataset, detect, {"onnx": reference, "int8": runner}, names)
+        drop = None if scores["onnx"] is None else scores["onnx"] - scores["int8"]
+        whole = report.get("subgraphs") == 1 and not report["cpu_operations"]
+        usable = whole and (drop is None or drop <= args.max_drop)
+        shutil.copyfile(int8, model_dir / "model_int8.tflite")
+        shutil.copyfile(compiled, model_dir / "model_edgetpu.tflite")
+    info = {
+        "usable": usable,
+        "reason": ("runs whole on the Edge TPU" if whole else "parts would run on the CPU")
+                  + ("" if drop is None else f"; int8 AP50 {scores['int8']:.3f} vs {scores['onnx']:.3f} for model.onnx"),
+        "ap50": scores, "max_drop": args.max_drop, "edgetpu": report,
+        "outputs": "probabilities",  # obj_*/cls_* already through the sigmoid
+        "input": {"dtype": "uint8", "layout": "NHWC BGR", "shape": [1, size[0], size[1], 3]},
+        "onnx_sha256": sha256(model_dir / "model.onnx"),
+        "edgetpu_sha256": sha256(model_dir / "model_edgetpu.tflite"),
+        "int8_sha256": sha256(model_dir / "model_int8.tflite"),
+        "dataset": dataset.name, "calibration_frames": args.calibration,
+    }
+    (model_dir / "coral.json").write_text(json.dumps(info, indent=2) + "\n")
+    say(json.dumps({k: info[k] for k in ("usable", "reason")}))
+    say("progress 1.0 done")
+
+
+if __name__ == "__main__":
+    main()

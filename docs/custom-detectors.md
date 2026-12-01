@@ -295,6 +295,55 @@ is replaced only once the new one is in place. `kilix-yolox-detect` needs
 only numpy and onnxruntime (it reads PNGs itself when Pillow is absent), so
 a recorder needs no GPU and no OpenCV. **Apply changes** starts it.
 
+### On a USB Coral
+
+With `coral_export` set in `training.json`, every export is followed by
+`kilix-coral-export MODEL_DIR DATASET_DIR`, which adds
+`model_edgetpu.tflite`, `model_int8.tflite` and `coral.json` to the model,
+and install ships the first and last.
+
+```json
+"coral_export": "/path/to/venv/bin/python /usr/local/libexec/kilix-nvr/kilix-coral-export --compiler /path/to/edgetpu_compiler"
+```
+
+That Python needs onnx, onnxruntime, onnx2tf, tensorflow, pycocotools and
+Pillow. `edgetpu_compiler` is the x86-64 build in google-coral/edgetpu
+(`compiler/x86_64`); Google's apt repository no longer serves it. The export:
+
+- replaces YOLOX's Focus stem (strided slices the Edge TPU cannot run) with
+  the identical 6×6 stride-2 convolution, and checks the two agree;
+- ends the objectness and class heads in a sigmoid, so 8 bits cover their
+  fixed 0..1 range instead of a guessed logit range;
+- calibrates on up to 200 of the dataset's training frames, letterboxed as
+  the detector does, with TensorFlow's converter;
+- rewrites the transposes that converter leaves around channel concats, so
+  that every operation maps to the Edge TPU in one subgraph;
+- scores model.onnx and the int8 model on the validation frames (COCO AP50).
+
+`coral.json` keeps those numbers and the compiler's report. `usable` is true
+only when the whole model runs on the Edge TPU and loses no more than 0.03
+AP50 (`--max-drop`).
+
+On the recorder, `kilix-yolox-detect --backend auto` (the default; also
+`KILIX_YOLOX_BACKEND`) uses the Edge TPU when the package has a usable
+build and the Coral runtime is installed, and says on stderr which it chose
+and why. If the Coral fails mid-run it carries on with model.onnx on the
+CPU. `--backend cpu` or `coral` forces a choice.
+
+A USB Coral can be opened by only one process, so `kilix-coral-serve` owns
+it and runs every model for every detector, one inference at a time, over
+a Unix socket only you can reach (`$XDG_RUNTIME_DIR/kilix-coral.sock`).
+`kilix-coral-install` puts it in the Coral runtime. The first detector to
+need it starts it, and it exits after ten idle minutes.
+`~/.local/gpu_terminal/runtimes/coral-detector/serve --status` shows the
+device state and loaded models.
+
+Each model gets 8 MiB of on-chip parameter cache. A YOLOX-s does not fit
+(about 1.9 MiB streams over USB each frame), and models running in turn
+evict each other. Measured on a recorder at 320×320: 24 ms a frame against
+35 ms on two CPU threads, and 0.6 ms of the detector's CPU time against
+70 ms.
+
 ## Open questions
 
 - Frigate rejects events for cameras it does not know; such findings are

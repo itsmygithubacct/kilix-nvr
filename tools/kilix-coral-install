@@ -13,6 +13,8 @@ PREFIX="${KILIX_CORAL_HOME:-$HOME/.local/gpu_terminal/runtimes/coral-detector}"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ADAPTER="${KILIX_CORAL_ADAPTER:-$SOURCE_DIR/kilix-coral-detect}"
 [ -f "$ADAPTER" ] || ADAPTER="$SOURCE_DIR/../libexec/kilix-nvr/kilix-coral-detect"
+SERVER="${KILIX_CORAL_SERVER:-$SOURCE_DIR/kilix-coral-serve}"
+[ -f "$SERVER" ] || SERVER="$SOURCE_DIR/../libexec/kilix-nvr/kilix-coral-serve"
 DROPIN="$HOME/.config/systemd/user/kilix-nvr.service.d/coral-detector.conf"
 UDEV_RULE=/etc/udev/rules.d/60-libedgetpu1-std.rules
 PYTHON_SERIES="3.12 3.11"
@@ -113,6 +115,7 @@ fetch() { # name series dir -> verified file path
 command -v curl >/dev/null || die "needs curl"
 command -v dpkg-deb >/dev/null || die "needs dpkg-deb"
 [ -f "$ADAPTER" ] || die "adapter not found next to this script: $ADAPTER"
+[ -f "$SERVER" ] || die "kilix-coral-serve not found next to this script: $SERVER"
 if ! compgen -G '/usr/lib/*/libusb-1.0.so.0' >/dev/null && ! compgen -G '/lib/*/libusb-1.0.so.0' >/dev/null; then
   log "libusb-1.0 is missing (Plebian-OS installs it by default), so only the CPU model will run: sudo apt install libusb-1.0-0"
 fi
@@ -137,11 +140,15 @@ for wheel in tflite_runtime.whl numpy.whl pillow.whl; do
   "$python" -I -m zipfile -e "$(fetch "$wheel" "$series" "$work/dl")" "$stage/pylib"
 done
 install -m 0644 "$ADAPTER" "$stage/detect.py"
-cat >"$stage/detect" <<EOF
+# serve.py owns the Edge TPU and shares it with every detector.
+install -m 0644 "$SERVER" "$stage/serve.py"
+for name in detect serve; do
+  cat >"$stage/$name" <<EOF
 #!/bin/sh
-exec "$python" -I "\$(dirname "\$(readlink -f "\$0")")/detect.py" "\$@"
+exec "$python" -I "\$(dirname "\$(readlink -f "\$0")")/$name.py" "\$@"
 EOF
-chmod 0755 "$stage/detect"
+  chmod 0755 "$stage/$name"
+done
 printf '%s\n' "$PINS" | awk -v s="$series" '$2==s || $2=="any"' >"$stage/PINS"
 
 # Self-test before replacing anything: one blank crop must produce one reply.

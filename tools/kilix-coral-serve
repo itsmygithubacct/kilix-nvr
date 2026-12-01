@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Share one USB Coral (Edge TPU) between every detector on this machine.
+
+An Edge TPU can be opened by one process at a time, and the recorder runs
+several: the object detector and one custom detector per camera.  This
+server opens the device once, loads each model it is asked for, and runs
+them one at a time for any number of clients over a Unix socket that only
+this user can reach.  kilix-coral-install installs it into the Coral
+runtime (it needs that runtime's tflite_runtime and libedgetpu);
+kilix-coral-detect and kilix-yolox-detect start it when it is not running,
+through Client below, and fall back to the CPU when it cannot open the
+device.  It exits after --idle seconds with no clients.
+
+Wire format: every message is a little-endian u32 length and that many
+bytes.  A request is a JSON header, then for "invoke" one message of input
+tensor bytes.  A reply is a JSON header ({"error": ...} on failure), then
+for "invoke" one message per output tensor.
+
+    {"op": "open", "model": PATH}  -> {"handle": N, "inputs": [...], "outputs": [...]}
+    {"op": "invoke", "handle": N} + input bytes -> {"ok": true} + outputs
+    {"op": "status"}               -> {"device": ..., "models": [...], "clients": N}
+
+Tensor descriptions are {"name", "shape", "dtype", "scale", "zero"}.
+"""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+LIMIT = 64 << 20  # no message is bigger than this
+
+
+def socket_path():
+    if os.environ.get("KILIX_CORAL_SOCKET"):
+        return Path(os.environ["KILIX_CORAL_SOCKET"])
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        return Path(runtime) / "kilix-coral.sock"
+    return Path(f"/tmp/kilix-coral-{os.getuid()}") / "sock"
+
+
+def send(stream, data):
+    stream.sendall(struct.pack("<I", len(data)) + data)
+
+
+def receive(stream):
+    head = read_exact(stream, 4)
+    if head is None:
+        return None
+    (length,) = struct.unpack("<I", head)
+    if length > LIMIT:
+        raise ValueError("message too large")
+    body = read_exact(stream, length)
+    if body is None:
+        raise ConnectionError("connection closed mid-message")
+    return body
+
+
+def read_exact(stream, n):
+    chunks, got = [], 0
+    while got < n:
+        chunk = stream.recv(min(n - got, 1 << 20))
+        if not chunk:
+            if got == 0:
+                return None
+            raise ConnectionError("connection closed mid-message")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+# ------------------------------------------------------------------ client
+
+class Unavailable(Exception):
+    """The Edge TPU cannot serve: no server, no device, or a broken model."""
+
+
+class Client:
+    """One connection to the server, started if need be.  Usable from any
+    Python with or without numpy: tensors go as bytes."""
+
+    def __init__(self, server=None, wait=15.0, start=True):
+        path = socket_path()
+        self.sock = None
+        deadline = time.monotonic() + wait
+        started = False
+        while True:
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.connect(str(path))
+                self.sock = sock
+                break
+            except OSError:
+                sock.close()
+                if start and not started:
+                    started = True
+                    if not start_server(server):
+                        raise Unavailable("no Coral server to start (install the Coral runtime)")
+                if time.monotonic() > deadline:
+                    raise Unavailable(f"the Coral server did not come up at {path}")
+                time.sleep(0.1)
+
+    def call(self, header, payload=None):
+        try:
+            send(self.sock, json.dumps(header).encode())
+            if payload is not None:
+                send(self.sock, payload)
+            reply = receive(self.sock)
+            if reply is None:
+                raise Unavailable("the Coral server closed the connection")
+            reply = json.loads(reply)
+            if "error" in reply:
+                raise Unavailable(reply["error"])
+            extra = [receive(self.sock) for _ in range(reply.get("count", 0))]
+            return reply, extra
+        except (OSError, ValueError) as exc:
+            raise Unavailable(f"the Coral server failed: {exc}") from exc
+
+    def open(self, model):
+        reply, _ = self.call({"op": "open", "model": str(Path(model).resolve())})
+        return reply
+
+    def invoke(self, handle, data):
+        _, outputs = self.call({"op": "invoke", "handle": handle}, data)
+        return outputs
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+
+def runtime_dir():
+    return Path(os.environ.get("KILIX_CORAL_HOME")
+                or Path.home() / ".local/gpu_terminal/runtimes/coral-detector")
+
+
+def start_server(server=None):
+    """Start the server detached (it outlives this client and serves the
+    next).  Returns False when there is none installed."""
+    command = server or os.environ.get("KILIX_CORAL_SERVE") or str(runtime_dir() / "serve")
+    if os.environ.get("KILIX_CORAL") == "off" or not os.access(command.split()[0], os.X_OK):
+        return False
+    # Through sh and '&', so the server is nobody's child to reap.
+    subprocess.run(["sh", "-c", '"$@" </dev/null >/dev/null 2>&1 &', "sh", *command.split()],
+                   start_new_session=True, check=False)
+    return True
+
+
+# ------------------------------------------------------------------ server
+
+class Server:
+    def __init__(self, root, idle, log):
+        self.root, self.idle, self.log = root, idle, log
+        self.lock = threading.Lock()  # one invoke at a time: one device
+        self.models = {}               # path -> (handle, interpreter, inputs, outputs)
+        self.by_handle = {}
+        self.clients = 0
+        self.last_seen = time.monotonic()
+        self.delegate = None
+        self.device_error = None
+
+    def device(self):
+        if self.delegate is None and self.device_error is None:
+            from tflite_runtime.interpreter import load_delegate
+            try:
+                self.delegate = load_delegate(str(self.root / "lib/libedgetpu.so.1"),
+                                              {"device": os.environ.get("KILIX_CORAL", "usb")})
+                self.log("edge tpu open")
+            except (ValueError, RuntimeError, OSError) as exc:
+                self.device_error = f"the Edge TPU cannot be opened: {exc}"
+                self.log(self.device_error)
+        if self.device_error:
+            raise Unavailable(self.device_error)
+        return self.delegate
+
+    def open(self, path):
+        path = str(Path(path).resolve())
+        with self.lock:
+            stamp = os.stat(path).st_mtime_ns
+            known = self.models.get(path)
+            if known and known[4] == stamp:
+                return known
+            from tflite_runtime.interpreter import Interpreter
+            interpreter = Interpreter(model_path=path, experimental_delegates=[self.device()])
+            interpreter.allocate_tensors()
+
+            def describe(d):
+                scale, zero = d.get("quantization", (0.0, 0))
+                return {"name": d["name"], "shape": [int(v) for v in d["shape"]],
+                        "dtype": d["dtype"].__name__, "scale": float(scale), "zero": int(zero),
+                        "index": int(d["index"])}
+
+            inputs = [describe(d) for d in interpreter.get_input_details()]
+            outputs = [describe(d) for d in interpreter.get_output_details()]
+            handle = known[0] if known else len(self.by_handle) + 1
+            entry = (handle, interpreter, inputs, outputs, stamp)
+            self.models[path] = entry
+            self.by_handle[handle] = entry
+            self.log(f"loaded {path} as {handle}")
+            return entry
+
+    def invoke(self, handle, data):
+        import numpy as np
+        entry = self.by_handle.get(handle)
+        if entry is None:
+            raise Unavailable("unknown model handle")
+        _, interpreter, inputs, outputs, _ = entry
+        spec = inputs[0]
+        array = np.frombuffer(data, dtype=spec["dtype"])
+        if array.size != int(np.prod(spec["shape"])):
+            raise Unavailable(f"input is {array.size} values, the model takes {spec['shape']}")
+        with self.lock:
+            interpreter.set_tensor(spec["index"], array.reshape(spec["shape"]))
+            interpreter.invoke()
+            return [interpreter.get_tensor(o["index"]).tobytes() for o in outputs]
+
+    def serve_client(self, conn):
+        with self.lock:
+            self.clients += 1
+        try:
+            while True:
+                message = receive(conn)
+                if message is None:
+                    return
+                header = json.loads(message)
+                try:
+                    if header.get("op") == "open":
+                        handle, _, inputs, outputs, _ = self.open(header["model"])
+                        send(conn, json.dumps({"handle": handle, "inputs": inputs,
+                                               "outputs": outputs}).encode())
+                    elif header.get("op") == "invoke":
+                        data = receive(conn)
+                        if data is None:
+                            return
+                        outputs = self.invoke(int(header["handle"]), data)
+                        send(conn, json.dumps({"ok": True, "count": len(outputs)}).encode())
+                        for blob in outputs:
+                            send(conn, blob)
+                    elif header.get("op") == "status":
+                        send(conn, json.dumps({
+                            "device": "open" if self.delegate else (self.device_error or "not opened"),
+                            "models": sorted(self.models), "clients": self.clients}).encode())
+                    else:
+                        send(conn, json.dumps({"error": "unknown op"}).encode())
+                except (Unavailable, OSError, ValueError, KeyError, RuntimeError) as exc:
+                    send(conn, json.dumps({"error": str(exc)}).encode())
+        except (OSError, ValueError, ConnectionError):
+            return
+        finally:
+            conn.close()
+            with self.lock:
+                self.clients -= 1
+                self.last_seen = time.monotonic()
+
+    def run(self, path):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # One server: whoever holds the lock serves; the rest leave.
+        lock = open(str(path) + ".lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            listener.bind(str(path))
+        finally:
+            os.umask(old)
+        listener.listen(16)
+        listener.settimeout(5.0)
+        self.log(f"serving on {path}")
+        try:
+            self.device()
+        except Unavailable:
+            pass  # clients hear why when they open a model
+        while True:
+            try:
+                conn, _ = listener.accept()
+            except socket.timeout:
+                with self.lock:
+                    quiet = self.clients == 0 and time.monotonic() - self.last_seen > self.idle
+                if quiet:
+                    self.log("idle; exiting")
+                    path.unlink(missing_ok=True)
+                    return 0
+                continue
+            conn.settimeout(None)
+            threading.Thread(target=self.serve_client, args=(conn,), daemon=True).start()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--idle", type=float, default=600.0,
+                        help="exit after this many seconds without a client")
+    parser.add_argument("--status", action="store_true", help="ask the running server how it is")
+    parser.add_argument("--log", help="append what happens to this file")
+    args = parser.parse_args()
+    if args.status:
+        try:
+            client = Client(wait=0, start=False)
+        except Unavailable as exc:
+            print(f"not running ({exc})")
+            return 1
+        reply, _ = client.call({"op": "status"})
+        print(json.dumps(reply, indent=2))
+        return 0
+    root = Path(__file__).resolve().parent
+    sys.path.insert(0, str(root / "pylib"))
+    stream = open(args.log, "a") if args.log else sys.stderr
+
+    def log(text):
+        print(f"{time.strftime('%F %T')} kilix-coral-serve: {text}", file=stream, flush=True)
+
+    return Server(root, args.idle, log).run(socket_path())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

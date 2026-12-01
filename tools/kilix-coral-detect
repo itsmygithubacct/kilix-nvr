@@ -6,6 +6,8 @@ answers each with a 20x6 little-endian float32 block: class, score,
 ymin, xmin, ymax, xmax, with boxes normalised to the crop and classes in
 the recorder's COCO-80 order.
 
+The Edge TPU is reached through kilix-coral-serve (serve.py beside this
+file), which owns the device so custom detectors can use it too.
 If the Edge TPU cannot be opened it says so on stderr and uses the CPU
 build of the same model, so the recorder keeps detecting instead of
 going blind. KILIX_CORAL=off forces the CPU model; any other value is
@@ -49,19 +51,66 @@ def label_map(path):
     return result
 
 
+class Shared:
+    """The Edge TPU model through kilix-coral-serve, which owns the device
+    so custom detectors can share it.  Quacks like the few Interpreter
+    methods main() uses."""
+
+    def __init__(self, root):
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("kilix_coral_serve", str(root / "serve.py"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        serve = importlib.util.module_from_spec(spec)
+        loader.exec_module(serve)
+        self.client = serve.Client(server=str(root / "serve"))
+        info = self.client.open(root / "edgetpu_model.tflite")
+        self.handle, self.input, self.outputs = info["handle"], info["inputs"][0], info["outputs"]
+        self.tensors = []
+
+    def allocate_tensors(self):
+        pass
+
+    def get_input_details(self):
+        return [{"index": 0, "shape": self.input["shape"]}]
+
+    def get_output_details(self):
+        return [{"index": i} for i in range(len(self.outputs))]
+
+    def set_tensor(self, _, value):
+        self.data = value.tobytes()
+
+    def invoke(self):
+        import numpy as np
+        blobs = self.client.invoke(self.handle, self.data)
+        self.tensors = [np.frombuffer(b, o["dtype"]).reshape(o["shape"])
+                        for b, o in zip(blobs, self.outputs)]
+
+    def get_tensor(self, index):
+        return self.tensors[index]
+
+
 def open_model(root, interpreter, load_delegate):
     device = os.environ.get("KILIX_CORAL", "usb")
     if device != "off":
-        try:
-            delegate = load_delegate(str(root / "lib/libedgetpu.so.1"),
-                                     {"device": device})
-            model = interpreter(model_path=str(root / "edgetpu_model.tflite"),
-                                experimental_delegates=[delegate])
-            print("coral: edge tpu", file=sys.stderr, flush=True)
-            return model
-        except (ValueError, RuntimeError, OSError) as error:
-            print(f"coral: unavailable ({error}); using the cpu model",
-                  file=sys.stderr, flush=True)
+        if (root / "serve.py").is_file():
+            try:
+                model = Shared(root)
+                print("coral: edge tpu (shared)", file=sys.stderr, flush=True)
+                return model
+            except Exception as error:  # the CPU model must still start
+                print(f"coral: shared edge tpu unavailable ({error})", file=sys.stderr, flush=True)
+        else:
+            try:
+                delegate = load_delegate(str(root / "lib/libedgetpu.so.1"),
+                                         {"device": device})
+                model = interpreter(model_path=str(root / "edgetpu_model.tflite"),
+                                    experimental_delegates=[delegate])
+                print("coral: edge tpu", file=sys.stderr, flush=True)
+                return model
+            except (ValueError, RuntimeError, OSError) as error:
+                print(f"coral: unavailable ({error}); using the cpu model",
+                      file=sys.stderr, flush=True)
     return interpreter(model_path=str(root / "cpu_model.tflite"), num_threads=2)
 
 

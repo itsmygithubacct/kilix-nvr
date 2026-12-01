@@ -187,6 +187,19 @@ assert project.selected() == "m001"
 info = project.models()[0]
 assert info["selection"]["reason"] == "first model that sees both"
 assert info["evaluation"]["AP50"] == 0.5 and info["onnx"]
+m001 = project.root / "models/m001"
+assert not (m001 / "coral.json").exists()                     # no coral_export: CPU only
+
+# An Edge TPU build follows the export when coral_export is set; a failed
+# one leaves the model CPU-only, not half-built, and the export still done.
+coral = dict(settings, coral_export=f"{sys.executable} {HERE / 'fake_coral_export.py'}")
+os.environ["FAKE_CORAL_FAIL"] = "1"
+assert wait(project.start_job("export", coral, model="m001"))["state"] == "done"
+del os.environ["FAKE_CORAL_FAIL"]
+assert not any((m001 / n).exists() for n in ("coral.json", "model_edgetpu.tflite", "model_int8.tflite"))
+assert wait(project.start_job("export", coral, model="m001"))["state"] == "done"
+assert json.loads((m001 / "coral.json").read_text()) == {"usable": True, "dataset": "d002"}
+assert (m001 / "model_edgetpu.tflite").read_bytes() == b"edgetpu"
 import train_ui  # noqa: E402
 assert "dog AP50 0.50 recall@0.3 0.75" in train_ui.model_summary(info)
 
@@ -238,6 +251,9 @@ if binary:
     assert subprocess.run([launcher, "--labels"], capture_output=True, text=True).stdout.split() == ["cat", "dog"]
     package = env_home / ".local/share/kilix-nvr/detectors/pets"
     assert json.loads((package / "installed.json").read_text())["model"] == "m001"
+    assert (package / "model_edgetpu.tflite").read_bytes() == b"edgetpu"   # the Edge TPU build goes too
+    assert json.loads((package / "coral.json").read_text())["usable"]
+    assert not (package / "model_int8.tflite").exists()                 # the recorder has no use for it
     recorder = training.Recorder("")
     attached = recorder.detectors("yard")
     assert [(d["name"], d["mode"], d["min_score"]) for d in attached] == [("pets", "motion", "0.40")]
