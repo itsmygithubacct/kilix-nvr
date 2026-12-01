@@ -572,6 +572,58 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_live_grid_fills_width_scrolls_and_reorders_by_dragging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "layout.json"
+            wall = display.Wall(Mock(), path)
+            try:
+                wall.names = [f"cam{i}" for i in range(7)]
+                wall.events, wall.local, wall.frigate = [], {}, {}
+                font = ImageFont.truetype("DejaVuSans.ttf", 16)
+                wall.draw(1000, 500, font)
+                tiles = dict((name, box) for box, name in wall.camera_tiles)
+                # Two tiles to a row across the panel's whole width.
+                pad = (tiles["cam0"][0])
+                self.assertEqual(tiles["cam0"][0], pad)
+                self.assertGreaterEqual(tiles["cam1"][2], wall.split - pad - 3)
+                # Seven don't fit 500 high: the wheel brings the last row in.
+                self.assertNotIn("cam6", tiles)
+                for _ in range(10):
+                    wall.input(2, 10, 300, 1)
+                wall.draw(1000, 500, font)
+                self.assertIn("cam6", [name for _, name in wall.camera_tiles])
+                self.assertEqual(wall.live_scroll, wall.live_rows)
+                wall.input(2, 10, 300, -20)
+                for _ in range(10):
+                    wall.input(2, 10, 300, -1)
+                wall.draw(1000, 500, font)
+                # Drag cam0 by its name onto cam3's right half: after cam3.
+                label = next(b for b, n in wall.camera_labels if n == "cam0")
+                target = next(b for b, n in wall.camera_tiles if n == "cam3")
+                wall.input(1, label[0] + 2, label[1] + 2, 0)
+                wall.input(5, 300, 200, 0)
+                wall.draw(1000, 500, font)                 # draws the drop marker
+                wall.input(6, target[2] - 3, (target[1] + target[3]) // 2, 0)
+                self.assertEqual(wall.names[:5], ["cam1", "cam2", "cam3", "cam0", "cam4"])
+                # Onto cam1's top half: before it.
+                wall.draw(1000, 500, font)
+                label = next(b for b, n in wall.camera_labels if n == "cam4")
+                target = next(b for b, n in wall.camera_tiles if n == "cam1")
+                wall.input(1, label[0] + 2, label[1] + 2, 0)
+                wall.input(6, (target[0] + target[2]) // 2, target[1] + 2, 0)
+                self.assertEqual(wall.names[:3], ["cam4", "cam1", "cam2"])
+                saved = json.loads(path.read_text())["camera_order"]
+                self.assertEqual(saved[:3], ["cam4", "cam1", "cam2"])
+            finally:
+                wall.pool.shutdown()
+            self.assertEqual(display.ordered_cameras({"b", "a", "new", "c"}, ["c", "a", "gone"]),
+                             ["c", "a", "b", "new"])
+            restored = display.Wall(Mock(), path)
+            try:
+                self.assertEqual(restored.camera_order[:3], ["cam4", "cam1", "cam2"])
+            finally:
+                restored.pool.shutdown()
+
     def test_collapse_all_recordings_beside_maximize(self):
         wall = display.Wall(Mock())
         try:
@@ -887,7 +939,8 @@ class DisplayTests(unittest.TestCase):
             self.assertFalse(wall.live)
             wall.draw(800, 460, font)
             tile, name = wall.camera_tiles[0]
-            wall.input(1, tile[0] + 4, tile[1] + 4, 0)
+            wall.input(1, tile[0] + 4, tile[1] + 4, 0)   # on its name: a click, once released
+            wall.input(6, tile[0] + 4, tile[1] + 4, 0)
             self.assertEqual((wall.camera, wall.live, wall.motion_camera), (name, True, name))
             src.snapshot.return_value = Image.new("RGB", (32, 24), "blue")
             wall.next[("frame", name)] = 0

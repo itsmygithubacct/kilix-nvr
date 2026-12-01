@@ -404,6 +404,13 @@ def grouped_clips(events, expanded, now, show_recents=True):
     return visible, {rows[0]: len(rows) for rows in groups.values()}
 
 
+def ordered_cameras(names, order):
+    """Cameras in the order someone dragged them into; any not placed yet
+    follow, alphabetically."""
+    place = {name: i for i, name in enumerate(order)}
+    return sorted(names, key=lambda n: (place.get(n, len(place)), n))
+
+
 def detection_rows(subjects):
     """The Detections panel: human and animal rows."""
     return [("subject", event) for event in subjects]
@@ -443,11 +450,22 @@ class Wall:
         # the layout), and the one pane filling the window, if any.
         self.show_boxes = True
         self.maximized = None
+        # The live grid's order (saved with the layout), its scroll in
+        # rows, and a camera being dragged by its name to a new place.
+        self.camera_order = []
+        self.live_scroll = 0
+        self.live_rows = 1
+        self.dragging_camera = None
+        self.drag_point = None
+        self.camera_labels = []
         if layout_path:
             try:
                 saved = json.loads(layout_path.read_text())
                 if isinstance(saved, dict):
                     self.show_boxes = saved.get("show_boxes", True) is not False
+                    order = saved.get("camera_order")
+                    if isinstance(order, list) and all(isinstance(n, str) for n in order):
+                        self.camera_order = order
                     saved = saved.get("layout")
                 if (isinstance(saved, list) and len(saved) == 3
                         and all(type(v) in (int, float) and math.isfinite(v) for v in saved)
@@ -548,7 +566,7 @@ class Wall:
             if src.api
             else {}
         )
-        self.names = sorted(set(self.local) | self.frigate.keys())
+        self.names = ordered_cameras(set(self.local) | self.frigate.keys(), self.camera_order)
         data = list(self.update("Kilix events", 5, src.archive, "events") or [])
         self.local_events = {tuple(event) for event in data}
         if src.api:
@@ -662,6 +680,35 @@ class Wall:
         nearest = min(candidates, default=None)
         if nearest:
             self.record_scroll = max(0, nearest[1] - 1)
+
+    def drop_side(self, x, y):
+        """(camera, "before" | "after") for the tile under x, y: its left or
+        top half puts the dragged camera before it, right or bottom after."""
+        for (left, top, right, bottom), name in self.camera_tiles:
+            if left <= x < right and top <= y < bottom:
+                dx = (x - (left + right) / 2) / max(1, right - left)
+                dy = (y - (top + bottom) / 2) / max(1, bottom - top)
+                return name, ("before" if (dx if abs(dx) >= abs(dy) else dy) < 0 else "after")
+        return None
+
+    def drop_camera(self, x, y):
+        moving, self.dragging_camera, self.drag_point = self.dragging_camera, None, None
+        start = getattr(self, "drag_start", (x, y))
+        if abs(x - start[0]) < 6 and abs(y - start[1]) < 6:
+            self.open_live(moving)  # a click on the name, not a drag
+            return
+        target = self.drop_side(x, y)
+        if not target or target[0] == moving:
+            return
+        names = [n for n in self.names if n != moving]
+        at = names.index(target[0]) + (target[1] == "after")
+        names.insert(at, moving)
+        self.names = names
+        self.camera_order = list(names)
+        try:
+            self.save_layout()
+        except OSError as exc:
+            self.message("Could not save the camera order: " + str(exc))
 
     def toggle_recordings(self, camera):
         self.expanded_recordings.symmetric_difference_update({camera})
@@ -949,7 +996,8 @@ class Wall:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
             try:
-                json.dump({"layout": self.layout, "show_boxes": self.show_boxes}, f)
+                json.dump({"layout": self.layout, "show_boxes": self.show_boxes,
+                           "camera_order": self.camera_order}, f)
                 f.flush()
                 os.replace(f.name, path)
             finally:
@@ -983,6 +1031,14 @@ class Wall:
                     else:
                         self.drawing["start"] = self.drawing["end"] = None
             return True
+        if self.dragging_camera is not None:
+            if kind in (5, 6):
+                self.drag_point = (x, y)
+            if kind == 6:
+                self.drop_camera(x, y)
+            elif kind == 3 and value == 27:
+                self.dragging_camera = self.drag_point = None
+            return True
         if self.drag_divider is not None:
             if kind in (5, 6):
                 self.resize_panels(x, y)
@@ -1003,6 +1059,17 @@ class Wall:
                 if action in buttons and box[0] <= x < box[2] and box[1] <= y < box[3]:
                     action(*args)
                     return True
+        if kind == 1 and not self.context and not self.camera:
+            # A live camera's name is its handle: drag it onto another tile.
+            for (left, top, right, bottom), name in self.camera_labels:
+                if left <= x < right and top <= y < bottom:
+                    self.dragging_camera, self.drag_point = name, (x, y)
+                    self.drag_start = (x, y)
+                    return True
+        if kind == 2 and not self.camera and x < self.split:
+            self.live_scroll = max(0, min(self.live_scroll + (1 if value > 0 else -1),
+                                          self.live_rows))
+            return True
         if kind == 1 and not self.context and self.maximized is None:
             if abs(x - self.split) <= self.grip_radius:
                 self.drag_divider = 0
@@ -1272,18 +1339,29 @@ class Wall:
             self.targets.append(
                 ((left - pad, 0, split - line, line + pad), self.request_manager, ())
             )
+            # Tiles fill the panel's width, 16:9 under a name line; rows
+            # that do not fit are reached by scrolling.
+            self.camera_labels = []
             cols = min(2, max(1, len(self.names)))
             nr = max(1, math.ceil(len(self.names) / cols))
             gap = max(2, pad // 3)
-            th = max(1, (h - line - pad) // nr)
-            tw = min((split - 2 * pad + gap) // cols, max(1, th - line - gap) * 16 // 9 + gap)
-            th = min(th, max(1, tw - gap) * 9 // 16 + line + gap)
-            grid_left = (split - cols * tw + gap) // 2
+            tw = max(1, (split - 2 * pad + gap) // cols)
+            th = max(1, tw - gap) * 9 // 16 + line + gap
+            top_edge = line + pad
+            fit = max(1, (h - top_edge) // th)
+            self.live_rows = max(0, nr - fit)
+            self.live_scroll = max(0, min(self.live_scroll, self.live_rows))
+            grid_left = pad
             for i, name in enumerate(self.names):
+                row = i // cols - self.live_scroll
+                if row < 0 or top_edge + row * th >= h:
+                    continue
                 x = grid_left + (i % cols) * tw
-                y = line + pad + (i // cols) * th
-                box = (x, y, x + tw - gap, y + th - gap)
+                y = top_edge + row * th
+                box = (x, y, x + tw - gap, min(h, y + th - gap))
                 self.camera_tiles.append((box, name))
+                self.camera_labels.append(
+                    ((x, y, x + int(d.textlength(name, font=font)) + pad, y + line), name))
                 self.targets.append((box, self.open_live, (name,)))
                 frame = self.results.get(("frame", name))
                 self.media_targets.append((box, name, ("snapshot", frame)))
@@ -1295,10 +1373,30 @@ class Wall:
                     name + (" · offline" if failed else ""),
                     muted if failed else ink,
                 )
-                if frame and th > line + pad:
+                if frame and box[3] - y > line + pad:
                     placed = picture(frame, (x, y + line, box[2], box[3]))
                     if not self.frigate_picture(name):
                         overlay(placed, self.boxes_at(name))
+            if self.live_rows:
+                # Where the visible rows sit in the whole list.
+                track = h - top_edge
+                knob = max(line, track * fit // nr)
+                at = top_edge + (track - knob) * self.live_scroll // self.live_rows
+                d.rectangle((split - 4, at, split - 1, at + knob), fill="#41545d")
+            if self.dragging_camera and self.drag_point:
+                target = self.drop_side(*self.drag_point)
+                if target and target[0] != self.dragging_camera:
+                    (l, t, r, b), _ = next(tile for tile in self.camera_tiles if tile[1] == target[0])
+                    px, py = self.drag_point
+                    dx = (px - (l + r) / 2) / max(1, r - l)
+                    dy = (py - (t + b) / 2) / max(1, b - t)
+                    if abs(dx) >= abs(dy):
+                        edge = (l, t, l + 3, b) if dx < 0 else (r - 3, t, r, b)
+                    else:
+                        edge = (l, t, r, t + 3) if dy < 0 else (l, b - 3, r, b)
+                    d.rectangle(edge, fill=accent)
+                px, py = self.drag_point
+                d.text((px + pad, py), self.dragging_camera, font=font, fill=accent)
         end()
         self.clips = [r for r in self.events if not self.motion_camera or r[0] == self.motion_camera]
         if self.motion_camera:
