@@ -2229,11 +2229,16 @@ static int command_label(knvr_config *config, int argc, char **argv)
             parse_ints(argv[i + 1], frame, 2, 'x')) {
             i++;
         } else if (strcmp(argv[i], "--at") == 0 && i + 1 < argc) {
+            /* Unix time, whole or fractional; findings keep whole seconds. */
             char *end = NULL;
-            long long value = strtoll(argv[++i], &end, 10);
+            double value = strtod(argv[++i], &end);
 
-            if (*end != '\0' || value <= 0) {
-                return usage(stderr);
+            if (end == argv[i] || *end != '\0' || !(value >= 1.0) ||
+                value > 9.0e15) {
+                (void)fprintf(stderr, "kilix-nvr: --at takes a Unix time in "
+                                      "seconds, such as 1764547200 or "
+                                      "1764547200.25\n");
+                return 2;
             }
             at = (int64_t)value;
         } else {
@@ -2270,8 +2275,28 @@ static int command_label(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: cannot make the labels folder\n");
         return 1;
     }
-    (void)snprintf(path, sizeof(path), "%s/%s-%lld.png", directory, argv[0],
-                   (long long)at);
+    /* One frame per camera and second: a label in a second already taken
+     * moves to the next free one rather than replacing that frame. */
+    for (int step = 0;; step++) {
+        struct stat taken;
+
+        (void)snprintf(path, sizeof(path), "%s/%s-%lld.png", directory,
+                       argv[0], (long long)(at + step));
+        if (stat(path, &taken) != 0) {
+            if (step > 0) {
+                (void)fprintf(stderr, "kilix-nvr: a label is already stored "
+                                      "at %lld; this one is at %lld\n",
+                              (long long)at, (long long)(at + step));
+            }
+            at += step;
+            break;
+        }
+        if (step == 59) {
+            (void)fprintf(stderr, "kilix-nvr: every second of the minute "
+                                  "from --at is labelled already\n");
+            return 2;
+        }
+    }
     (void)snprintf(partial, sizeof(partial), "%s.part", path);
     out = fopen(partial, "wb");
     if (out == NULL || fwrite(image, 1u, length, out) != length ||

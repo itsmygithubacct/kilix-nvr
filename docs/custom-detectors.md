@@ -139,6 +139,9 @@ choose **Add detection › DETECTOR › CLASS**. The wall freezes that picture;
 drag a box around the thing, or press Esc to cancel. The frame and box go to
 the recorder (`kilix-nvr label CAMERA DETECTOR CLASS X,Y,W,H --frame WxH
 --at T < frame.png`, kept in `labels/`) as a finding already judged right,
+T being a Unix time, whole or fractional (findings keep whole seconds; a
+second already labelled for that camera passes the new label to the next
+free second, said on stderr, rather than replacing its frame),
 so it reaches training like any other verdict. The very frame you drew on is
 kept: footage of the same second could be a frame off, and a moving animal
 would leave the box.

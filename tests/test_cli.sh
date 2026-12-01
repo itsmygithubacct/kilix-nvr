@@ -106,6 +106,15 @@ sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB
 cmp -s "$scratch/drawn.png" "$KILIX_NVR_HOME/labels/porch-1700000000.png"
 "$command_path" findings --tsv | grep -q 'plate'
 if "$command_path" label porch plates plate 30,2,10,8 --frame 32x18 < "$scratch/drawn.png" 2>/dev/null; then exit 1; fi
+# A fractional --at is accepted; a second already labelled is not
+# overwritten, the new label takes the next free second and says so.
+"$command_path" label porch plates plate 4,2,10,8 --frame 32x18 --at 1700000000.6 \
+    < "$scratch/drawn.png" 2>"$scratch/label.err" | grep -q 'drawn by hand'
+grep -q 'this one is at 1700000001' "$scratch/label.err"
+test -f "$KILIX_NVR_HOME/labels/porch-1700000001.png"
+if "$command_path" label porch plates plate 4,2,10,8 --frame 32x18 --at soon \
+    < "$scratch/drawn.png" 2>"$scratch/label.err"; then exit 1; fi
+grep -q -- '--at takes a Unix time' "$scratch/label.err"
 if echo nope | "$command_path" label porch plates plate 4,2,10,8 --frame 32x18 2>/dev/null; then exit 1; fi
 if "$command_path" label nobody plates plate 4,2,10,8 --frame 32x18 < "$scratch/drawn.png" 2>/dev/null; then exit 1; fi
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
