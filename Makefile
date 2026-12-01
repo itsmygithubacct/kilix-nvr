@@ -98,7 +98,7 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
-	training.py train_ui.py
+	training.py train_ui.py timelapse.py
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
 TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))
@@ -171,6 +171,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	python3 tests/test_archive.py; \
 	python3 tests/test_coral.py; \
 	python3 tests/test_training.py "$(COMMAND)"; \
+	python3 tests/test_timelapse.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'
 

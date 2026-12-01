@@ -1,0 +1,21 @@
+# Timelapse
+
+Every camera keeps a timelapse: by default one still a day at 15:00.
+
+    kilix-nvr timelapse                         # each camera's times and picture count
+    kilix-nvr timelapse set driveway --at 09:00,15:00
+    kilix-nvr timelapse set garden --per-day 24          # hourly, from 00:00
+    kilix-nvr timelapse set sideyard --per-day 2 --start 07:30
+    kilix-nvr timelapse set default --at 12:00            # every camera without its own times
+    kilix-nvr timelapse set cam-b --off                      # (--on resumes)
+    kilix-nvr timelapse play driveway --fps 8 --since 2026-12-01
+    kilix-nvr timelapse export driveway driveway.mp4
+
+Stills are cut from the recorder's own segments, so no second camera
+session is opened. `kilix-nvr timelapse capture` takes every due still of
+the last two days whose video still exists; `kilix-nvr timelapse
+install-timer` runs it every 10 minutes from a systemd user timer, which
+is well inside the two hours of video even a motion-clips camera keeps.
+
+Stills are stored under `<KILIX_NVR_HOME>/timelapse/<camera>/` and
+settings in `state/timelapse.json`. Retention never deletes them.

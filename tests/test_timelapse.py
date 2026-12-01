@@ -1,0 +1,116 @@
+"""Timelapse schedule, catch-up capture and playback rendering."""
+
+import datetime as dt
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "display"))
+import timelapse  # noqa: E402
+
+COMMAND = sys.argv.pop(1) if len(sys.argv) > 1 else None
+
+
+def segment(root, camera, start):
+    folder = root / "segments" / camera
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{start:%Y-%m-%d_%H.%M.%S}.mkv"
+    path.write_bytes(b"")
+    return path
+
+
+class Schedule(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.tl = timelapse.Timelapse(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_every_camera_takes_one_picture_at_three_pm_by_default(self):
+        segment(self.root, "driveway", dt.datetime(2026, 12, 1, 14, 59, 30))
+        self.assertEqual(self.tl.cameras(), ["driveway"])
+        self.assertEqual(self.tl.times("driveway"), ["15:00"])
+
+    def test_pictures_per_day_spread_evenly(self):
+        self.assertEqual(timelapse.spaced(4), ["00:00", "06:00", "12:00", "18:00"])
+        self.assertEqual(timelapse.spaced(2, "07:30"), ["07:30", "19:30"])
+        with self.assertRaises(timelapse.Problem):
+            timelapse.spaced(0)
+
+    def test_a_camera_can_have_its_own_times_or_be_off(self):
+        self.tl.set("sideyard", times=["9:05", "17:00"])
+        self.tl.set("cam-b", off=True)
+        self.assertEqual(self.tl.times("sideyard"), ["09:05", "17:00"])
+        self.assertEqual(self.tl.times("cam-b"), [])
+        self.assertEqual(self.tl.times("other"), ["15:00"])
+        with self.assertRaises(timelapse.Problem):
+            self.tl.set("sideyard", times=["25:00"])
+
+    def test_capture_catches_up_from_finished_segments_only(self):
+        calls = []
+
+        def extract(seg, offset, out):
+            calls.append((seg.name, round(offset)))
+            out.write_bytes(b"jpg")
+            return True
+
+        day = dt.datetime(2026, 12, 1)
+        for d in (day - dt.timedelta(days=1), day):
+            segment(self.root, "cam", d.replace(hour=14, minute=59, second=30))
+            segment(self.root, "cam", d.replace(hour=15, minute=0, second=30))
+        # A later segment exists, so the 14:59:30 one is finished...
+        segment(self.root, "cam", day.replace(hour=15, minute=1, second=30))
+        taken = self.tl.capture(now=day.replace(hour=15, minute=5), extract=extract)
+        self.assertEqual([w for _, w, _ in taken],
+                         [day.replace(hour=15) - dt.timedelta(days=1), day.replace(hour=15)])
+        self.assertEqual(calls[0], ("2026-11-30_14.59.30.mkv", 30))
+        # ...and a second run takes nothing already taken.
+        self.assertEqual(self.tl.capture(now=day.replace(hour=15, minute=15), extract=extract), [])
+        self.assertEqual(len(self.tl.list("cam")), 2)
+
+    def test_no_picture_without_video_for_the_slot(self):
+        segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 0, 0))
+        segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 1, 0))
+        taken = self.tl.capture(now=dt.datetime(2026, 12, 1, 16, 0),
+                                extract=lambda *a: self.fail("nothing covers 15:00"))
+        self.assertEqual(taken, [])
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class RealVideo(unittest.TestCase):
+    def test_extract_and_render_with_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = timelapse.Timelapse(root)
+            for day in (1, 2, 3):
+                for start in ((14, 59, 30), (15, 0, 30)):
+                    out = segment(root, "cam", dt.datetime(2026, 11, day, *start))
+                    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                                    "-i", "testsrc=size=320x240:rate=5", "-t", "60",
+                                    "-c:v", "libx264", "-preset", "ultrafast", str(out)], check=True)
+            timelapse.CATCH_UP_DAYS = 3
+            taken = tl.capture(now=dt.datetime(2026, 11, 3, 16, 0))
+            self.assertEqual(len(taken), 3)
+            video, n = tl.render("cam", root / "out.mp4", fps=4, width=320)
+            self.assertEqual(n, 3)
+            self.assertGreater(Path(video).stat().st_size, 0)
+
+
+@unittest.skipUnless(COMMAND, "needs the built command")
+class Command(unittest.TestCase):
+    def test_the_command_reaches_the_timelapse_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "KILIX_NVR_HOME": tmp}
+            out = subprocess.run([COMMAND, "timelapse", "set", "default", "--per-day", "2"],
+                                 env=env, capture_output=True, text=True, check=True).stdout
+            self.assertIn("00:00,12:00", out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
