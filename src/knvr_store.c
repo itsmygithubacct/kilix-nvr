@@ -159,6 +159,12 @@ static const char SCHEMA[] =
     "  label TEXT NOT NULL DEFAULT '',"
     "  at INTEGER NOT NULL"
     ");"
+    /* A person asked for a detector to be retrained now; the training
+     * machine reads it and clears nothing (it keeps its own last-seen). */
+    "CREATE TABLE IF NOT EXISTS retrain ("
+    "  detector TEXT PRIMARY KEY,"
+    "  at INTEGER NOT NULL"
+    ");"
     "CREATE TABLE IF NOT EXISTS swept ("
     "  camera TEXT NOT NULL,"
     "  detector TEXT NOT NULL,"
@@ -1482,6 +1488,31 @@ bool knvr_store_set_verdict(knvr_store *store, int64_t finding,
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
         return fail_sqlite(store, "cannot store a verdict");
+    }
+    return true;
+}
+
+bool knvr_store_request_retrain(knvr_store *store, const char *detector,
+                                int64_t at)
+{
+    sqlite3_stmt *statement = NULL;
+    int status;
+
+    if (store == NULL || detector == NULL || detector[0] == '\0') {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+                           "INSERT OR REPLACE INTO retrain (detector, at) "
+                           "VALUES (?1, ?2);",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot store a retrain request");
+    }
+    (void)sqlite3_bind_text(statement, 1, detector, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 2, at);
+    status = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot store a retrain request");
     }
     return true;
 }

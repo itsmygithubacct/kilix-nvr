@@ -454,8 +454,12 @@ installed = []
 project.install = lambda version, detector, cameras, settings=None, recorder=None: \
     installed.append((version, detector)) or "installed"
 auto_log = []
+wall.asked = 0
+wall_archive = WallVerdicts.archive
+WallVerdicts.archive = lambda self, action, camera="", spec="": \
+    self.asked if action == "retrain" else wall_archive(self, action, camera, spec)
 auto = training.Auto(project, dict(settings, auto_quiet_minutes=10, auto_epochs=2,
-                                   restart_recorder=False),
+                                   auto_pull_minutes=0, restart_recorder=False),
                      recorder=wall, detector="pets", log=auto_log.append)
 assert auto.step(now=1000) == "idle"                 # everything already imported
 wall.rows.append(verdict_row(6, "agree", at=60.0, decided=3.0))
@@ -475,6 +479,14 @@ assert "--size 224x320" in max((project.root / "jobs").glob("*train*"),
                                key=lambda p: p.stat().st_mtime).joinpath("log.txt").read_text()
 assert (project.model_dir(before) / f"evaluation-{rounds[-1]['dataset']}.json").is_file()
 assert auto.step(now=5000) == "idle"                 # nothing new: no round
+# At most one automatic round an hour, however many verdicts arrive...
+wall.rows.append(verdict_row(7, "agree", at=70.0, decided=4.0))
+auto.save(dict(auto.state(), last_round=5000))
+result = auto.step(now=5000 + 1200); assert result == "waiting", (result, auto.state())
+# ...but a retrain asked for from the wall runs at once.
+wall.asked = 9999
+assert auto.step(now=5000 + 1300) in ("installed", "kept")
+assert auto.step(now=5000 + 1400) == "idle"     # the same request is not rerun
 project.close()
 
 print("ok training: frames, labels, review loop, frozen datasets, jobs here and remote, "

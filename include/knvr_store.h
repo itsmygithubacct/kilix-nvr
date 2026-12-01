@@ -365,6 +365,9 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
  * not), optionally with `label`, the class it really is.  "clear" removes
  * a verdict.  Fails when no finding has that id.
  */
+/* Ask the training machine to retrain a detector now. */
+bool knvr_store_request_retrain(knvr_store *store, const char *detector,
+                                int64_t at);
 bool knvr_store_set_verdict(knvr_store *store, int64_t finding,
                             const char *verdict, const char *label,
                             int64_t at);

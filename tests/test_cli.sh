@@ -94,6 +94,8 @@ if "$command_path" verdict 7 agree 2>"$scratch/verdict.err"; then exit 1; fi
 grep -q "no finding has that id" "$scratch/verdict.err"
 if "$command_path" verdict seven agree 2>/dev/null; then exit 1; fi
 if "$command_path" verdict 7 maybe 2>/dev/null; then exit 1; fi
+"$command_path" retrain plates | grep -q '^asked for plates'
+if "$command_path" retrain 2>/dev/null; then exit 1; fi
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
 "$command_path" remove porch
 test -z "$("$command_path" detector list --tsv)"

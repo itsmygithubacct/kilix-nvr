@@ -238,6 +238,7 @@ class DisplayTests(unittest.TestCase):
             wall.draw(2400, 1400, font)
             menu = [action for _, action in wall.context_targets]
             self.assertEqual(menu[:3], ["✓ Right: plate", "✗ Wrong: not plate", "✗ It is sign"])
+            self.assertIn("↻ Retrain plates now", menu)
             self.assertNotIn("Save as…", menu)
             self.assertNotIn("Clear verdict", menu)
             src.verdict = Mock(return_value="finding 41: disagree")

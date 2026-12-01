@@ -101,6 +101,7 @@ static int usage(FILE *stream)
         "  verdict <finding> agree|disagree|clear [--label CLASS]\n"
         "                          say whether a finding was right (and what\n"
         "                          it really was), for training the detector\n"
+        "  retrain <detector>      ask the training machine to retrain now\n"
         "  sweep [name] [--budget SECONDS] [--verbose]\n"
         "                          run sweep detectors over retained video\n"
         "  prune [--dry-run] [--cap-mb N]\n"
@@ -543,6 +544,7 @@ static int command_snapshots(int argc, char **argv);
 static int command_detector(knvr_config *config, int argc, char **argv);
 static int command_findings(int argc, char **argv);
 static int command_verdict(int argc, char **argv);
+static int command_retrain(int argc, char **argv);
 static int command_sweep(knvr_config *config, int argc, char **argv);
 
 #define ZONE_POLYGON_MAX 64
@@ -701,6 +703,8 @@ int main(int argc, char **argv)
         status = command_findings(argc - 2, argv + 2);
     } else if (strcmp(command, "verdict") == 0) {
         status = command_verdict(argc - 2, argv + 2);
+    } else if (strcmp(command, "retrain") == 0) {
+        status = command_retrain(argc - 2, argv + 2);
     } else if (strcmp(command, "sweep") == 0) {
         status = command_sweep(config, argc - 2, argv + 2);
     } else if (strcmp(command, "remove") == 0) {
@@ -2102,6 +2106,29 @@ static int command_verdict(int argc, char **argv)
     if (ok) {
         (void)printf("finding %lld: %s%s%s\n", id, argv[1],
                      label[0] != '\0' ? ", it is " : "", label);
+    }
+    return ok ? 0 : 1;
+}
+
+static int command_retrain(int argc, char **argv)
+{
+    knvr_store *store = NULL;
+    bool ok;
+
+    if (argc != 1 || argv[0][0] == '\0' || strpbrk(argv[0], "/\t\n ") != NULL) {
+        return usage(stderr);
+    }
+    if (!knvr_store_open(&store, NULL)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        return 1;
+    }
+    ok = knvr_store_request_retrain(store, argv[0], (int64_t)time(NULL));
+    if (!ok) {
+        (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_store_error(store));
+    }
+    knvr_store_close(store);
+    if (ok) {
+        (void)printf("asked for %s to be retrained\n", argv[0]);
     }
     return ok ? 0 : 1;
 }

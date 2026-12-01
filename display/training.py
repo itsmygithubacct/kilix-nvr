@@ -88,6 +88,13 @@ DEFAULT_SETTINGS = {
     "auto_quiet_minutes": 10,
     "auto_epochs": 30,
     "restart_recorder": True,
+    # How often to pull verdicts, and the least time between automatic
+    # rounds; a retrain asked for from the wall skips both.
+    "auto_pull_minutes": 20,
+    "auto_round_minutes": 60,
+    # Run where the recorder is after restarting it, e.g. to restart a
+    # camera wall so it reads the recorder afresh.
+    "after_restart": "",
 }
 
 
@@ -942,10 +949,11 @@ class Recorder:
             raise Problem((done.stderr or done.stdout).strip()[-400:] or f"kilix-nvr {argv[0]} failed")
         return done.stdout
 
-    def restart(self):
+    def restart(self, after=""):
         """Restart the recorder service so a newly installed detector runs;
-        a stopped recorder stays stopped."""
-        script = "systemctl --user try-restart kilix-nvr.service"
+        a stopped recorder stays stopped.  `after` is a shell command run
+        there afterwards."""
+        script = "systemctl --user try-restart kilix-nvr.service" + (f" && {after}" if after else "")
         cmd = self.ssh + [script] if self.host else ["sh", "-c", script]
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if done.returncode != 0:
@@ -1025,23 +1033,36 @@ class Auto:
     def step(self, now=None):
         now = time.time() if now is None else now
         state = self.state()
-        outcome = self.project.import_verdicts(self.recorder, self.detector)
-        fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected"))
-        if fresh:
-            state["pending"] = state.get("pending", 0) + fresh
-            state["last_verdict"] = now
+        asked = float(self.recorder.archive("retrain", self.detector) or 0)
+        manual = asked > state.get("asked", 0)
+        pull = float(self.settings.get("auto_pull_minutes", 20)) * 60
+        if manual or now - state.get("pulled", 0) >= pull:
+            outcome = self.project.import_verdicts(self.recorder, self.detector)
+            state["pulled"] = now
+            fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected"))
+            if fresh:
+                state["pending"] = state.get("pending", 0) + fresh
+                state["last_verdict"] = now
+                self.say(f"imported {fresh} new verdicts ({state['pending']} waiting)")
             self.save(state)
-            self.say(f"imported {fresh} new verdicts ({state['pending']} waiting)")
+        if manual:
+            state["asked"] = asked
+            self.save(state)
+            self.say("retraining: asked for from the camera wall")
+            return self.round(state, now)
         quiet = float(self.settings.get("auto_quiet_minutes", 10)) * 60
-        if not state.get("pending") or now - state.get("last_verdict", 0) < quiet:
+        spacing = float(self.settings.get("auto_round_minutes", 60)) * 60
+        if not state.get("pending") or now - state.get("last_verdict", 0) < quiet \
+                or ("last_round" in state and now - state["last_round"] < spacing):
             return "waiting" if state.get("pending") else "idle"
-        return self.round(state)
+        return self.round(state, now)
 
-    def round(self, state):
+    def round(self, state, now=None):
         project = self.project
         current = project.selected()
-        version, audit = project.freeze(f"auto: {state['pending']} new verdicts from the wall")
+        version, audit = project.freeze(f"auto: {state.get('pending', 0)} new verdicts from the wall")
         state["pending"] = 0
+        state["last_round"] = time.time() if now is None else now
         self.save(state)
         result = {"dataset": version, "current": current}
         try:
@@ -1063,7 +1084,7 @@ class Auto:
                 result["installed"] = project.install(candidate, self.detector, {}, self.settings,
                                                       self.recorder)
                 if self.settings.get("restart_recorder", True):
-                    self.recorder.restart()
+                    self.recorder.restart(self.settings.get("after_restart") or "")
                     result["recorder"] = "restarted"
         except Problem as exc:
             result["accepted"], result["error"] = False, str(exc)

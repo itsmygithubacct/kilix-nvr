@@ -430,6 +430,13 @@ def read_archive(action, camera="", stamp=""):
                     return []
             if action == "verdicts":
                 return verdicts(con, camera)
+            if action == "retrain":
+                try:
+                    row = con.execute("SELECT at FROM retrain WHERE detector=?",
+                                      (camera,)).fetchone()
+                except sqlite3.OperationalError:
+                    row = None
+                return row[0] if row else 0
             if action == "subjects":
                 return con.execute("""
                     SELECT DISTINCT e.camera,e.started,d.label
@@ -454,7 +461,7 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action in ("events", "subjects", "findings", "verdicts"):
+    if action in ("events", "subjects", "findings", "verdicts", "retrain"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows

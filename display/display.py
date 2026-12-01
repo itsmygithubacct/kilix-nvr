@@ -166,14 +166,18 @@ class Sources:
 
     def verdict(self, finding_id, verdict, label=""):
         """Record a person's verdict on a finding where the recorder is."""
-        args = ["verdict", str(int(finding_id)), verdict] + (["--label", label] if label else [])
+        return self.nvr(["verdict", str(int(finding_id)), verdict]
+                        + (["--label", label] if label else []))
+
+    def nvr(self, args):
+        """Run a kilix-nvr command where the recorder is."""
         if self.host:
             cmd = self.ssh + ['PATH="$HOME/.local/bin:$PATH" ' + shlex.join(["kilix-nvr", *args])]
         else:
             cmd = [os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr"), *args]
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         if done.returncode != 0:
-            raise OSError((done.stderr or done.stdout).strip() or "kilix-nvr verdict failed")
+            raise OSError((done.stderr or done.stdout).strip()[-200:] or f"kilix-nvr {args[0]} failed")
         return done.stdout.strip()
 
     def finding_thumbnail(self, finding):
@@ -745,6 +749,17 @@ class Wall:
             self.next["Kilix findings"] = 0
         self.pool.submit(send)
 
+    def request_retrain(self, detector):
+        """Ask the training machine to retrain a detector now."""
+        def send():
+            try:
+                self.sources.nvr(["retrain", detector])
+                self.message(f"Asked for {detector} to be retrained; the training "
+                             "machine picks it up within a few minutes")
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.message("Could not ask for retraining: " + str(exc))
+        self.pool.submit(send)
+
     def toggle_recents(self):
         self.show_recents = not self.show_recents
 
@@ -854,7 +869,9 @@ class Wall:
                 for (left, top, right, bottom), action in self.context_targets:
                     if left <= x < right and top <= y < bottom:
                         selection = self.context[3]
-                        if selection[0] == "finding" and (
+                        if selection[0] == "finding" and action.startswith("↻ Retrain "):
+                            self.request_retrain(selection[1][3])
+                        elif selection[0] == "finding" and (
                                 action[:1] in "✓✗" or action == "Clear verdict"):
                             self.give_verdict(action, selection[1])
                         else:
@@ -1356,6 +1373,7 @@ def verdict_options(finding, info, findings):
     options += [f"✗ It is {other}" for other in others]
     if info and info[1]:
         options.append("Clear verdict")
+    options.append(f"↻ Retrain {detector} now")
     return options
 
 
