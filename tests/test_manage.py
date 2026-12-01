@@ -129,3 +129,21 @@ with tempfile.TemporaryDirectory() as temp:
         finally:
             gui.terminate()
             gui.wait(timeout=10)
+
+    # Dialogs of an action run from the wall come in front of it.
+    if os.environ.get("DISPLAY"):
+        import tkinter as tk
+        sys.path.insert(0, str(binary.parent / "display"))
+        import manage_ui
+        root = tk.Tk()
+        root.withdraw()
+        dialog = tk.Toplevel(root)
+        entry = tk.Entry(dialog)
+        entry.pack()
+        entry.focus_set()
+        root.update()
+        manage_ui.front_dialogs(root, set())
+        root.update()
+        assert int(root.tk.call("wm", "attributes", str(dialog), "-topmost")) == 1
+        assert str(root.tk.call("focus", "-lastfor", str(dialog))) == str(entry)
+        root.destroy()

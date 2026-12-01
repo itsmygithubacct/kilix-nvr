@@ -499,6 +499,25 @@ class Graphical:
             self.box.showerror("Camera manager", str(exc), parent=self.root)
 
 
+def front_dialogs(root, seen):
+    """Raise and focus each top-level window (Tk's own dialogs included)
+    once, as it appears; keep looking while the action runs."""
+    from tkinter import TclError
+
+    try:
+        for window in root.tk.splitlist(root.tk.call("winfo", "children", ".")):
+            if (window in seen or root.tk.call("winfo", "toplevel", window) != window
+                    or not int(root.tk.call("winfo", "ismapped", window))):
+                continue
+            seen.add(window)
+            root.tk.call("wm", "attributes", window, "-topmost", 1)
+            root.tk.call("raise", window)
+            root.tk.call("focus", "-force", root.tk.call("focus", "-lastfor", window))
+        root.after(200, front_dialogs, root, seen)
+    except TclError:  # the window went away mid-look
+        pass
+
+
 def interface(mgr, mode, name=None, action=None):
     if action:
         rows = mgr.list()
@@ -510,6 +529,10 @@ def interface(mgr, mode, name=None, action=None):
             ui.root.title(name)
             ui.root.withdraw()
             ui.notice = lambda title, message: ui.box.showinfo(title, message, parent=ui.root)
+            # Run from the full-screen camera wall, which has blanked itself
+            # and waits for this to finish: a dialog opening behind it would
+            # leave a black screen.  Bring each new dialog to the front.
+            ui.root.after(100, front_dialogs, ui.root, set())
         try:
             if action == "Configure" and not rows[name]["policy"]:
                 action = "Adopt"
