@@ -12,6 +12,8 @@ int display_frame(const unsigned char *pixels, int w, int h);
 int display_input(int *x, int *y, int *value);
 int display_guide(const unsigned char *base, unsigned char *work, int w, int h,
                   int divider, int split, int old_pos, int pos, int radius);
+int display_box(const unsigned char *base, unsigned char *work, int w, int h,
+                const int *old_box, const int *box, int thickness);
 
 static kittyts_session session;
 
@@ -69,6 +71,67 @@ int display_guide(const unsigned char *base, unsigned char *work, int w, int h,
             }
         }
     }
+    return kittyts_present_damage(&session, work, w, h, patches, count);
+}
+
+/* The four edge strips of box {x0, y0, x1, y1} (any corner order), each
+ * `t` thick and clipped to the frame; returns how many are non-empty. */
+static size_t box_edges(const int *box, int t, int w, int h, kittyfb_rect *out)
+{
+    int x0 = box[0] < box[2] ? box[0] : box[2];
+    int x1 = box[0] < box[2] ? box[2] : box[0];
+    int y0 = box[1] < box[3] ? box[1] : box[3];
+    int y1 = box[1] < box[3] ? box[3] : box[1];
+    kittyfb_rect edges[4] = {
+        {x0, y0, x1 + 1, y0 + t}, {x0, y1 - t + 1, x1 + 1, y1 + 1},
+        {x0, y0, x0 + t, y1 + 1}, {x1 - t + 1, y0, x1 + 1, y1 + 1},
+    };
+    size_t count = 0;
+
+    for (int i = 0; i < 4; ++i) {
+        kittyfb_rect r = edges[i];
+        if (r.x0 < 0) r.x0 = 0;
+        if (r.y0 < 0) r.y0 = 0;
+        if (r.x1 > w) r.x1 = w;
+        if (r.y1 > h) r.y1 = h;
+        if (r.x1 > r.x0 && r.y1 > r.y0) out[count++] = r;
+    }
+    return count;
+}
+
+/* A box being dragged: restore the previous box's edges from `base` and
+ * paint the new one's, presenting only those strips.  The cost follows the
+ * box's perimeter, not the frame, so a drag keeps up with the pointer. */
+int display_box(const unsigned char *base, unsigned char *work, int w, int h,
+                const int *old_box, const int *box, int thickness)
+{
+    kittyfb_rect patches[8];
+    size_t count = 0;
+
+    if (old_box != NULL) {
+        size_t n = box_edges(old_box, thickness, w, h, patches);
+        for (size_t i = 0; i < n; ++i) {
+            for (int y = patches[i].y0; y < patches[i].y1; ++y) {
+                size_t offset = ((size_t)y * (size_t)w + (size_t)patches[i].x0) * 4u;
+                memcpy(work + offset, base + offset,
+                       (size_t)(patches[i].x1 - patches[i].x0) * 4u);
+            }
+        }
+        count = n;
+    }
+    if (box != NULL) {
+        size_t n = box_edges(box, thickness, w, h, patches + count);
+        for (size_t i = count; i < count + n; ++i) {
+            for (int y = patches[i].y0; y < patches[i].y1; ++y) {
+                unsigned char *dst = work + ((size_t)y * (size_t)w + (size_t)patches[i].x0) * 4u;
+                for (int x = patches[i].x0; x < patches[i].x1; ++x, dst += 4) {
+                    dst[0] = 0xff; dst[1] = 0xd1; dst[2] = 0x66; dst[3] = 255;
+                }
+            }
+        }
+        count += n;
+    }
+    if (count == 0) return 1;
     return kittyts_present_damage(&session, work, w, h, patches, count);
 }
 

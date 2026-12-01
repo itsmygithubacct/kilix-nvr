@@ -1704,6 +1704,55 @@ def drag_guide(t, wall, pixels):
     return True
 
 
+def box_guide(t, wall, pixels):
+    """Track a hand-drawn box from press to release on the last presented
+    frame: only the box's edges are repainted and sent (display_box), so a
+    drag costs its perimeter, not a full redraw of the wall per move."""
+    w, h = wall.wall_size
+    drawing = wall.drawing
+    left, top, right, bottom = drawing["placed"]
+    work = (C.c_ubyte * len(pixels)).from_buffer_copy(pixels)
+    x, y, v, width, height = (C.c_int() for _ in range(5))
+    start = drawing["start"]
+    end = shown = None
+    thickness = 3
+    while True:
+        started = time.monotonic()
+        released = False
+        for _ in range(256):
+            kind = t.display_input(C.byref(x), C.byref(y), C.byref(v))
+            if not kind:
+                break
+            if kind == 3 and v.value in (27, ord("q")):
+                wall.drawing = None
+                wall.message("Not added")
+                return True
+            if kind in (5, 6):
+                end = (min(max(x.value, left), right - 1), min(max(y.value, top), bottom - 1))
+            if kind == 6:
+                released = True
+                break
+        if released:
+            drawing["end"] = end or start
+            (x0, y0), (x1, y1) = start, drawing["end"]
+            if abs(x1 - x0) >= 6 and abs(y1 - y0) >= 6:
+                wall.finish_drawing()
+            else:
+                drawing["start"] = drawing["end"] = None
+            return True
+        t.display_size(C.byref(width), C.byref(height))
+        if (width.value, height.value) != (w, h):
+            drawing["start"] = drawing["end"] = None    # laid out anew: start over
+            return True
+        if end is not None and end != shown:
+            box = (C.c_int * 4)(start[0], start[1], end[0], end[1])
+            previous = (C.c_int * 4)(*shown_box) if shown is not None else None
+            if not t.display_box(pixels, work, w, h, previous, box, thickness):
+                return False
+            shown, shown_box = end, (start[0], start[1], end[0], end[1])
+        time.sleep(max(0, 1 / 120 - (time.monotonic() - started)))
+
+
 def run(sources, config_path=CONFIG):
     from PIL import ImageFont
 
@@ -1778,6 +1827,8 @@ def run(sources, config_path=CONFIG):
                     running = wall.input(kind, x.value, y.value, v.value)
                     if wall.drag_divider is not None:
                         running = drag_guide(t, wall, pixels)
+                    elif kind == 1 and wall.drawing is not None and wall.drawing["start"]:
+                        running = box_guide(t, wall, pixels)
                     break
                 time.sleep(0.008)
     finally:

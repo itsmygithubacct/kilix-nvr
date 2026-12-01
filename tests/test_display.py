@@ -551,6 +551,69 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_box_guide_draws_edges_only_and_adds_on_release(self):
+        src = Mock(api="")
+        wall = display.Wall(src)
+        wall.names = wall.events = []
+        wall.drawing = {"camera": "yard", "detector": "pets", "label": "Bella", "at": 1,
+                        "image": Image.new("RGB", (64, 36)), "placed": None,
+                        "start": None, "end": None}
+        frame = wall.draw(800, 460, ImageFont.truetype("DejaVuSans.ttf", 16))
+        left, top, right, bottom = wall.drawing["placed"]
+        wall.input(1, left + 10, top + 10, 0)
+        terminal = Mock()
+        reports = iter([(5, (left + 50, top + 40)), (5, (left + 60, top + 50)), (0, None),
+                        (5, (left + 80, top + 60)), (5, (right + 500, bottom + 500)), (0, None),
+                        (6, (left + 90, top + 70))])
+        def read(x, y, value):
+            kind, at = next(reports)
+            if at:
+                x._obj.value, y._obj.value = at
+            return kind
+        def size(w, h):
+            w._obj.value, h._obj.value = frame.size
+        terminal.display_input.side_effect = read
+        terminal.display_size.side_effect = size
+        terminal.display_box.return_value = 1
+        wall.finish_drawing = Mock()
+        try:
+            self.assertTrue(display.box_guide(terminal, wall, frame.tobytes()))
+            # One edge repaint per batch of moves, never a full wall redraw;
+            # the pointer is held inside the picture.
+            self.assertEqual(terminal.display_box.call_count, 2)
+            first, second = terminal.display_box.call_args_list
+            self.assertIsNone(first.args[4])
+            self.assertEqual(list(second.args[5]), [left + 10, top + 10, right - 1, bottom - 1])
+            self.assertEqual(list(second.args[4]), [left + 10, top + 10, left + 60, top + 50])
+            terminal.display_frame.assert_not_called()
+            self.assertEqual(wall.drawing["end"], (left + 90, top + 70))
+            wall.finish_drawing.assert_called_once()
+        finally:
+            wall.pool.shutdown()
+
+    def test_native_box_repaints_only_its_edges(self):
+        import ctypes as C
+        native = C.CDLL(str(BINARY.parent / "display" / "terminal.so"))
+        w, h = 40, 30
+        base = bytes(range(256)) * (w * h * 4 // 256) + bytes(w * h * 4 % 256)
+        work = (C.c_ubyte * len(base)).from_buffer_copy(base)
+        pixel = lambda x, y: tuple(work[(y * w + x) * 4:(y * w + x) * 4 + 4])
+        original = lambda x, y: tuple(base[(y * w + x) * 4:(y * w + x) * 4 + 4])
+        yellow = (255, 209, 102, 255)
+        # No terminal session in a test, so presenting reports failure, but
+        # the frame is painted first.
+        native.display_box(base, work, w, h, None, (C.c_int * 4)(20, 15, 5, 5), 2)
+        self.assertEqual([pixel(5, 5), pixel(20, 15), pixel(6, 10)], [yellow] * 3)
+        self.assertEqual(pixel(10, 10), original(10, 10))       # inside untouched
+        native.display_box(base, work, w, h, (C.c_int * 4)(5, 5, 20, 15),
+                           (C.c_int * 4)(8, 8, 12, 12), 2)
+        self.assertEqual(pixel(5, 5), original(5, 5))           # old edge restored
+        self.assertEqual(pixel(20, 15), original(20, 15))
+        self.assertEqual(pixel(12, 12), yellow)
+        # Off-frame boxes are clipped, not written past the buffer.
+        native.display_box(base, work, w, h, None, (C.c_int * 4)(-50, -50, 500, 500), 3)
+        self.assertEqual(pixel(10, 10), original(10, 10))
+
     def test_recordings_use_two_columns_when_long_and_wide(self):
         wall = display.Wall(Mock())
         try:
