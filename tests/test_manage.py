@@ -130,20 +130,12 @@ with tempfile.TemporaryDirectory() as temp:
             gui.terminate()
             gui.wait(timeout=10)
 
-    # Dialogs of an action run from the wall come in front of it.
-    if os.environ.get("DISPLAY"):
-        import tkinter as tk
-        sys.path.insert(0, str(binary.parent / "display"))
-        import manage_ui
-        root = tk.Tk()
-        root.withdraw()
-        dialog = tk.Toplevel(root)
-        entry = tk.Entry(dialog)
-        entry.pack()
-        entry.focus_set()
-        root.update()
-        manage_ui.front_dialogs(root, set())
-        root.update()
-        assert int(root.tk.call("wm", "attributes", str(dialog), "-topmost")) == 1
-        assert str(root.tk.call("focus", "-lastfor", str(dialog))) == str(entry)
-        root.destroy()
+    # An action from the camera wall gets the wall's terminal for its
+    # dialogs, even on a desktop: a window would open behind the wall.
+    sys.path.insert(0, str(binary.parent / "display"))
+    import manage_ui
+    from unittest.mock import patch
+    with patch.dict(os.environ, {"DISPLAY": ":0"}), patch.object(sys.stdin, "isatty", return_value=True):
+        assert isinstance(manage_ui.action_ui(None, "front"), manage_ui.Terminal)
+    with patch.dict(os.environ, {}, clear=True), patch.object(sys.stdin, "isatty", return_value=False):
+        assert isinstance(manage_ui.action_ui(None, "front"), manage_ui.Terminal)

@@ -499,23 +499,19 @@ class Graphical:
             self.box.showerror("Camera manager", str(exc), parent=self.root)
 
 
-def front_dialogs(root, seen):
-    """Raise and focus each top-level window (Tk's own dialogs included)
-    once, as it appears; keep looking while the action runs."""
-    from tkinter import TclError
-
-    try:
-        for window in root.tk.splitlist(root.tk.call("winfo", "children", ".")):
-            if (window in seen or root.tk.call("winfo", "toplevel", window) != window
-                    or not int(root.tk.call("winfo", "ismapped", window))):
-                continue
-            seen.add(window)
-            root.tk.call("wm", "attributes", window, "-topmost", 1)
-            root.tk.call("raise", window)
-            root.tk.call("focus", "-force", root.tk.call("focus", "-lastfor", window))
-        root.after(200, front_dialogs, root, seen)
-    except TclError:  # the window went away mid-look
-        pass
+def action_ui(mgr, name):
+    """The dialogs for one camera action.  From the camera wall there is a
+    terminal - the wall hands over its own, blanked, and waits - so the
+    dialogs go there: a desktop window would open behind the full-screen
+    wall, unseen, and leave the screen black.  Only without a terminal is
+    a desktop window used."""
+    if sys.stdin.isatty() or not os.environ.get("DISPLAY"):
+        return Terminal()
+    ui = Graphical(mgr)
+    ui.root.title(name)
+    ui.root.withdraw()
+    ui.notice = lambda title, message: ui.box.showinfo(title, message, parent=ui.root)
+    return ui
 
 
 def interface(mgr, mode, name=None, action=None):
@@ -523,16 +519,7 @@ def interface(mgr, mode, name=None, action=None):
         rows = mgr.list()
         if name not in rows:
             raise Problem("This camera is not managed by the Kilix recorder.")
-        ui = Terminal()
-        if os.environ.get("DISPLAY"):
-            ui = Graphical(mgr)
-            ui.root.title(name)
-            ui.root.withdraw()
-            ui.notice = lambda title, message: ui.box.showinfo(title, message, parent=ui.root)
-            # Run from the full-screen camera wall, which has blanked itself
-            # and waits for this to finish: a dialog opening behind it would
-            # leave a black screen.  Bring each new dialog to the front.
-            ui.root.after(100, front_dialogs, ui.root, set())
+        ui = action_ui(mgr, name)
         try:
             if action == "Configure" and not rows[name]["policy"]:
                 action = "Adopt"
