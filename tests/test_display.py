@@ -570,6 +570,50 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_collapse_all_recordings_beside_maximize(self):
+        wall = display.Wall(Mock())
+        try:
+            wall.names, wall.events = ["front", "side"], []
+            wall.local, wall.frigate = {}, {}
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.draw(1000, 800, font)
+            # Nothing expanded: no collapse button.
+            self.assertFalse([t for t in wall.targets if t[1] == wall.collapse_recordings])
+            wall.toggle_recordings("front")
+            wall.toggle_recordings("side")
+            wall.record_scroll = 3
+            wall.draw(1000, 800, font)
+            fold = next(b for b, a, _ in wall.targets if a == wall.collapse_recordings)
+            maximize = next(b for b, a, args in wall.targets
+                            if a == wall.toggle_maximized and args == ("recordings",))
+            self.assertEqual((fold[2], fold[1]), (maximize[0], maximize[1]))  # just left of it
+            wall.input(1, fold[0] + 2, fold[1] + 2, 0)
+            self.assertEqual(wall.expanded_recordings, set())
+            self.assertEqual(wall.record_scroll, 0)
+        finally:
+            wall.pool.shutdown()
+
+    def test_pane_buttons_are_centred_without_a_background(self):
+        wall = display.Wall(Mock())
+        try:
+            wall.names = wall.events = []
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            frame = wall.draw(1000, 800, font).convert("RGB")
+            box = next(b for b, a, args in wall.targets
+                       if a == wall.toggle_maximized and args == ("clips",))
+            background = frame.getpixel((box[0] + 1, box[1] + 1))
+            inked = [(x, y) for x in range(box[0], box[2]) for y in range(box[1], box[3])
+                     if frame.getpixel((x, y)) != background]
+            self.assertTrue(inked)
+            # No filled panel behind the glyph: the corners are the pane's own colour.
+            self.assertEqual(frame.getpixel((box[2] - 2, box[3] - 2)), background)
+            xs, ys = [x for x, _ in inked], [y for _, y in inked]
+            middle_x, middle_y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            self.assertLessEqual(abs((min(xs) + max(xs)) / 2 - middle_x), 1.5)
+            self.assertLessEqual(abs((min(ys) + max(ys)) / 2 - middle_y), 1.5)
+        finally:
+            wall.pool.shutdown()
+
     def test_drag_guide_coalesces_moves_and_commits_release(self):
         wall = display.Wall(Mock())
         wall.names = wall.events = []

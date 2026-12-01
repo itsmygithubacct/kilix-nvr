@@ -112,6 +112,8 @@ install a model as a custom detector on chosen cameras. Projects stay in
 - **Maximize:** the □ button at the top right of the camera pane, Motion
   clips, Custom detections, Detections and Camera recordings fills the
   window with that pane; ▣ or Esc returns to the saved layout.
+- **Collapse all:** while any camera's list is open, the ⊟ button left of
+  Camera recordings' maximize button folds every camera back to one line.
 - **Manage cameras** while the camera manager is already open brings its
   window to the front.
 

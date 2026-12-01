@@ -666,6 +666,11 @@ class Wall:
     def toggle_recordings(self, camera):
         self.expanded_recordings.symmetric_difference_update({camera})
 
+    def collapse_recordings(self):
+        """Every camera's recordings folded back to its header line."""
+        self.expanded_recordings.clear()
+        self.record_scroll = 0
+
     def open_recording(self, cam, row):
         if cam != self.camera:
             self.open(cam, row[0])
@@ -991,10 +996,11 @@ class Wall:
         if kind in (5, 6):
             return True
         if kind == 1 and not self.context:
-            # A pane's maximize button sits on the divider above it: the
-            # button wins.
+            # A pane's maximize and collapse buttons sit on the divider
+            # above it: the button wins.
+            buttons = (self.toggle_maximized, self.collapse_recordings)
             for box, action, args in self.targets:
-                if action == self.toggle_maximized and box[0] <= x < box[2] and box[1] <= y < box[3]:
+                if action in buttons and box[0] <= x < box[2] and box[1] <= y < box[3]:
                     action(*args)
                     return True
         if kind == 1 and not self.context and self.maximized is None:
@@ -1545,6 +1551,14 @@ class Wall:
         # Each shown pane's maximize (or restore) button, top right; ahead
         # of every other target, so it wins over a header's own.
         buttons = []
+
+        def centred(glyph, box, fill):
+            """Draw a glyph in the middle of box by its inked extent, not
+            its advance width and line height."""
+            x0, y0, x1, y1 = d.textbbox((0, 0), glyph, font=font)
+            d.text((box[0] + (box[2] - box[0] - (x1 - x0)) / 2 - x0,
+                    box[1] + (box[3] - box[1] - (y1 - y0)) / 2 - y0), glyph, font=font, fill=fill)
+
         for pane, left, top, right in (("camera", 0, 0, split), ("clips", split, 0, w),
                                        ("custom", split, custom_top, w),
                                        ("detections", split, custom_bottom, w),
@@ -1552,11 +1566,14 @@ class Wall:
             if self.maximized not in (None, pane) or right - left < 2 * line:
                 continue
             box = (right - line, top, right, top + line)
-            d.rectangle((box[0] + 3, box[1] + 3, box[2] - 4, box[3] - 4),
-                        fill="#345b57" if self.maximized == pane else "#253239")
             glyph = "▣" if self.maximized == pane else "□"
-            text(box[0] + (line - d.textlength(glyph, font=font)) / 2, box[1] + 3, glyph, accent)
+            centred(glyph, box, accent)
             buttons.append((box, self.toggle_maximized, (pane,)))
+            if pane == "recordings" and self.expanded_recordings:
+                # Collapse every camera's list at once, beside maximize.
+                fold = (box[0] - line, top, box[0], top + line)
+                centred("⊟", fold, accent)
+                buttons.append((fold, self.collapse_recordings, ()))
         self.targets[:0] = buttons
         if self.export_job and self.export_job.done():
             try:
