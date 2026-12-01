@@ -98,7 +98,7 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
-	training.py train_ui.py timelapse.py
+	training.py train_ui.py timelapse.py screensaver.py
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
 TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))

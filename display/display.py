@@ -24,6 +24,7 @@ from pathlib import Path
 
 from archive import read_archive
 from export_media import copy_media, media_item, suggested_name
+import screensaver
 
 HERE = Path(__file__).resolve().parent
 CONFIG = (
@@ -39,6 +40,9 @@ def request(url, params=None, raw=False):
         return response.read() if raw else json.load(response)
 
 
+TIMELAPSE_FPS = 8
+
+
 class Sources:
     def __init__(self, settings):
         self.api = settings.get("frigate_url", "").rstrip("/")
@@ -48,9 +52,36 @@ class Sources:
             if self.host
             else []
         )
+        self.screensaver = settings.get("screensaver")
         self.object_ids = {False: {}, True: {}}
         self.object_clips = {False: {}, True: {}}
         self.archive_script = (HERE / "archive.py").read_bytes()
+
+    def timelapse(self, camera, fps=TIMELAPSE_FPS):
+        """Render a camera's timelapse where its pictures are (the recorder,
+        over SSH when remote) and return (path there, picture count)."""
+        name = "kilix-nvr-timelapse-" + "".join(c if c.isalnum() or c in "-_" else "_" for c in camera) + ".mp4"
+        if self.host:
+            script = ('d="${XDG_RUNTIME_DIR:-/tmp}"; '
+                      f'kilix nvr timelapse export {shlex.quote(camera)} "$d/{name}" --fps {int(fps)}'
+                      ' >/dev/null && printf "%s\\n" "$d/' + name + '"; '
+                      f'kilix nvr timelapse list {shlex.quote(camera)} | wc -l')
+            done = subprocess.run(self.ssh + [script], capture_output=True, text=True, timeout=180)
+        else:
+            binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
+            path = str(Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / name)
+            done = subprocess.run([binary, "timelapse", "export", camera, path, "--fps", str(int(fps))],
+                                  capture_output=True, text=True, timeout=180)
+            if done.returncode == 0:
+                count = subprocess.run([binary, "timelapse", "list", camera],
+                                       capture_output=True, text=True, timeout=30)
+                done = subprocess.CompletedProcess(done.args, 0, path + "\n" + str(
+                    len(count.stdout.splitlines())) + "\n", done.stderr)
+        lines = done.stdout.split()
+        if done.returncode or len(lines) < 2 or not lines[-1].isdigit():
+            raise ValueError((done.stderr.strip().rpartition("timelapse: ")[2]
+                              or "no timelapse pictures yet"))
+        return lines[0], int(lines[-1])
 
     def archive(self, action, camera="", stamp=""):
         args = [action] + ([camera] if camera else [])
@@ -297,7 +328,7 @@ class Player:
         _, _, _, path, origin = row
         with tempfile.TemporaryDirectory(prefix="kilix-replay-") as temp:
             try:
-                if origin == "Kilix" and self.sources.host:
+                if origin in ("Kilix", "Timelapse") and self.sources.host:
                     dest = Path(temp) / "clip.mkv"
                     with dest.open("wb") as f:
                         subprocess.run(
@@ -546,6 +577,15 @@ class Wall:
         self.expanded_detectors = set()
         self.subject_playback = False
         self.live = False
+        # The idle screensaver: settings, the last input, the saver while
+        # it runs, and the newest detection/finding (and motion) it wakes on.
+        self.saver_settings = screensaver.settings(getattr(sources, "screensaver", None))
+        self.last_activity = time.monotonic()
+        self.saver_on = False
+        self.saver = None
+        self.saver_clock = 0.0
+        self.saver_marks = None
+        self.timelapse_job = None
 
     def update(self, key, seconds, fn, *args):
         future = self.jobs.get(key)
@@ -572,6 +612,7 @@ class Wall:
 
     def tick(self):
         src = self.sources
+        self.finish_timelapse()
         self.local = self.update("Kilix cameras", 30, src.archive, "cameras") or []
         self.policies = self.update("Kilix policies", 30, src.archive, "policies") or {}
         self.custom = self.update("Kilix detectors", 30, src.archive, "detectors") or {}
@@ -587,7 +628,7 @@ class Wall:
             data.extend(self.update("Frigate events", 12, src.objects) or [])
             data.extend(self.update("Archived objects", 900, src.objects, True) or [])
         for name in self.names:
-            if not self.camera or (self.live and name == self.camera):
+            if not self.saver_on and (not self.camera or (self.live and name == self.camera)):
                 frigate = name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
                 self.update(
                     ("frame", name), 0.5 if self.live else 1, src.snapshot, name, frigate,
@@ -674,8 +715,10 @@ class Wall:
                     elif cam not in by_camera:
                         self.record_rows.append((cam, "No retained recordings"))
             self.history_signature = signature
+        self.check_saver()
         if self.camera:
-            if ready and self.history and self.selected is None and not self.live:
+            if (ready and self.history and self.selected is None and not self.live
+                    and self.timelapse_job is None):
                 # Prefer a clip or segment covering the clicked instant.
                 row = min(
                     self.history,
@@ -1032,6 +1075,10 @@ class Wall:
         self.layout[index] = min(max(y, low), high) / h
 
     def input(self, kind, x, y, value):
+        self.last_activity = time.monotonic()
+        if self.saver_on:
+            self.wake()
+            return True
         if self.drawing is not None:
             placed = self.drawing["placed"]
             if kind == 3 and value in (27, ord("q")):
@@ -1121,6 +1168,8 @@ class Wall:
                             self.start_drawing(self.context[2], selection[1], detector, label)
                         elif action in ("Show detection boxes", "Hide detection boxes"):
                             self.toggle_boxes()
+                        elif action == "Timelapse":
+                            self.open_timelapse(self.context[2])
                         elif selection[0] == "finding" and action.startswith("↻ Retrain "):
                             self.request_retrain(selection[1][3])
                         elif selection[0] == "finding" and (
@@ -1192,6 +1241,8 @@ class Wall:
     def draw(self, w, h, font):
         from PIL import Image, ImageDraw, ImageOps
 
+        if self.saver_on:
+            return self.draw_saver(w, h, font)
         im = Image.new("RGB", (w, h), "#10171c")
         d = ImageDraw.Draw(im)
         unit = font.size
@@ -1303,9 +1354,10 @@ class Wall:
                 text(
                     pad,
                     h - line * 2,
-                    dt.datetime.fromtimestamp(row[0]).strftime("%b %d  %H:%M:%S")
-                    + "   "
-                    + row[2]
+                    (row[2] if row[4] == "Timelapse" else
+                     dt.datetime.fromtimestamp(row[0]).strftime("%b %d  %H:%M:%S")
+                     + "   "
+                     + row[2])
                     + f"   {int(self.player.position) // 60}:{int(self.player.position) % 60:02d}"
                     + f" / {int(self.player.duration) // 60}:{int(self.player.duration) % 60:02d}",
                 )
@@ -1740,7 +1792,7 @@ class Wall:
                 if policy:
                     options.append("Disable motion" if policy.get("motion") else "Enable motion")
                 options += detector_options(self.custom, camera)
-                options += ["Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
+                options += ["Timelapse", "Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
             if selection[0] != "add":
@@ -1778,6 +1830,85 @@ class Wall:
             self.drawing["placed"] = placed
         return im.convert("RGBA")
 
+
+    def open_timelapse(self, camera):
+        """Play a camera's timelapse in the camera pane, looping; it is
+        rendered where the pictures are, then fetched like a clip."""
+        self.open(camera, time.time())
+        self.player.loop = True
+        self.timelapse_job = (camera, self.pool.submit(self.sources.timelapse, camera))
+        self.message(f"Making {camera}'s timelapse…")
+
+    def finish_timelapse(self):
+        if self.timelapse_job is None or not self.timelapse_job[1].done():
+            return
+        camera, job = self.timelapse_job
+        self.timelapse_job = None
+        if camera != self.camera or self.live or self.selected is not None:
+            return
+        try:
+            path, count = job.result()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.message(f"No timelapse for {camera}: {exc}")
+            return
+        self.feedback_until = 0
+        self.selected = (0.0, count / TIMELAPSE_FPS, f"Timelapse · {count} pictures", path, "Timelapse")
+        self.player.play(self.selected)
+        self.player.loop = True
+
+    # -- idle screensaver -------------------------------------------------
+    def saver_blocked(self):
+        """Video playing (a recording, a clip, or one camera live) or the
+        person mid-task keeps the screensaver away."""
+        playing = bool(self.camera and (self.live or (
+            self.player.row and not self.player.paused and not self.player.ended)))
+        return (playing or self.timelapse_job is not None or self.drawing is not None
+                or self.context is not None or self.dragging_camera is not None
+                or self.drag_divider is not None)
+
+    def saver_marks_now(self):
+        marks = (tuple(self.subjects[:1]), tuple(self.findings[:1]))
+        if self.saver_settings["wake_on_motion"]:
+            marks += (tuple(self.events[:1]),)
+        return marks
+
+    def check_saver(self):
+        now = time.monotonic()
+        if self.saver_on:
+            if self.saver_marks_now() != self.saver_marks:
+                self.wake()
+            return
+        if not self.saver_settings["enabled"] or self.saver_blocked():
+            if self.saver_blocked():
+                self.last_activity = now
+            return
+        if now - self.last_activity >= self.saver_settings["idle_minutes"] * 60:
+            self.saver_on = True
+            self.saver_marks = self.saver_marks_now()
+            self.saver_clock = now
+
+    def wake(self):
+        self.saver_on = False
+        self.saver = None
+        self.saver_marks = None
+        self.last_activity = time.monotonic()
+
+    def draw_saver(self, w, h, font):
+        if self.saver is None or (self.saver.w, self.saver.h) != (w, h):
+            self.saver = screensaver.FloatingPictures((w, h), font)
+        pictures = []
+        for kind, item in screensaver.choose(self.findings, self.subjects,
+                                             self.saver_settings["thumbnails"]):
+            image = self.cached_thumbnail(item, finding=kind == "finding")
+            when = dt.datetime.fromtimestamp(item[1]).strftime("%b %d %H:%M")
+            pictures.append((item, image, f"{item[2]} · {item[0]} · {when}"))
+        self.saver.set_pictures(pictures)
+        now = time.monotonic()
+        frame = self.saver.step(min(0.5, max(0.0, now - self.saver_clock)))
+        self.saver_clock = now
+        self.targets, self.media_targets, self.camera_tiles = [], [], []
+        self.context_targets = []
+        return frame.convert("RGBA")
 
     def message(self, message):
         self.feedback = message
@@ -1986,7 +2117,7 @@ def run(sources, config_path=CONFIG):
             del frame
             if not t.display_frame(pixels, w.value, h.value):
                 break
-            until = time.monotonic() + (0.13 if wall.camera else 0.40)
+            until = time.monotonic() + (0.1 if wall.saver_on else 0.13 if wall.camera else 0.40)
             while running and time.monotonic() < until:
                 kind = t.display_input(C.byref(x), C.byref(y), C.byref(v))
                 if kind:

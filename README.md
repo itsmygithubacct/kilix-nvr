@@ -201,14 +201,22 @@ Click **Camera wall** or press Escape to return. Press Q on the wall to exit.
 
 The display defaults to the local Kilix camera definitions and archive.
 For a remote recorder or a mixed installation, create
-`~/.config/kilix-nvr/display.json`. Both fields are optional:
+`~/.config/kilix-nvr/display.json`. Every field is optional:
 
 ```json
 {
   "recorder_ssh": "recorder.example",
-  "frigate_url": "http://frigate.example:5000"
+  "frigate_url": "http://frigate.example:5000",
+  "screensaver": {"idle_minutes": 5, "thumbnails": 5, "wake_on_motion": false}
 }
 ```
+
+After `idle_minutes` without input the wall shows a screensaver: detection
+pictures floating about, `thumbnails` of them in all, the latest finding of
+each custom detector first and then the most recent detections. Any key or
+click, a new detection or a new custom detection wakes it (new motion too,
+with `wake_on_motion`); `"enabled": false` turns it off. It never starts
+while a recording, clip or single camera's live view is playing.
 
 Use an SSH alias with non-interactive login as the recording user. The recorder
 needs Python 3 and FFmpeg. The workstation needs Kilix, Python 3 with Pillow,

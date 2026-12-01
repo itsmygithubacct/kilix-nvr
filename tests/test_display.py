@@ -594,6 +594,146 @@ class DisplayTests(unittest.TestCase):
             wall.player.stop()
             wall.pool.shutdown()
 
+    def test_screensaver_choice_and_settings(self):
+        import screensaver
+        findings = [("a", 9, "rat", "pestbook"), ("b", 8, "rat", "pestbook"),
+                    ("c", 7, "Bella", "petbook")]
+        detections = [("a", 6, "person"), ("b", 5, "dog"), ("c", 4, "cat"), ("d", 3, "bird")]
+        chosen = screensaver.choose(findings, detections, 5)
+        self.assertEqual(chosen, [("finding", findings[0]), ("finding", findings[2]),
+                                  ("detection", detections[0]), ("detection", detections[1]),
+                                  ("detection", detections[2])])
+        self.assertEqual(len(screensaver.choose(findings, detections, 1)), 1)
+        self.assertEqual(screensaver.settings(None),
+                         {"enabled": True, "idle_minutes": 5, "thumbnails": 5,
+                          "wake_on_motion": False})
+        self.assertEqual(screensaver.settings({"thumbnails": "many", "idle_minutes": 0,
+                                               "wake_on_motion": 1})["thumbnails"], 5)
+        font = ImageFont.truetype("DejaVuSans.ttf", 14)
+        saver = screensaver.FloatingPictures((400, 300), font)
+        picture = Image.new("RGB", (64, 36), "red")
+        saver.set_pictures([("k", picture, "rat · porch")])
+        first = dict(saver.cards["k"])
+        frame = saver.step(0.5)
+        self.assertEqual(frame.size, (400, 300))
+        self.assertNotEqual((first["x"], first["y"]),
+                            (saver.cards["k"]["x"], saver.cards["k"]["y"]))
+        saver.set_pictures([])
+        self.assertEqual(saver.cards, {})
+
+    def test_screensaver_after_idle_wakes_and_never_over_video(self):
+        sources = Mock()
+        sources.screensaver = {"idle_minutes": 1}
+        wall = display.Wall(sources)
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+        try:
+            wall.names = wall.events = []
+            wall.subjects = [("porch", 100.0, "person")]
+            wall.findings = [("porch", 90.0, "rat", "pestbook")]
+            wall.local_events = set()
+            wall.thumbnails[wall.subjects[0]] = (Image.new("RGB", (64, 36)), time.monotonic())
+            wall.thumbnails[wall.findings[0]] = (Image.new("RGB", (64, 36)), time.monotonic())
+            wall.check_saver()
+            self.assertFalse(wall.saver_on)
+            wall.last_activity -= 61
+            wall.check_saver()
+            self.assertTrue(wall.saver_on)
+            frame = wall.draw(800, 600, font)
+            self.assertEqual(frame.size, (800, 600))
+            self.assertEqual(len(wall.saver.cards), 2)
+            self.assertEqual(wall.targets, [])
+            # Any input wakes it and does nothing else.
+            self.assertTrue(wall.input(3, 0, 0, ord(" ")))
+            self.assertFalse(wall.saver_on)
+            # A new detection wakes it; so does a new custom detection.
+            for attribute, item in (("subjects", ("porch", 200.0, "dog")),
+                                    ("findings", ("porch", 210.0, "rat", "pestbook"))):
+                wall.last_activity -= 61
+                wall.check_saver()
+                self.assertTrue(wall.saver_on)
+                setattr(wall, attribute, [item] + getattr(wall, attribute))
+                wall.check_saver()
+                self.assertFalse(wall.saver_on)
+            # Motion wakes it only when asked.
+            wall.last_activity -= 61
+            wall.check_saver()
+            wall.events = [("porch", 300.0, "motion")]
+            wall.check_saver()
+            self.assertTrue(wall.saver_on)
+            wall.wake()
+            wall.saver_settings["wake_on_motion"] = True
+            wall.last_activity -= 61
+            wall.check_saver()
+            wall.events = [("porch", 400.0, "motion")] + wall.events
+            wall.check_saver()
+            self.assertFalse(wall.saver_on)
+            # Never while a video plays; a paused one may give way.
+            wall.camera = "porch"
+            wall.player.row = (0, 10, "Recording", "/x", "Frigate")
+            wall.player.paused = False
+            wall.last_activity -= 61
+            wall.check_saver()
+            self.assertFalse(wall.saver_on)
+            wall.player.paused = True
+            wall.last_activity -= 61
+            wall.check_saver()
+            self.assertTrue(wall.saver_on)
+            wall.wake()
+            wall.live = True
+            wall.last_activity -= 61
+            wall.check_saver()
+            self.assertFalse(wall.saver_on)
+            # Off when disabled.
+            wall.camera, wall.live = None, False
+            wall.saver_settings["enabled"] = False
+            wall.last_activity -= 61
+            wall.check_saver()
+            self.assertFalse(wall.saver_on)
+        finally:
+            wall.player.row = None
+            wall.player.stop()
+            wall.pool.shutdown()
+
+    def test_timelapse_plays_in_the_camera_pane(self):
+        import concurrent.futures
+        sources = Mock()
+        wall = display.Wall(sources)
+        try:
+            wall.names = wall.events = []
+            wall.local = {"porch": {}}
+            wall.policies = {}
+            wall.custom = {}
+            wall.findings = []
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.draw(1000, 800, font)
+            wall.context = (10, 10, "porch", ("snapshot", None))
+            wall.draw(1000, 800, font)
+            entry = [box for box, action in wall.context_targets if action == "Timelapse"]
+            self.assertEqual(len(entry), 1)
+            done = concurrent.futures.Future()
+            done.set_result(("/run/user/1/kilix-nvr-timelapse-porch.mp4", 16))
+            wall.pool.submit = Mock(return_value=done)
+            with patch.object(wall.player, "play") as play:
+                box = entry[0]
+                wall.input(1, box[0] + 2, box[1] + 2, 0)
+                self.assertEqual(wall.camera, "porch")
+                self.assertTrue(wall.player.loop)
+                wall.finish_timelapse()
+                row = play.call_args[0][0]
+                self.assertEqual(row, (0.0, 2.0, "Timelapse · 16 pictures",
+                                       "/run/user/1/kilix-nvr-timelapse-porch.mp4", "Timelapse"))
+                self.assertTrue(wall.player.loop)
+            # A camera without pictures says so.
+            failed = concurrent.futures.Future()
+            failed.set_exception(ValueError("porch has no timelapse pictures yet"))
+            wall.pool.submit = Mock(return_value=failed)
+            wall.open_timelapse("porch")
+            wall.finish_timelapse()
+            self.assertIn("no timelapse pictures", wall.feedback)
+        finally:
+            wall.player.stop()
+            wall.pool.shutdown()
+
     def test_maximize_pane_and_escape(self):
         wall = display.Wall(Mock())
         try:

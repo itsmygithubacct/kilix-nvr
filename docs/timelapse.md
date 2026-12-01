@@ -17,5 +17,9 @@ the last two days whose video still exists; `kilix-nvr timelapse
 install-timer` runs it every 10 minutes from a systemd user timer, which
 is well inside the two hours of video even a motion-clips camera keeps.
 
+On the camera wall, right-click a camera and choose **Timelapse**: the
+video is rendered where the pictures are (over SSH for a remote recorder)
+and plays in the camera pane at 8 pictures a second, looping.
+
 Stills are stored under `<KILIX_NVR_HOME>/timelapse/<camera>/` and
 settings in `state/timelapse.json`. Retention never deletes them.

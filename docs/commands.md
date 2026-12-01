@@ -124,6 +124,12 @@ install a model as a custom detector on chosen cameras. Projects stay in
   moment; motion clips and recordings open with it off.
 - **Notifications** appear in a band under the camera name, above the
   picture, clear of the playback controls and progress bar.
+- **Timelapse:** a recorder camera's right-click menu has **Timelapse**,
+  which renders the camera's timelapse on the recorder and plays it in the
+  camera pane, looping ([timelapse.md](timelapse.md)).
+- **Screensaver:** after a few idle minutes, detection pictures float over
+  the wall until a key, a click or a new detection; settings in
+  `display.json` (README, "Camera wall").
 - **Manage cameras** while the camera manager is already open brings its
   window to the front.
 
