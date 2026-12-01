@@ -1347,14 +1347,15 @@ class Wall:
             boundary, custom_bottom, record_top = edges
             custom_top = self.panel_boundary = boundary
             self.custom_boundary, self.record_boundary = custom_bottom, record_top
-        self.subject_page = max(0, (record_top - custom_bottom - line - pad) // line)
-        self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
         caption = card_font.size + 2
         # A card is as tall as its thumbnail or its stacked captions: Motion
         # clips has camera, time, type; Custom detections adds the camera
         # under a group's head and a verdict line.
         clip_step = max(thumb_h, 3 * caption) + pad
         custom_step = max(thumb_h, 5 * caption) + pad
+        # Detections are cards too, laid out as Motion clips is.
+        self.subject_page = card_cols * max(0, (record_top - custom_bottom - line - pad) // clip_step)
+        self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
         self.clip_page = card_cols * max(1, (boundary - line - pad) // clip_step)
         # A finding someone marked wrong is training material now, not a
         # detection: it leaves the panel (and its group's count) at once.
@@ -1365,11 +1366,20 @@ class Wall:
         self.custom_page = card_cols * max(1, (custom_bottom - custom_top - line - pad) // custom_step)
         self.custom_offset = max(0, min(self.custom_offset, len(self.custom_rows) - self.custom_page))
         record_rows_fit = max(1, (h - record_top - line - pad) // line)
-        # Two columns when the list overflows and both fit side by side.
-        widest = max([d.textlength(f"▾ {cam}", font=font) for cam in self.names] +
-                     [d.textlength("    12/31 23:59:59   Motion clip", font=font)])
-        self.record_cols = 2 if (len(self.record_rows) > record_rows_fit
-                                 and w - split >= 2 * (widest + 4 * pad)) else 1
+        # Two columns when the list overflows and both fit side by side, in
+        # the smaller card font if that is what makes them fit.
+        def widest(face):
+            return max([d.textlength(f"▾ {cam}", font=face) for cam in self.names] +
+                       [d.textlength("  12/31 23:59:59  Motion clip", font=face)])
+
+        self.record_font = font
+        self.record_cols = 1
+        if len(self.record_rows) > record_rows_fit:
+            small = font.font_variant(size=max(12, round(unit * 0.72)))
+            for face in (font, small):
+                if w - split >= 2 * (widest(face) + 2 * pad):
+                    self.record_cols, self.record_font = 2, face
+                    break
         self.record_rows_per_col = record_rows_fit
         self.record_page = record_rows_fit * self.record_cols
         if self.motion_anchor:
@@ -1457,11 +1467,22 @@ class Wall:
             text(split + pad, custom_bottom + line + pad, "No retained detections", muted)
         rows = self.detection_rows[self.subject_offset:self.subject_offset + self.subject_page]
         for i, (kind, item) in enumerate(rows):
-            y = custom_bottom + line + pad + i * line
-            box = (split, y, w, y + line)
+            y = custom_bottom + line + pad + (i // card_cols) * clip_step
+            left = split + (i % card_cols) * (w - split) // card_cols
+            right = split + ((i % card_cols) + 1) * (w - split) // card_cols
+            box = (left, y, right, min(record_top, y + clip_step))
             cam, stamp, label = item[:3]
-            when = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-            text(split + pad, y, f"{when}   {cam} · {label}", ink)
+            thumb = (left + pad, y, left + pad + thumb_w, y + thumb_h)
+            d.rectangle(thumb, fill="#253239")
+            image = self.cached_thumbnail(tuple(item[:3]))
+            if image is not None:
+                picture(image, thumb)
+            tx = thumb[2] + pad
+            colour = accent if label == "person" else muted
+            d.text((tx, y), cam, font=card_font, fill=ink)
+            d.text((tx, y + caption), dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"),
+                   font=card_font, fill=colour)
+            d.text((tx, y + 2 * caption), label, font=card_font, fill=colour)
             self.targets.append((box, self.open_subject, (item,)))
             self.media_targets.append((box, cam, ("event", item)))
         end()
@@ -1522,20 +1543,16 @@ class Wall:
                 d.line((x0, y, x0, y + line), fill="#41545d")
             if row is None:
                 marker = "▾" if cam in self.expanded_recordings else "▸"
-                text(x0 + pad, y, f"{marker} {cam}", ink)
+                d.text((x0 + pad, y), f"{marker} {cam}", font=self.record_font, fill=ink)
                 self.targets.append(((x0, y, x1, y + line), self.toggle_recordings, (cam,)))
                 continue
             if isinstance(row, str):
-                text(x0 + 3 * pad, y, row, muted)
+                d.text((x0 + 3 * pad, y), row, font=self.record_font, fill=muted)
                 continue
             self.media_targets.append(((x0, y, x1, y + line), cam, ("row", row)))
             stamp = dt.datetime.fromtimestamp(row[0]).strftime("%m/%d %H:%M:%S")
-            text(
-                x0 + pad,
-                y,
-                f"    {stamp}   {row[4]}",
-                accent if row == self.selected else ink,
-            )
+            d.text((x0 + pad, y), f"  {stamp}  {row[4]}", font=self.record_font,
+                   fill=accent if row == self.selected else ink)
             self.targets.append(
                 ((x0, y, x1, y + line), self.open_recording, (cam, row))
             )

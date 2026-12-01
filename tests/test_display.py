@@ -250,8 +250,10 @@ class DisplayTests(unittest.TestCase):
             # One card per detector, newest detector first, each with a thumbnail.
             self.assertEqual([f[3] for f in wall.custom_rows], ["parcels", "plates"])
             self.assertEqual(wall.custom_groups, {wall.custom_rows[0]: 1, wall.custom_rows[1]: 2})
-            self.assertTrue(all(finding for _, finding in thumbs))
-            self.assertEqual({e[3] for e, _ in thumbs}, {"parcels", "plates"})
+            found = [e for e, finding in thumbs if finding]
+            self.assertEqual({e[3] for e in found}, {"parcels", "plates"})
+            # Detections are thumbnail cards as well.
+            self.assertIn((("front", now - 1, "dog"), False), thumbs)
             toggles = [args for _, action, args in wall.targets
                        if action == wall.toggle_detector]
             self.assertEqual(toggles, [("parcels",), ("plates",)])
@@ -709,11 +711,13 @@ class DisplayTests(unittest.TestCase):
             wall.local, wall.frigate = ["front"], {}
             rows = [(i * 60.0, i * 60.0 + 60, "Recording", f"p{i}", "Kilix") for i in range(60)]
             font = ImageFont.truetype("DejaVuSans.ttf", 16)
-            for count, width, expected in ((3, 2400, 1), (60, 2400, 2), (60, 700, 1)):
+            # A narrow pane (1000 wide here) gets two columns in the smaller font.
+            for count, width, expected in ((3, 2400, 1), (60, 2400, 2), (60, 1000, 2), (60, 700, 1)):
                 wall.record_rows = [("front", None)] + [("front", r) for r in rows[:count]]
                 wall.record_scroll = 0
                 wall.draw(width, 900, font)
                 self.assertEqual(wall.record_cols, expected, (count, width))
+                self.assertEqual(wall.record_font.size < font.size, width == 1000)
                 opened = [box for box, action, _ in wall.targets if action == wall.open_recording]
                 lefts = sorted({box[0] for box in opened})
                 self.assertEqual(len(lefts), expected)
