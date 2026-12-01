@@ -350,6 +350,9 @@ bool knvr_store_finding_repeats(const knvr_store *store,
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
                             int repeat, bool *stored);
 
+/* The id of the row this connection inserted last (0 for none). */
+int64_t knvr_store_last_id(const knvr_store *store);
+
 /* Newest first; "" or NULL for any camera or detector. */
 bool knvr_store_findings(const knvr_store *store, const char *camera,
                          const char *detector, knvr_finding *out,

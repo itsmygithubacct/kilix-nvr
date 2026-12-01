@@ -96,6 +96,18 @@ if "$command_path" verdict seven agree 2>/dev/null; then exit 1; fi
 if "$command_path" verdict 7 maybe 2>/dev/null; then exit 1; fi
 "$command_path" retrain plates | grep -q '^asked for plates'
 if "$command_path" retrain 2>/dev/null; then exit 1; fi
+# A box drawn by hand: the frame is kept and the finding is confirmed.
+python3 -c 'import sys,zlib,struct
+def chunk(k,b): return struct.pack(">I",len(b))+k+b+struct.pack(">I",zlib.crc32(k+b))
+raw=b"".join(b"\0"+b"\0\0\0"*32 for _ in range(18))
+sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",32,18,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b""))' > "$scratch/drawn.png"
+"$command_path" label porch plates plate 4,2,10,8 --frame 32x18 --at 1700000000 \
+    < "$scratch/drawn.png" | grep -q 'drawn by hand'
+cmp -s "$scratch/drawn.png" "$KILIX_NVR_HOME/labels/porch-1700000000.png"
+"$command_path" findings --tsv | grep -q 'plate'
+if "$command_path" label porch plates plate 30,2,10,8 --frame 32x18 < "$scratch/drawn.png" 2>/dev/null; then exit 1; fi
+if echo nope | "$command_path" label porch plates plate 4,2,10,8 --frame 32x18 2>/dev/null; then exit 1; fi
+if "$command_path" label nobody plates plate 4,2,10,8 --frame 32x18 < "$scratch/drawn.png" 2>/dev/null; then exit 1; fi
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
 "$command_path" remove porch
 test -z "$("$command_path" detector list --tsv)"

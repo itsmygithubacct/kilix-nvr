@@ -172,16 +172,30 @@ class Sources:
         return self.nvr(["verdict", str(int(finding_id)), verdict]
                         + (["--label", label] if label else []))
 
-    def nvr(self, args):
+    def detector_labels(self, name):
+        """The classes a custom detector reports."""
+        return list(self.archive("detector_labels", name) or [])
+
+    def add_label(self, camera, detector, label, image, box, at):
+        """Send a box a person drew on `image` (a PIL image) to the
+        recorder: a confirmed finding, with the frame kept for training."""
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        args = ["label", camera, detector, label, ",".join(str(int(v)) for v in box),
+                "--frame", f"{image.width}x{image.height}", "--at", str(int(at))]
+        return self.nvr(args, out.getvalue())
+
+    def nvr(self, args, data=None):
         """Run a kilix-nvr command where the recorder is."""
         if self.host:
             cmd = self.ssh + ['PATH="$HOME/.local/bin:$PATH" ' + shlex.join(["kilix-nvr", *args])]
         else:
             cmd = [os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr"), *args]
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        done = subprocess.run(cmd, capture_output=True, input=data, timeout=30)
+        stdout, stderr = done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
         if done.returncode != 0:
-            raise OSError((done.stderr or done.stdout).strip()[-200:] or f"kilix-nvr {args[0]} failed")
-        return done.stdout.strip()
+            raise OSError((stderr or stdout).strip()[-200:] or f"kilix-nvr {args[0]} failed")
+        return stdout.strip()
 
     def finding_thumbnail(self, finding):
         from PIL import Image
@@ -487,6 +501,10 @@ class Wall:
         self.custom_groups = {}
         self.finding_info = {}
         self.finding_boxes = {}
+        self.detector_labels = {}
+        # A box being drawn by hand: camera, detector, label, the frozen
+        # picture and its moment; where it is shown, and the drag so far.
+        self.drawing = None
         self.pending_verdicts = {}
         self.subjects = []
         self.findings = []
@@ -848,6 +866,59 @@ class Wall:
         boxes) rather than the recorder."""
         return name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
 
+    def attached_detectors(self, camera):
+        custom = self.custom if isinstance(self.custom, dict) else {}
+        return sorted((custom.get("attached") or {}).get(camera, []))
+
+    def labels_of(self, detector):
+        if detector not in self.detector_labels:
+            try:
+                self.detector_labels[detector] = self.sources.detector_labels(detector)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                self.message(f"Could not ask {detector} for its classes: {exc}")
+                return []
+        return self.detector_labels[detector]
+
+    def picture_of(self, camera, selection):
+        """The picture a right-click was on, frozen, and its moment."""
+        if selection[0] == "snapshot" and selection[1] is not None:
+            return selection[1].copy(), time.time()
+        if selection[0] == "row" and self.player.frame is not None and self.camera == camera:
+            return self.player.frame.copy(), selection[1][0] + self.player.position
+        return None, None
+
+    def start_drawing(self, camera, selection, detector, label):
+        image, at = self.picture_of(camera, selection)
+        if image is None:
+            self.message("No picture to draw on yet; try again in a moment")
+            return
+        self.drawing = {"camera": camera, "detector": detector, "label": label,
+                        "image": image, "at": at, "placed": None, "start": None, "end": None}
+
+    def finish_drawing(self):
+        drawing, self.drawing = self.drawing, None
+        (x0, y0), (x1, y1) = drawing["start"], drawing["end"]
+        left, top, right, bottom = drawing["placed"]
+        sx = drawing["image"].width / max(1, right - left)
+        sy = drawing["image"].height / max(1, bottom - top)
+        x0, x1 = sorted((min(max(x0, left), right), min(max(x1, left), right)))
+        y0, y1 = sorted((min(max(y0, top), bottom), min(max(y1, top), bottom)))
+        box = (round((x0 - left) * sx), round((y0 - top) * sy),
+               max(2, round((x1 - x0) * sx)), max(2, round((y1 - y0) * sy)))
+        box = (min(box[0], drawing["image"].width - box[2]),
+               min(box[1], drawing["image"].height - box[3]), box[2], box[3])
+
+        def send():
+            try:
+                self.sources.add_label(drawing["camera"], drawing["detector"], drawing["label"],
+                                       drawing["image"], box, drawing["at"])
+                self.message(f"Added {drawing['label']} for {drawing['detector']}; "
+                             "it goes into the next training round")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                self.message("Could not add the detection: " + str(exc))
+            self.next["Kilix findings"] = 0
+        self.pool.submit(send)
+
     def toggle_maximized(self, pane):
         self.maximized = None if self.maximized == pane else pane
 
@@ -891,6 +962,22 @@ class Wall:
         self.layout[index] = min(max(y, low), high) / h
 
     def input(self, kind, x, y, value):
+        if self.drawing is not None:
+            placed = self.drawing["placed"]
+            if kind == 3 and value in (27, ord("q")):
+                self.drawing = None
+                self.message("Not added")
+            elif kind == 1 and placed and placed[0] <= x < placed[2] and placed[1] <= y < placed[3]:
+                self.drawing["start"] = self.drawing["end"] = (x, y)
+            elif kind in (5, 6) and self.drawing["start"]:
+                self.drawing["end"] = (x, y)
+                if kind == 6:
+                    (x0, y0), (x1, y1) = self.drawing["start"], self.drawing["end"]
+                    if abs(x1 - x0) >= 6 and abs(y1 - y0) >= 6:
+                        self.finish_drawing()
+                    else:
+                        self.drawing["start"] = self.drawing["end"] = None
+            return True
         if self.drag_divider is not None:
             if kind in (5, 6):
                 self.resize_panels(x, y)
@@ -934,7 +1021,15 @@ class Wall:
                 for (left, top, right, bottom), action in self.context_targets:
                     if left <= x < right and top <= y < bottom:
                         selection = self.context[3]
-                        if action in ("Show detection boxes", "Hide detection boxes"):
+                        if action == "Add detection ›":
+                            x0, y0, camera, picked = self.context
+                            self.context = (x0, y0, camera, ("add", picked))
+                            self.context_targets = []
+                            return True
+                        if selection[0] == "add":
+                            detector, _, label = action.partition(" › ")
+                            self.start_drawing(self.context[2], selection[1], detector, label)
+                        elif action in ("Show detection boxes", "Hide detection boxes"):
                             self.toggle_boxes()
                         elif selection[0] == "finding" and action.startswith("↻ Retrain "):
                             self.request_retrain(selection[1][3])
@@ -1088,6 +1183,7 @@ class Wall:
                 frame = self.results.get(("frame", self.camera))
                 if frame:
                     placed = picture(frame, (pad, line * 2, split - pad, h - line * 4))
+                    self.media_targets.append((placed, self.camera, ("snapshot", frame)))
                     if not self.frigate_picture(self.camera):
                         overlay(placed, self.boxes_at(self.camera))
                 failed = ("frame", self.camera) in self.errors
@@ -1463,12 +1559,17 @@ class Wall:
         if self.context:
             x, y, camera, selection = self.context
             options = []
-            if selection[0] == "finding":
+            if selection[0] == "add":
+                options = [f"{name} › {label}" for name in self.attached_detectors(camera)
+                           for label in self.labels_of(name)]
+                if not options:
+                    options = ["(no classes to offer)"]
+            elif selection[0] == "finding":
                 options += verdict_options(selection[1], self.finding_info.get(selection[1]),
                                            self.findings)
             elif selection[1] is not None:
                 options.append("Save as…")
-            if camera in self.local:
+            if camera in self.local and selection[0] != "add":
                 policy = self.policies.get(camera) if isinstance(self.policies, dict) else None
                 if policy:
                     options.append("Disable motion" if policy.get("motion") else "Enable motion")
@@ -1476,7 +1577,10 @@ class Wall:
                 options += ["Paint motion mask", "Configure", "Detectors", "Edit streams", "Check video",
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
-            options.append("Hide detection boxes" if self.show_boxes else "Show detection boxes")
+            if selection[0] != "add":
+                if selection[0] in ("snapshot", "row") and self.attached_detectors(camera):
+                    options.insert(0, "Add detection ›")
+                options.append("Hide detection boxes" if self.show_boxes else "Show detection boxes")
             options.append("Cancel")
             step = min(line + pad, max(1, h // (len(options) + 1)))
             width = min(w, int(max(d.textlength(label, font=font) for label in [camera, *options])) + 4 * pad)
@@ -1489,8 +1593,23 @@ class Wall:
             for i, action in enumerate(options, 1):
                 yy = top + i * step
                 text(left+pad, yy+2, action)
-                if action != "Cancel":
+                if action not in ("Cancel", "(no classes to offer)"):
                     self.context_targets.append(((left, yy, left+width, yy+step), action))
+        if self.drawing is not None:
+            drawing = self.drawing
+            d.rectangle((0, 0, w, h), fill="#10171c")
+            text(pad, pad, f"Drag a box around {drawing['label']} ({drawing['detector']} · "
+                           f"{drawing['camera']})   ·   Esc cancels", accent)
+            placed = drawing["placed"] = picture(drawing["image"], (pad, line + pad, w - pad, h - pad))
+            if drawing["start"] and drawing["end"]:
+                d.rectangle((min(drawing["start"][0], drawing["end"][0]),
+                             min(drawing["start"][1], drawing["end"][1]),
+                             max(drawing["start"][0], drawing["end"][0]),
+                             max(drawing["start"][1], drawing["end"][1])),
+                            outline="#ffd166", width=3)
+            self.targets = []
+            self.media_targets = []
+            self.drawing["placed"] = placed
         return im.convert("RGBA")
 
 

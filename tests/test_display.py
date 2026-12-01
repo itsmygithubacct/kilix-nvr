@@ -384,6 +384,87 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(wall.boxes_at("yard", now - 52), [])
         wall.pool.shutdown()
 
+    def test_draw_a_detection_by_hand(self):
+        src = Mock(api="")
+        src.archive.side_effect = lambda action, *args: []
+        src.detector_labels.return_value = ["Bella", "Rover"]
+        src.add_label.return_value = "finding 9: Bella, drawn by hand"
+        wall = display.Wall(src)
+        try:
+            wall.local, wall.frigate, wall.names, wall.events = ["yard", "gate"], {}, ["yard", "gate"], []
+            wall.custom = {"available": ["pets"], "attached": {"yard": ["pets"]}}
+            frame = Image.new("RGB", (640, 360), "green")
+            wall.results[("frame", "yard")] = frame
+            wall.results[("frame", "gate")] = frame
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.draw(1000, 800, font)
+            tiles = dict((name, box) for box, name in wall.camera_tiles)
+            # Only a camera with a detector attached offers it.
+            gate = tiles["gate"]
+            wall.input(4, gate[0] + 5, gate[1] + 40, 0)
+            wall.draw(1000, 800, font)
+            self.assertNotIn("Add detection ›", [a for _, a in wall.context_targets])
+            wall.context = None
+            yard = tiles["yard"]
+            wall.input(4, yard[0] + 5, yard[1] + 40, 0)
+            wall.draw(1000, 800, font)
+            add = [b for b, a in wall.context_targets if a == "Add detection ›"][0]
+            wall.input(1, add[0] + 1, add[1] + 1, 0)
+            wall.draw(1000, 800, font)
+            # Which detector, and which of its classes.
+            self.assertEqual([a for _, a in wall.context_targets], ["pets › Bella", "pets › Rover"])
+            first = wall.context_targets[0][0]
+            wall.input(1, first[0] + 1, first[1] + 1, 0)
+            self.assertEqual((wall.drawing["detector"], wall.drawing["label"]), ("pets", "Bella"))
+            wall.results[("frame", "yard")] = Image.new("RGB", (640, 360), "red")   # live moves on
+            wall.draw(1000, 800, font)
+            left, top, right, bottom = wall.drawing["placed"]
+            # Drag a box over the middle quarter of the frozen picture.
+            cx = lambda f: left + f * (right - left)
+            cy = lambda f: top + f * (bottom - top)
+            wall.input(1, cx(0.25), cy(0.25), 0)
+            wall.input(5, cx(0.5), cy(0.5), 0)
+            wall.input(6, cx(0.75), cy(0.75), 0)
+            self.assertIsNone(wall.drawing)
+            wall.pool.shutdown(wait=True)
+            camera, detector, label, image, box, at = src.add_label.call_args.args
+            self.assertEqual((camera, detector, label), ("yard", "pets", "Bella"))
+            self.assertEqual(image.getpixel((0, 0)), (0, 128, 0))      # the frozen frame
+            for got, want in zip(box, (160, 90, 320, 180)):
+                self.assertLessEqual(abs(got - want), 3)
+            self.assertIn("Added Bella", wall.feedback)
+        finally:
+            wall.pool.shutdown()
+        # Esc, or a click without a drag, adds nothing.
+        wall = display.Wall(src)
+        wall.drawing = {"camera": "yard", "detector": "pets", "label": "Bella", "at": 1,
+                        "image": frame, "placed": (0, 0, 100, 100), "start": None, "end": None}
+        wall.input(1, 10, 10, 0)
+        wall.input(6, 11, 11, 0)
+        self.assertIsNotNone(wall.drawing)
+        wall.input(3, 0, 0, 27)
+        self.assertIsNone(wall.drawing)
+        wall.pool.shutdown()
+
+    def test_archive_drawn_frames_and_detector_classes(self):
+        import archive
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "labels").mkdir()
+            (root / "labels" / "yard-100.png").write_bytes(b"png")
+            (root / "state").mkdir()
+            script = root / "detect"
+            script.write_text("#!/bin/sh\n[ \"$1\" = --labels ] && printf 'Bella\\nRover\\n'\n")
+            script.chmod(0o700)
+            (root / "state/service.env").write_text(f"KILIX_DETECTOR_PETS={script}\n")
+            with patch.object(archive, "ROOT", root), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("KILIX_DETECTOR_PETS", None)
+                self.assertEqual(archive.drawn_frame("yard", "100.0"), root / "labels/yard-100.png")
+                self.assertIsNone(archive.drawn_frame("yard", 101))
+                self.assertEqual(archive.detector_labels("pets"), ["Bella", "Rover"])
+                with self.assertRaises(ValueError):
+                    archive.detector_labels("../x")
+
     def test_archive_boxes_are_fractions_of_the_frame(self):
         import sqlite3
         con = sqlite3.connect(":memory:")

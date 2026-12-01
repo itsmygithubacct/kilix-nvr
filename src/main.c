@@ -102,6 +102,9 @@ static int usage(FILE *stream)
         "                          say whether a finding was right (and what\n"
         "                          it really was), for training the detector\n"
         "  retrain <detector>      ask the training machine to retrain now\n"
+        "  label <name> <detector> <class> X,Y,W,H --frame WxH [--at T] < F.png\n"
+        "                          a box a person drew on that frame: stored\n"
+        "                          as a confirmed finding, for training\n"
         "  sweep [name] [--budget SECONDS] [--verbose]\n"
         "                          run sweep detectors over retained video\n"
         "  prune [--dry-run] [--cap-mb N]\n"
@@ -545,6 +548,7 @@ static int command_detector(knvr_config *config, int argc, char **argv);
 static int command_findings(int argc, char **argv);
 static int command_verdict(int argc, char **argv);
 static int command_retrain(int argc, char **argv);
+static int command_label(knvr_config *config, int argc, char **argv);
 static int command_sweep(knvr_config *config, int argc, char **argv);
 
 #define ZONE_POLYGON_MAX 64
@@ -705,6 +709,8 @@ int main(int argc, char **argv)
         status = command_verdict(argc - 2, argv + 2);
     } else if (strcmp(command, "retrain") == 0) {
         status = command_retrain(argc - 2, argv + 2);
+    } else if (strcmp(command, "label") == 0) {
+        status = command_label(config, argc - 2, argv + 2);
     } else if (strcmp(command, "sweep") == 0) {
         status = command_sweep(config, argc - 2, argv + 2);
     } else if (strcmp(command, "remove") == 0) {
@@ -2175,6 +2181,134 @@ static int command_retrain(int argc, char **argv)
     if (ok) {
         (void)printf("asked for %s to be retrained\n", argv[0]);
     }
+    return ok ? 0 : 1;
+}
+
+/* "A,B,C,D" or "AxB" into ints. */
+static bool parse_ints(const char *text, int *out, int count, char separator)
+{
+    const char *at = text;
+
+    for (int i = 0; i < count; i++) {
+        char *end = NULL;
+        long value = strtol(at, &end, 10);
+
+        if (end == at || value < 0 || value > 100000 ||
+            (i + 1 < count ? *end != separator : *end != '\0')) {
+            return false;
+        }
+        out[i] = (int)value;
+        at = end + 1;
+    }
+    return true;
+}
+
+static int command_label(knvr_config *config, int argc, char **argv)
+{
+    knvr_camera camera;
+    knvr_finding finding;
+    knvr_store *store = NULL;
+    char directory[KNVR_PATH_MAX];
+    char path[KNVR_PATH_MAX + KNVR_NAME_MAX + 48];
+    char partial[sizeof(path) + 8];
+    int box[4], frame[2] = {0, 0};
+    int64_t at = (int64_t)time(NULL);
+    static unsigned char image[32u * 1024u * 1024u];
+    size_t length;
+    FILE *out;
+    bool ok;
+
+    if (argc < 4 || !parse_ints(argv[3], box, 4, ',')) {
+        return usage(stderr);
+    }
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--frame") == 0 && i + 1 < argc &&
+            parse_ints(argv[i + 1], frame, 2, 'x')) {
+            i++;
+        } else if (strcmp(argv[i], "--at") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long long value = strtoll(argv[++i], &end, 10);
+
+            if (*end != '\0' || value <= 0) {
+                return usage(stderr);
+            }
+            at = (int64_t)value;
+        } else {
+            return usage(stderr);
+        }
+    }
+    if (!knvr_config_get(config, argv[0], &camera)) {
+        (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", argv[0]);
+        return 2;
+    }
+    if (frame[0] < 16 || frame[1] < 16 || box[2] < 2 || box[3] < 2 ||
+        box[0] + box[2] > frame[0] || box[1] + box[3] > frame[1]) {
+        (void)fprintf(stderr, "kilix-nvr: the box must lie inside a --frame "
+                              "of at least 16x16\n");
+        return 2;
+    }
+    if (strlen(argv[1]) >= KNVR_STORE_LABEL_MAX ||
+        strpbrk(argv[1], "/\t\n ") != NULL || argv[1][0] == '\0' ||
+        strlen(argv[2]) >= KNVR_STORE_LABEL_MAX ||
+        strpbrk(argv[2], "\t\n") != NULL || argv[2][0] == '\0') {
+        (void)fprintf(stderr, "kilix-nvr: that detector or class is not usable\n");
+        return 2;
+    }
+    length = fread(image, 1u, sizeof(image), stdin);
+    if (length < 8u || memcmp(image, "\x89PNG\r\n\x1a\n", 8u) != 0 ||
+        !feof(stdin)) {
+        (void)fprintf(stderr, "kilix-nvr: the frame (a PNG under 32 MB) "
+                              "goes on standard input\n");
+        return 2;
+    }
+    /* The very picture the box was drawn on: footage at that second may
+     * be a frame off, and a moving animal would leave the box. */
+    if (!knvr_paths_subdir(directory, sizeof(directory), "labels")) {
+        (void)fprintf(stderr, "kilix-nvr: cannot make the labels folder\n");
+        return 1;
+    }
+    (void)snprintf(path, sizeof(path), "%s/%s-%lld.png", directory, argv[0],
+                   (long long)at);
+    (void)snprintf(partial, sizeof(partial), "%s.part", path);
+    out = fopen(partial, "wb");
+    if (out == NULL || fwrite(image, 1u, length, out) != length ||
+        fclose(out) != 0 || chmod(partial, 0600) != 0 ||
+        rename(partial, path) != 0) {
+        (void)fprintf(stderr, "kilix-nvr: cannot store the frame\n");
+        (void)remove(partial);
+        return 1;
+    }
+    (void)memset(&finding, 0, sizeof(finding));
+    (void)snprintf(finding.camera, sizeof(finding.camera), "%s", argv[0]);
+    (void)snprintf(finding.detector, sizeof(finding.detector), "%s", argv[1]);
+    (void)snprintf(finding.label, sizeof(finding.label), "%s", argv[2]);
+    (void)snprintf(finding.mode, sizeof(finding.mode), "%s", "manual");
+    finding.at = at;
+    finding.score = 1.0f;
+    finding.x = box[0];
+    finding.y = box[1];
+    finding.w = box[2];
+    finding.h = box[3];
+    finding.frame_w = frame[0];
+    finding.frame_h = frame[1];
+    if (!knvr_store_open(&store, NULL)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        return 1;
+    }
+    ok = knvr_store_add_finding(store, &finding, 0, NULL);
+    if (ok) {
+        const int64_t id = knvr_store_last_id(store);
+
+        ok = id > 0 && knvr_store_set_verdict(store, id, "agree", "", at);
+        if (ok) {
+            (void)printf("finding %lld: %s, drawn by hand\n", (long long)id,
+                         argv[2]);
+        }
+    }
+    if (!ok) {
+        (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_store_error(store));
+    }
+    knvr_store_close(store);
     return ok ? 0 : 1;
 }
 

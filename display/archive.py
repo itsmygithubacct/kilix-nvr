@@ -5,6 +5,8 @@ import datetime
 import json
 import os
 import re
+import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -62,6 +64,35 @@ def custom_detectors():
         except sqlite3.OperationalError:
             pass  # a policy DB from before custom detectors
     return {"available": sorted(found), "attached": attached}
+
+
+def detector_labels(name):
+    """The classes custom detector `name` reports (its --labels), found the
+    way the recorder finds it."""
+    if not DETECTOR_NAME.fullmatch(name or ""):
+        raise ValueError("not a detector name")
+    key = "KILIX_DETECTOR_" + name.upper().replace("-", "_")
+    command = os.environ.get(key)
+    if not command:
+        try:
+            for line in (ROOT / "state/service.env").read_text().splitlines():
+                if line.split("=", 1)[0].strip() == key:
+                    command = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            pass
+    command = command or shutil.which("kilix-detect-" + name, path=os.pathsep.join(
+        [os.environ.get("PATH", ""), str(Path("~/.local/bin").expanduser())]))
+    if not command:
+        raise FileNotFoundError(f"no kilix-detect-{name}")
+    out = subprocess.run(shlex.split(command) + ["--labels"], capture_output=True, text=True,
+                         timeout=60, check=True).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def drawn_frame(camera, at):
+    """The frame a person drew a box on (kilix-nvr label), if this was one."""
+    path = ROOT / "labels" / f"{camera}-{int(float(at))}.png"
+    return path if path.is_file() else None
 
 
 CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
@@ -249,7 +280,8 @@ def footage_at(camera, at):
 def finding_thumbnail(camera, at):
     """A small JPEG of the moment a custom detector reported, for the camera
     wall's Custom detections panel."""
-    path, offset = footage_at(camera, at)
+    drawn = drawn_frame(camera, at)
+    path, offset = (str(drawn), 0.0) if drawn else footage_at(camera, at)
     if not path:
         raise FileNotFoundError("no retained video at that moment")
     subprocess.run(
@@ -380,7 +412,12 @@ def read_archive(action, camera="", stamp=""):
         return candidates(camera, stamp)
     if action == "frame":
         return frame(stamp)
+    if action == "detector_labels":
+        return detector_labels(camera)
     if action == "finding_frame":
+        drawn = drawn_frame(camera, stamp)
+        if drawn:
+            return frame("0|%s" % drawn)
         path, offset = footage_at(camera, float(stamp))
         if not path:
             raise FileNotFoundError("no retained video at that moment")
@@ -499,7 +536,8 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action in ("events", "subjects", "findings", "verdicts", "retrain", "boxes"):
+    if action in ("events", "subjects", "findings", "verdicts", "retrain", "boxes",
+                  "detector_labels"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows

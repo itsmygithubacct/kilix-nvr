@@ -1492,6 +1492,11 @@ bool knvr_store_set_verdict(knvr_store *store, int64_t finding,
     return true;
 }
 
+int64_t knvr_store_last_id(const knvr_store *store)
+{
+    return store != NULL ? (int64_t)sqlite3_last_insert_rowid(store->db) : 0;
+}
+
 bool knvr_store_request_retrain(knvr_store *store, const char *detector,
                                 int64_t at)
 {

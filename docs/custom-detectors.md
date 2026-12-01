@@ -133,6 +133,16 @@ agree|disagree|clear [--label CLASS]`, a `verdict` table beside the findings,
 expiring with them), so judging works from any wall and needs no training
 machine to be on.
 
+When a detector misses something, right-click the picture of a camera it
+is attached to (a live tile, the live view, or a recording being played) and
+choose **Add detection › DETECTOR › CLASS**. The wall freezes that picture;
+drag a box around the thing, or press Esc to cancel. The frame and box go to
+the recorder (`kilix-nvr label CAMERA DETECTOR CLASS X,Y,W,H --frame WxH
+--at T < frame.png`, kept in `labels/`) as a finding already judged right,
+so it reaches training like any other verdict. The very frame you drew on is
+kept: footage of the same second could be a frame off, and a moving animal
+would leave the box.
+
 The training GUI's **Sightings → Import verdicts from the camera wall**
 turns them into labels: the finding's frame is pulled from retained video,
 and its box (scaled from the frame the detector saw, which findings record
