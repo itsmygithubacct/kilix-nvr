@@ -83,6 +83,7 @@ def request(url, params=None, raw=False):
 
 
 TIMELAPSE_FPS = 8
+NOTHING = ()  # one shared empty result, so unchanged inputs compare equal by id
 LOOP_WHOLE_CLIP = 120  # seconds; shorter clips loop from their start
 LOOP_LEAD_IN = 10
 ROTATE_ACTIONS = {"↻ Rotate clockwise": 90, "↺ Rotate counter-clockwise": 270}
@@ -544,6 +545,9 @@ class Wall:
         # the layout), and the one pane filling the window, if any.
         self.show_boxes = True
         self.maximized = None
+        self.fitted = {}         # scaled pictures kept from the last frame
+        self.variants = {}       # fonts at other sizes
+        self.event_signature = self.clip_signature = None
         # How each camera's picture is turned (rotation.json, right-click).
         self.rotation_file = rotation_path() if layout_path else None
         self.rotations = load_rotations(self.rotation_file) if self.rotation_file else {}
@@ -674,11 +678,10 @@ class Wall:
             else {}
         )
         self.names = ordered_cameras(set(self.local) | self.frigate.keys(), self.camera_order)
-        data = list(self.update("Kilix events", 5, src.archive, "events") or [])
-        self.local_events = {tuple(event) for event in data}
+        parts = [self.update("Kilix events", 5, src.archive, "events") or NOTHING]
         if src.api:
-            data.extend(self.update("Frigate events", 12, src.objects) or [])
-            data.extend(self.update("Archived objects", 900, src.objects, True) or [])
+            parts.append(self.update("Frigate events", 12, src.objects) or NOTHING)
+            parts.append(self.update("Archived objects", 900, src.objects, True) or NOTHING)
         for name in self.names:
             if not self.saver_on and (not self.camera or (self.live and name == self.camera)):
                 frigate = name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
@@ -688,26 +691,34 @@ class Wall:
                     frigate and self.show_boxes,
                 )
             if name in self.frigate:
-                data.extend(self.update(("motion", name), 60, src.motion, name) or [])
+                recent = self.update(("motion", name), 60, src.motion, name) or NOTHING
+                parts.append(recent)
                 archive_key = ("archived motion", name)
-                if name in self.expanded_cameras or not any(e[0] == name for e in data):
-                    data.extend(self.update(archive_key, 900, src.motion, name, True) or [])
+                if name in self.expanded_cameras or not recent:
+                    parts.append(self.update(archive_key, 900, src.motion, name, True) or NOTHING)
                 else:
-                    data.extend(self.results.get(archive_key, []))
-        self.events = sorted(
-            {
-                (cam, stamp, label)
-                for cam, stamp, label in data
-                if cam in self.names
-            },
-            key=lambda r: (-r[1], r[0], r[2]),
-        )
-        labels = self.update("Kilix object labels", 12, src.archive, "subjects") or []
-        extra = {tuple(row) for row in labels
-                 if row[0] in self.names and row[2].lower() in ANIMATE_LABELS}
-        self.local_events.update(extra)
-        self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
-                               key=lambda e: (-e[1], e[0], e[2]))
+                    parts.append(self.results.get(archive_key, NOTHING))
+        labels = self.update("Kilix object labels", 12, src.archive, "subjects") or NOTHING
+        # Rebuilt only when a fetch brought new lists (thousands of rows).
+        signature = (tuple(map(id, parts)), id(labels), tuple(self.names))
+        if signature != self.event_signature:
+            self.event_signature = signature
+            self.local_events = {tuple(event) for event in parts[0]}
+            names = set(self.names)
+            self.events = sorted(
+                {
+                    (cam, stamp, label)
+                    for part in parts
+                    for cam, stamp, label in part
+                    if cam in names
+                },
+                key=lambda r: (-r[1], r[0], r[2]),
+            )
+            extra = {tuple(row) for row in labels
+                     if row[0] in names and row[2].lower() in ANIMATE_LABELS}
+            self.local_events.update(extra)
+            self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
+                                   key=lambda e: (-e[1], e[0], e[2]))
         if self.show_boxes and self.local:
             now = time.time()
             if not self.camera or self.live:
@@ -1104,6 +1115,13 @@ class Wall:
         second = math.floor(at)
         return [r[2:8] for r in rows or [] if r[0] == camera and second - 1 <= r[1] <= second]
 
+    def variant(self, font, size):
+        """`font` at another size, made once (a font load is not cheap)."""
+        key = (font.path, font.size, size)
+        if key not in self.variants:
+            self.variants[key] = font.font_variant(size=size)
+        return self.variants[key]
+
     def rotate(self, camera, degrees):
         turned = (self.rotations.get(camera, 0) + degrees) % 360
         if turned:
@@ -1321,7 +1339,8 @@ class Wall:
 
         if self.saver_on:
             return self.draw_saver(w, h, font)
-        im = Image.new("RGB", (w, h), "#10171c")
+        # Drawn straight in the terminal's RGBA: no conversion per frame.
+        im = Image.new("RGBA", (w, h), "#10171c")
         d = ImageDraw.Draw(im)
         unit = font.size
         line = unit + 12
@@ -1344,19 +1363,31 @@ class Wall:
         def text(x, y, s, color=ink):
             d.text((x, y), s, font=font, fill=color)
 
+        fitted, self.fitted = self.fitted, {}
+
         def picture(image, box, camera=None):
+            # Scaling is most of a frame's work; a picture that has not
+            # changed keeps last frame's scaled copy.
             turn = self.rotations.get(camera, 0)
-            if turn:
-                image = image.rotate(-turn, expand=True)
-            fit = ImageOps.contain(
-                image, (max(1, box[2] - box[0]), max(1, box[3] - box[1]))
-            )
+            key = (id(image), box[2] - box[0], box[3] - box[1], turn)
+            kept = fitted.get(key) or self.fitted.get(key)
+            if kept and kept[0] is image:
+                fit = kept[1]
+            else:
+                if turn:
+                    image_turned = image.rotate(-turn, expand=True)
+                else:
+                    image_turned = image
+                fit = ImageOps.contain(
+                    image_turned, (max(1, box[2] - box[0]), max(1, box[3] - box[1]))
+                )
+            self.fitted[key] = (image, fit)
             left = box[0] + (box[2] - box[0] - fit.width) // 2
             top = box[1] + (box[3] - box[1] - fit.height) // 2
             im.paste(fit, (left, top))
             return (left, top, left + fit.width, top + fit.height)
 
-        box_font = font.font_variant(size=max(10, round(unit * 0.6)))
+        box_font = self.variant(font, max(10, round(unit * 0.6)))
 
         def overlay(placed, boxes, camera=None):
             """Boxes (label, score, x, y, w, h; 0..1 of the frame) over a
@@ -1574,9 +1605,14 @@ class Wall:
         total_clips = len(self.clips)
         group_sizes = {}
         if not self.motion_camera:
-            self.clips, group_sizes = grouped_clips(
-                self.clips, self.expanded_cameras, time.time(), self.show_recents
-            )
+            now = time.time()
+            signature = (id(self.events), frozenset(self.expanded_cameras),
+                         self.show_recents, int(now // 5))
+            if signature != self.clip_signature:
+                self.clip_signature = signature
+                self.grouped = grouped_clips(self.clips, self.expanded_cameras, now,
+                                             self.show_recents)
+            self.clips, group_sizes = self.grouped
         boundary = self.panel_boundary = min(h - 3 * self.min_height,
                                              max(self.min_height, round(h * self.layout[1])))
         custom_top = boundary
@@ -1589,7 +1625,7 @@ class Wall:
         card_font = font
         card_cols = 1
         if w - split >= 640:
-            compact = font.font_variant(size=max(12, round(unit * 0.72)))
+            compact = self.variant(font, max(12, round(unit * 0.72)))
             # Captions stack (time, then type, then camera), so the widest
             # line is the time or a camera name.
             caption_width = int(max([d.textlength("12/31 23:59:59", font=compact)] +
@@ -1636,7 +1672,7 @@ class Wall:
         self.record_font = font
         self.record_cols = 1
         if len(self.record_rows) > record_rows_fit:
-            small = font.font_variant(size=max(12, round(unit * 0.72)))
+            small = self.variant(font, max(12, round(unit * 0.72)))
             for face in (font, small):
                 if w - split >= 2 * (widest(face) + 2 * pad):
                     self.record_cols, self.record_font = 2, face
@@ -1922,7 +1958,7 @@ class Wall:
             self.targets = []
             self.media_targets = []
             self.drawing["placed"] = placed
-        return im.convert("RGBA")
+        return im
 
 
     def open_timelapse(self, camera):
@@ -2152,6 +2188,7 @@ def run(sources, config_path=CONFIG):
         raise SystemExit("A graphics-capable Kilix terminal is required.")
     wall = Wall(sources, config_path.with_name(config_path.name + ".layout.json"))
     w, h, x, y, v = (C.c_int() for _ in range(5))
+    fonts = {}
     editor = None
     editor_started = 0.0
     try:
@@ -2205,7 +2242,8 @@ def run(sources, config_path=CONFIG):
             t.display_size(C.byref(w), C.byref(h))
             wall.tick()
             size = max(12, min(44, w.value // 85))
-            font = ImageFont.truetype("DejaVuSans.ttf", size)
+            # Opening a font by name searches the font folders: once per size.
+            font = fonts.get(size) or fonts.setdefault(size, ImageFont.truetype("DejaVuSans.ttf", size))
             frame = wall.draw(w.value, h.value, font)
             pixels = frame.tobytes()
             del frame
