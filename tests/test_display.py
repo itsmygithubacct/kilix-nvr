@@ -180,6 +180,49 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_card_captions_stack_time_type_camera(self):
+        """Addendum 3: a card's time, type and (custom detections) camera
+        are separate lines, one under another, not one long line."""
+        from PIL import ImageDraw
+        stamp = time.mktime((2026, 11, 30, 21, 5, 7, 0, 0, -1))
+        src = Mock(api="")
+        wall = display.Wall(src)
+        wall.results.update({"Kilix cameras": ["front"],
+                             "Kilix events": [["front", stamp, "person"]],
+                             "Kilix object labels": [],
+                             "Kilix findings": [["front", stamp, "rat", "pestbook"]]})
+        src.archive.side_effect = lambda *a, **k: []
+        wall.tick()
+        wall.cached_thumbnail = lambda *a, **k: None
+        wall.show_recents = False
+        drawn = []
+        original = ImageDraw.ImageDraw.text
+
+        def record(self, xy, text, *args, **kwargs):
+            drawn.append((xy, text))
+            return original(self, xy, text, *args, **kwargs)
+
+        with patch.object(ImageDraw.ImageDraw, "text", record):
+            wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+        when = "11/30 21:05:07"
+        panes = [(xy, t) for xy, t in drawn if xy[1] < wall.custom_boundary]  # not Detections
+        self.assertFalse([t for _, t in panes if when in t and t != when])   # nothing beside the time
+
+        def under(first, then, pane_texts):
+            a = next(xy for xy, t in pane_texts if t == first)
+            b = next(xy for xy, t in pane_texts if t == then and xy[1] > a[1])
+            self.assertEqual(a[0], b[0])
+            return b
+
+        times = [xy for xy, t in panes if t == when]
+        self.assertEqual(len(times), 2)                                     # one card in each pane
+        custom = [(xy, t) for xy, t in panes if xy[1] >= wall.panel_boundary]
+        clips = [(xy, t) for xy, t in panes if xy[1] < wall.panel_boundary]
+        under(when, "person", clips)
+        rat = under(when, "rat", custom)
+        camera = next(xy for xy, t in custom if t == "front" and xy[1] > rat[1])
+        self.assertEqual(camera[0], rat[0])
+
     def test_custom_detector_groups(self):
         now = time.time()
         src = Mock(api="")

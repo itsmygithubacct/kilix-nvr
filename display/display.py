@@ -1323,7 +1323,10 @@ class Wall:
         card_cols = 1
         if w - split >= 640:
             compact = font.font_variant(size=max(12, round(unit * 0.72)))
-            caption_width = int(d.textlength("12/31 23:59:59 · person", font=compact))
+            # Captions stack (time, then type, then camera), so the widest
+            # line is the time or a camera name.
+            caption_width = int(max([d.textlength("12/31 23:59:59", font=compact)] +
+                                    [d.textlength(cam, font=compact) for cam in self.names]))
             room = (w - split) // 2 - caption_width - 4 * pad
             if room >= 80:
                 card_cols = 2
@@ -1340,7 +1343,12 @@ class Wall:
             self.custom_boundary, self.record_boundary = custom_bottom, record_top
         self.subject_page = max(0, (record_top - custom_bottom - line - pad) // line)
         self.subject_offset = max(0, min(self.subject_offset, len(self.detection_rows) - self.subject_page))
-        clip_step = thumb_h + pad
+        caption = card_font.size + 2
+        # A card is as tall as its thumbnail or its stacked captions: Motion
+        # clips has camera, time, type; Custom detections adds the camera
+        # under a group's head and a verdict line.
+        clip_step = max(thumb_h, 3 * caption) + pad
+        custom_step = max(thumb_h, 5 * caption) + pad
         self.clip_page = card_cols * max(1, (boundary - line - pad) // clip_step)
         # A finding someone marked wrong is training material now, not a
         # detection: it leaves the panel (and its group's count) at once.
@@ -1348,7 +1356,7 @@ class Wall:
                  if (self.finding_info.get(f) or (0, "", ""))[1] != "disagree"]
         self.custom_rows, self.custom_groups = custom_cards(shown, self.expanded_detectors,
                                                             time.time(), self.show_recents)
-        self.custom_page = card_cols * max(1, (custom_bottom - custom_top - line - pad) // clip_step)
+        self.custom_page = card_cols * max(1, (custom_bottom - custom_top - line - pad) // custom_step)
         self.custom_offset = max(0, min(self.custom_offset, len(self.custom_rows) - self.custom_page))
         record_rows_fit = max(1, (h - record_top - line - pad) // line)
         # Two columns when the list overflows and both fit side by side.
@@ -1382,10 +1390,10 @@ class Wall:
             text(split + pad, custom_top + line + pad, "No custom detections", muted)
         for i, finding in enumerate(self.custom_rows[self.custom_offset:self.custom_offset + self.custom_page]):
             cam, stamp, label, detector = finding
-            y = custom_top + line + pad + (i // card_cols) * clip_step
+            y = custom_top + line + pad + (i // card_cols) * custom_step
             left = split + (i % card_cols) * (w - split) // card_cols
             right = split + ((i % card_cols) + 1) * (w - split) // card_cols
-            bottom = min(custom_bottom, y + clip_step)
+            bottom = min(custom_bottom, y + custom_step)
             head = finding in self.custom_groups
             self.media_targets.append(((left, y, right, bottom), cam, ("finding", finding)))
             inset = 0 if head else pad * 2
@@ -1406,14 +1414,17 @@ class Wall:
                                      self.toggle_detector, (detector,)))
             else:
                 d.text((tx, y), cam, font=card_font, fill=ink)
-            when = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-            d.text((tx, y + card_font.size + 2),
-                   f"{when} · {label}" + (f" · {cam}" if head else ""),
-                   font=card_font, fill=accent)
+            # Time, then type, then (under a group's head) the camera, each
+            # on its own line so narrow panes fit.
+            lines = [(dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"), accent),
+                     (label, accent)]
+            if head:
+                lines.append((cam, muted))
             said = verdict_text(self.finding_info.get(finding), label)
             if said:
-                d.text((tx, y + 2 * (card_font.size + 2)), said, font=card_font,
-                       fill=accent if said.startswith("✓") else "#f0a35e")
+                lines.append((said, accent if said.startswith("✓") else "#f0a35e"))
+            for n, (said_line, colour) in enumerate(lines, 1):
+                d.text((tx, y + n * caption), said_line, font=card_font, fill=colour)
             self.targets.append(((left, y, right, bottom), self.open_finding, (finding,)))
         end()
         begin("clips")
@@ -1483,8 +1494,9 @@ class Wall:
             else:
                 d.text((tx, y), cam, font=card_font, fill=ink)
             stamp_text = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-            d.text((tx, y + card_font.size + 2), f"{stamp_text} · {label}",
-                   font=card_font, fill=accent if label == "person" else muted)
+            colour = accent if label == "person" else muted
+            d.text((tx, y + caption), stamp_text, font=card_font, fill=colour)
+            d.text((tx, y + 2 * caption), label, font=card_font, fill=colour)
             self.targets.append(
                 ((left, y, right, min(boundary, y + clip_step)), self.open_clip, (event, i))
             )
