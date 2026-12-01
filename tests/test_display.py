@@ -594,6 +594,34 @@ class DisplayTests(unittest.TestCase):
             wall.player.stop()
             wall.pool.shutdown()
 
+    def test_looping_detection_plays_its_whole_clip_with_seek_controls(self):
+        wall = display.Wall(Mock())
+        played = []
+        wall.player.play = lambda row, seek=0: played.append(seek)
+        try:
+            wall.names = wall.events = []
+            wall.local_events = set()
+            wall.open_finding(("porch", 1050.0, "rat", "pestbook"))
+            wall.select((1000.0, 1060.0, "Recording", "/x", "Frigate"))
+            wall.select((0.0, 3600.0, "Recording", "/x", "Frigate"))
+            self.assertEqual(played, [0, 1040.0])
+            wall.open("porch", 1050.0)
+            wall.select((1000.0, 1060.0, "Recording", "/x", "Frigate"))
+            self.assertEqual(played[-1], 50.0)
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.draw(1000, 800, font)
+            seeks = [(box, args) for box, action, args in wall.targets if action == wall.player.skip]
+            self.assertEqual([a[0] for _, a in seeks], [-3, -2, -1, 1, 2, 3])
+            loop = next(box for box, action, _ in wall.targets if action == wall.player.toggle_loop)
+            self.assertLess(seeks[0][0][1], loop[1])  # the seek row sits above
+            self.assertTrue(any(action == wall.save_as for _, action, _ in wall.targets))
+            wall.player.skip = Mock()
+            wall.input(3, 0, 0, 0xE006)
+            wall.input(3, 0, 0, 0xE007)
+            self.assertEqual([c.args for c in wall.player.skip.call_args_list], [(-5,), (5,)])
+        finally:
+            wall.pool.shutdown()
+
     def test_screensaver_choice_and_settings(self):
         import screensaver
         findings = [("a", 9, "rat", "pestbook"), ("b", 8, "rat", "pestbook"),

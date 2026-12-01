@@ -41,6 +41,9 @@ def request(url, params=None, raw=False):
 
 
 TIMELAPSE_FPS = 8
+LOOP_WHOLE_CLIP = 120  # seconds; shorter clips loop from their start
+LOOP_LEAD_IN = 10
+SEEK_KEYS = {0xE006: -5, 0xE007: 5}  # Left / Right arrow
 
 
 class Sources:
@@ -299,7 +302,10 @@ class Player:
             self.lock.notify_all()
 
     def rewind(self):
-        self.seek(self.position - 10)
+        self.skip(-10)
+
+    def skip(self, seconds):
+        self.seek(self.position + seconds)
 
     def seek(self, position):
         with self.lock:
@@ -814,9 +820,12 @@ class Wall:
     def select(self, row):
         self.live = False
         self.selected = row
-        self.player.play(
-            row, max(0, self.anchor - row[0]) if row[0] <= self.anchor < row[1] else 0
-        )
+        seek = max(0, self.anchor - row[0]) if row[0] <= self.anchor < row[1] else 0
+        if self.player.loop:
+            # A looping detection shows its whole clip, or for a long
+            # recording segment the stretch from a little before the moment.
+            seek = 0 if row[1] - row[0] <= LOOP_WHOLE_CLIP else max(0, seek - LOOP_LEAD_IN)
+        self.player.play(row, seek)
 
     def open_clip(self, event, visible_row):
         self.motion_anchor = (event, visible_row)
@@ -1185,6 +1194,13 @@ class Wall:
         if kind == 3 and value == 27 and self.maximized:
             self.maximized = None
             return True
+        if kind == 3 and self.camera and self.selected and not self.live:
+            if value in SEEK_KEYS:
+                self.player.skip(SEEK_KEYS[value])
+                return True
+            if value == ord(" "):
+                self.player.toggle_pause()
+                return True
         if kind == 3 and value in (ord("m"), ord("M")):
             self.request_manager()
             return True
@@ -1317,7 +1333,9 @@ class Wall:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
-            self.camera_tiles.append(((pad, line * 3, split - pad, h - line * 4), self.camera))
+            playing = bool(self.selected) and not self.live
+            bottom = h - line * (5 if playing else 4)
+            self.camera_tiles.append(((pad, line * 3, split - pad, bottom), self.camera))
             if self.selected:
                 self.media_targets.append((*self.camera_tiles[-1], ("row", self.selected)))
             if self.live:
@@ -1334,11 +1352,11 @@ class Wall:
                      muted if failed else accent)
             else:
                 if self.player.frame:
-                    placed = picture(self.player.frame, (pad, line * 3, split - pad, h - line * 4))
+                    placed = picture(self.player.frame, (pad, line * 3, split - pad, bottom))
                     if self.selected:
                         overlay(placed, self.boxes_at(self.camera,
                                                       self.selected[0] + self.player.position))
-                text(pad, h - line * 4, self.player.status, muted)
+                text(pad, bottom, self.player.status, muted)
                 label = "● Live"
                 right = split - pad
                 left = right - int(d.textlength(label, font=font)) - 2 * pad
@@ -1383,11 +1401,16 @@ class Wall:
                     *((f"{speed:g}×", self.player.set_speed, (speed,))
                       for speed in (0.25, 0.5, 1, 2, 4)),
                 ]
-                for i, (label, action, args) in enumerate(controls):
-                    left = pad + i * (split - 2 * pad) // len(controls)
-                    right = pad + (i + 1) * (split - 2 * pad) // len(controls)
-                    top = h - 3 * line
-                    active = (bool(args and args[0] == self.player.speed)
+                if row[4] != "Timelapse":
+                    controls.append(("Save as…", self.save_as, (self.camera, ("row", row))))
+                seeks = [(f"{'‹' if s < 0 else '›'} {abs(s)}s", self.player.skip, (s,))
+                         for s in (-3, -2, -1, 1, 2, 3)]
+                buttons = [(i, len(controls), h - 3 * line, c) for i, c in enumerate(controls)]
+                buttons += [(i, len(seeks), h - 4 * line, c) for i, c in enumerate(seeks)]
+                for i, count, top, (label, action, args) in buttons:
+                    left = pad + i * (split - 2 * pad) // count
+                    right = pad + (i + 1) * (split - 2 * pad) // count
+                    active = (bool(action == self.player.set_speed and args[0] == self.player.speed)
                               or (action == self.player.toggle_loop and self.player.loop))
                     d.rectangle((left, top, right - 2, top + line - 2),
                                 fill="#345b57" if active else "#253239")

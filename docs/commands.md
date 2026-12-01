@@ -120,8 +120,12 @@ install a model as a custom detector on chosen cameras. Projects stay in
 - **Collapse all:** while any camera's list is open, the ⊟ button left of
   Camera recordings' maximize button folds every camera back to one line.
 - **Loop:** playback controls include ⟳ Loop. It is on when a clip opens
-  from Detections or Custom detections, and replays from the detection's
-  moment; motion clips and recordings open with it off.
+  from Detections or Custom detections and plays the whole clip (for a
+  recording segment over two minutes, from 10 seconds before the detection);
+  motion clips and recordings open with it off.
+- **Seeking and saving:** a row of ‹ 3s ‹ 2s ‹ 1s · 1s › 2s › 3s › buttons sits
+  above the playback controls; the Left and Right arrow keys jump 5 seconds
+  and Space pauses. **Save as…** in the controls saves the clip being played.
 - **Notifications** appear in a band under the camera name, above the
   picture, clear of the playback controls and progress bar.
 - **Timelapse:** a recorder camera's right-click menu has **Timelapse**,
