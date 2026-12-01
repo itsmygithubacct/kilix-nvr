@@ -781,7 +781,7 @@ class Wall:
         def send():
             try:
                 self.sources.verdict(info[0], verdict, label)
-                self.message(f"Saved: {finding[3]} {action.lower()} — kept for training")
+                self.message(f"Saved for {finding[3]}: {action} — kept for training")
             except (OSError, subprocess.SubprocessError) as exc:
                 self.pending_verdicts.pop(finding, None)
                 self.finding_info[finding] = info
