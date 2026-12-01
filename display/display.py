@@ -235,6 +235,10 @@ class Player:
         self.speed = 1.0
         self.row = None
         self.ended = False
+        # Looping replays from where playback began (a detection's moment,
+        # not the start of its recording segment).
+        self.loop = False
+        self.loop_from = 0.0
 
     def stop(self):
         with self.lock:
@@ -253,6 +257,11 @@ class Player:
                 self.paused = not self.paused
             self.lock.notify_all()
 
+    def toggle_loop(self):
+        self.loop = not self.loop
+        if self.loop and self.ended and self.row:
+            self.start(self.row, self.loop_from)
+
     def set_speed(self, speed):
         with self.lock:
             self.speed = speed
@@ -268,6 +277,7 @@ class Player:
 
     def play(self, row, seek=0):
         self.paused, self.speed = False, 1.0
+        self.loop_from = seek
         self.start(row, seek)
 
     def start(self, row, seek):
@@ -380,6 +390,10 @@ class Player:
                     if proc.poll() is None and generation != self.generation:
                         proc.terminate()
                     rc = proc.wait()
+                if (generation == self.generation and self.loop and rc == 0
+                        and self.frame is not None and self.row == row):
+                    self.start(row, self.loop_from)
+                    return
                 if generation == self.generation:
                     self.ended = rc == 0 and self.frame is not None
                     self.status = (
@@ -770,6 +784,7 @@ class Wall:
         self.open(event[0], event[1], keep_motion_list=True)
         self.playing_event = event
         self.subject_playback = True
+        self.player.loop = True
         self.select_object_clip(event)
 
     def select_object_clip(self, event):
@@ -792,6 +807,7 @@ class Wall:
     def open(self, cam, stamp, keep_motion_list=False):
         self.live = False
         self.player.stop()
+        self.player.loop = False
         self.subject_playback = False
         self.playing_event = None
         if cam != self.camera:
@@ -811,6 +827,7 @@ class Wall:
     def open_finding(self, finding):
         cam, stamp, _label, _detector = finding
         self.open(cam, stamp, keep_motion_list=True)
+        self.player.loop = True
 
     def give_verdict(self, action, finding):
         """Act on a verdict chosen from a custom detection's menu."""
@@ -1249,13 +1266,13 @@ class Wall:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
-            self.camera_tiles.append(((pad, line * 2, split - pad, h - line * 4), self.camera))
+            self.camera_tiles.append(((pad, line * 3, split - pad, h - line * 4), self.camera))
             if self.selected:
                 self.media_targets.append((*self.camera_tiles[-1], ("row", self.selected)))
             if self.live:
                 frame = self.results.get(("frame", self.camera))
                 if frame:
-                    placed = picture(frame, (pad, line * 2, split - pad, h - line * 4))
+                    placed = picture(frame, (pad, line * 3, split - pad, h - line * 4))
                     self.media_targets.append((placed, self.camera, ("snapshot", frame)))
                     if not self.frigate_picture(self.camera):
                         overlay(placed, self.boxes_at(self.camera))
@@ -1266,7 +1283,7 @@ class Wall:
                      muted if failed else accent)
             else:
                 if self.player.frame:
-                    placed = picture(self.player.frame, (pad, line * 2, split - pad, h - line * 4))
+                    placed = picture(self.player.frame, (pad, line * 3, split - pad, h - line * 4))
                     if self.selected:
                         overlay(placed, self.boxes_at(self.camera,
                                                       self.selected[0] + self.player.position))
@@ -1310,6 +1327,7 @@ class Wall:
                     ("Replay" if self.player.ended else "Resume" if self.player.paused else "Pause",
                      self.player.toggle_pause, ()),
                     ("↶ 10s", self.player.rewind, ()),
+                    ("⟳ Loop", self.player.toggle_loop, ()),
                     *((f"{speed:g}×", self.player.set_speed, (speed,))
                       for speed in (0.25, 0.5, 1, 2, 4)),
                 ]
@@ -1317,7 +1335,8 @@ class Wall:
                     left = pad + i * (split - 2 * pad) // len(controls)
                     right = pad + (i + 1) * (split - 2 * pad) // len(controls)
                     top = h - 3 * line
-                    active = bool(args and args[0] == self.player.speed)
+                    active = (bool(args and args[0] == self.player.speed)
+                              or (action == self.player.toggle_loop and self.player.loop))
                     d.rectangle((left, top, right - 2, top + line - 2),
                                 fill="#345b57" if active else "#253239")
                     text((left + right - d.textlength(label, font=font)) / 2,
@@ -1698,8 +1717,11 @@ class Wall:
                 self.message("Save failed: " + str(exc))
             self.export_job = None
         if self.feedback_until > time.monotonic() or self.export_job:
-            d.rectangle((0, h-line-pad, w, h), fill="#253239")
-            text(pad, h-line, self.feedback, accent)
+            # Top of the camera pane, under the camera name and above the
+            # picture, clear of the playback controls and progress bar.
+            top = line * 2 if self.camera else line + pad
+            d.rectangle((0, top, split or w, top + line), fill="#253239")
+            text(pad, top, self.feedback, accent)
         if self.context:
             x, y, camera, selection = self.context
             options = []

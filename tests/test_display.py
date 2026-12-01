@@ -531,6 +531,69 @@ class DisplayTests(unittest.TestCase):
                                 ["yard", 101, "pets: Rex", 0.6, 0.1, 0.1, 0.2, 0.2]])
         self.assertEqual(len(archive.boxes(con, "", "90|110")), 3)
 
+    def test_loop_replays_from_where_playback_began(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "video.mkv")
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=64x48:rate=8", "-t", "3", "-c:v", "mpeg4",
+                            path], check=True)
+            player = display.Player(Mock(host=None))
+            try:
+                player.loop = True
+                player.play((0, 3, "Recording", path, "Frigate"), 2)
+                player.set_speed(4)
+                deadline = time.monotonic() + 8
+                seen_end = False
+                while time.monotonic() < deadline:
+                    if player.position >= 2.75:
+                        seen_end = True
+                    if seen_end and player.frame is not None and player.position < 2.5:
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("Playback did not loop")
+                self.assertFalse(player.ended)
+                self.assertGreaterEqual(player.position, 2)
+                # Turning it off lets playback end.
+                player.toggle_loop()
+                deadline = time.monotonic() + 8
+                while not player.ended:
+                    if time.monotonic() > deadline:
+                        self.fail("Playback did not end")
+                    time.sleep(0.01)
+            finally:
+                player.stop()
+
+    def test_detections_loop_by_default_and_loop_is_a_control(self):
+        wall = display.Wall(Mock())
+        try:
+            wall.names = wall.events = []
+            wall.open_finding(("porch", 1000.0, "rat", "pestbook"))
+            self.assertTrue(wall.player.loop)
+            wall.open("porch", 1000.0)
+            self.assertFalse(wall.player.loop)
+            subject = ("porch", 1000.0, 1010.0, "person")
+            wall.local_events = {subject}  # no clip lookup in this test
+            wall.open_subject(subject)
+            self.assertTrue(wall.player.loop)
+            wall.player.row = None
+            wall.selected = (1000.0, 1010.0, "Recording", "/nonexistent", "Frigate")
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.draw(1000, 800, font)
+            loops = [box for box, action, _ in wall.targets if action == wall.player.toggle_loop]
+            self.assertEqual(len(loops), 1)
+            # Notifications sit under the camera name, above the picture,
+            # clear of the controls and progress bar at the bottom.
+            wall.message("Saved")
+            wall.draw(1000, 800, font)
+            line = wall.camera_tiles[0][0][1] // 3
+            self.assertEqual(wall.camera_tiles[0][0][1], line * 3)
+            self.assertLess(line * 3, loops[0][1])
+            self.assertLess(line * 3, wall.scrubber[1])
+        finally:
+            wall.player.stop()
+            wall.pool.shutdown()
+
     def test_maximize_pane_and_escape(self):
         wall = display.Wall(Mock())
         try:
