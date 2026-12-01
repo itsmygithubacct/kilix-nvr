@@ -308,6 +308,12 @@ class Graphical:
         self.root = tk.Tk()
         self.root.title("Kilix NVR · Cameras")
         self.root.minsize(620, 340)
+        # Opened from the full-screen camera wall, a new window lands
+        # behind it; bring it to the front and give it focus.
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(500, lambda: self.root.attributes("-topmost", False))
+        self.root.after(50, self.root.focus_force)
         self.mgr = mgr
         self.busy = False
         outer = ttk.Frame(self.root, padding=16)
