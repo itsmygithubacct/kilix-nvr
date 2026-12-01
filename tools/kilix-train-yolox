@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Fine-tune, evaluate and export a YOLOX-s custom detector.
+"""Fine-tune, evaluate and export a YOLOX-s or YOLOX-tiny custom detector.
 
 The trainer contract (docs/custom-detectors.md), run by the training GUI
 on this machine or a GPU host:
 
     kilix-train-yolox train    DATASET MODEL [--epochs N] [--base CKPT] [--batch B] [--size HxW]
+                               [--arch s|tiny]
     kilix-train-yolox evaluate MODEL DATASET
     kilix-train-yolox export   MODEL DATASET
 
@@ -33,7 +34,10 @@ import sys
 import tempfile
 import urllib.request
 
-WEIGHTS_URL = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.pth"
+RELEASE = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
+# YOLOX sizes: depth and width multipliers.  tiny is about 5 MB at 8 bits,
+# small enough to stay in a USB Coral's 8 MiB parameter cache; s is not.
+ARCHES = {"s": (0.33, 0.50), "tiny": (0.33, 0.375)}
 DEFAULT_SIZE = (384, 640)   # H, W: the recorder's 16:9 frames with little padding
 
 
@@ -85,7 +89,7 @@ from yolox.exp import Exp as Base
 class Exp(Base):
     def __init__(self):
         super().__init__()
-        self.depth, self.width = 0.33, 0.50
+        self.depth, self.width = {depth}, {width}
         self.num_classes = {classes}
         self.exp_name = "train"
         self.data_dir = {data!r}
@@ -111,10 +115,11 @@ class Exp(Base):
 '''
 
 
-def write_exp(model, data, classes, size, epochs, fine_tune):
+def write_exp(model, data, classes, size, epochs, fine_tune, arch="s"):
     exp = model / "work" / "exp.py"
+    depth, width = ARCHES[arch]
     exp.write_text(EXP.format(
-        classes=classes, data=str(data), output=str(model / "work" / "runs"), size=tuple(size),
+        depth=depth, width=width, classes=classes, data=str(data), output=str(model / "work" / "runs"), size=tuple(size),
         low=max(1, size[1] // 32 - 5), high=size[1] // 32 + 5, epochs=epochs,
         warmup=1 if fine_tune else min(3, max(1, epochs // 20)),
         no_aug=max(1, epochs // 8), interval=max(1, min(5, epochs // 4)),
@@ -122,16 +127,18 @@ def write_exp(model, data, classes, size, epochs, fine_tune):
     return exp
 
 
-def weights():
-    given = os.environ.get("KILIX_YOLOX_WEIGHTS")
+def weights(arch="s"):
+    """COCO-pretrained weights: KILIX_YOLOX_WEIGHTS (YOLOX-s) or
+    KILIX_YOLOX_WEIGHTS_TINY, else downloaded once."""
+    given = os.environ.get("KILIX_YOLOX_WEIGHTS" + ("" if arch == "s" else "_" + arch.upper()))
     if given:
         return Path(given).expanduser()
     cache = Path("~/.cache/kilix-nvr-train").expanduser()
     cache.mkdir(parents=True, exist_ok=True)
-    path = cache / "yolox_s.pth"
+    path = cache / f"yolox_{arch}.pth"
     if not path.exists():
-        say(0.0, "downloading COCO-pretrained YOLOX-s weights")
-        with urllib.request.urlopen(WEIGHTS_URL, timeout=120) as response, \
+        say(0.0, f"downloading COCO-pretrained YOLOX-{arch} weights")
+        with urllib.request.urlopen(RELEASE + path.name, timeout=120) as response, \
                 tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
             shutil.copyfileobj(response, out)
         os.replace(out.name, path)
@@ -143,8 +150,9 @@ def train(args):
     classes = (dataset / "labels.txt").read_text().split()
     data = workspace(dataset, model)
     fine_tune = bool(args.base)
-    exp = write_exp(model, data, len(classes), args.size, args.epochs, fine_tune)
-    start = Path(args.base) if args.base else weights()
+    arch = args.arch  # for a fine-tune, the caller passes the base's
+    exp = write_exp(model, data, len(classes), args.size, args.epochs, fine_tune, arch)
+    start = Path(args.base) if args.base else weights(arch)
     source = yolox_path()
     tools = Path(source) / "tools" / "train.py" if source else None
     if tools is None or not tools.is_file():
@@ -177,7 +185,8 @@ def train(args):
     (model / "labels.txt").write_text("\n".join(classes) + "\n")
     info = json.loads((model / "train.json").read_text()) if (model / "train.json").exists() else {}
     info.update({"checkpoint_sha256": sha256(model / "checkpoint.pth"), "size": list(args.size),
-                 "classes": classes, "start": "base" if fine_tune else "coco-yolox-s",
+                 "classes": classes, "arch": arch,
+                 "start": "base" if fine_tune else f"coco-yolox-{arch}",
                  "start_sha256": sha256(start)})
     (model / "train.json").write_text(json.dumps(info, indent=2) + "\n")
     shutil.rmtree(model / "work" / "data", ignore_errors=True)
@@ -190,13 +199,22 @@ def load(model, classes, device):
     yolox_path()
     from yolox.exp import Exp
     exp = Exp()
-    exp.depth, exp.width, exp.num_classes = 0.33, 0.50, len(classes)
+    exp.depth, exp.width = ARCHES[arch_of(model)]
+    exp.num_classes = len(classes)
     net = exp.get_model()
     with torch.serialization.safe_globals([np.core.multiarray.scalar, np.dtype,
                                           np.dtypes.Float64DType, np.dtypes.Float32DType]):
         saved = torch.load(model / "checkpoint.pth", map_location="cpu", weights_only=True)
     net.load_state_dict(saved["model"], strict=True)
     return net.to(device).eval()
+
+
+def arch_of(model):
+    """The architecture a version was trained as (older ones: s)."""
+    try:
+        return json.loads((Path(model) / "train.json").read_text()).get("arch", "s")
+    except (OSError, ValueError):
+        return "s"
 
 
 def model_size(model):
@@ -360,6 +378,8 @@ def main():
     t.add_argument("--base")
     t.add_argument("--batch", type=int, default=8)
     t.add_argument("--size", type=size_arg, default=DEFAULT_SIZE)
+    t.add_argument("--arch", choices=sorted(ARCHES), default="s",
+                   help="YOLOX size; a fine-tune must name its base's")
     for name in ("evaluate", "export"):
         s = sub.add_parser(name)
         s.add_argument("model"); s.add_argument("dataset")

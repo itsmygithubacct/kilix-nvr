@@ -264,6 +264,12 @@ the validation images. It needs torch, YOLOX (`KILIX_YOLOX_SRC` for a
 checkout), pycocotools, onnx and onnxruntime, and the COCO YOLOX-s weights
 (`KILIX_YOLOX_WEIGHTS`, else downloaded once).
 
+`--arch tiny` trains YOLOX-tiny instead (`KILIX_YOLOX_WEIGHTS_TINY`, else
+downloaded once). At 8 bits it is about 5 MB, small enough to stay in a USB
+Coral's parameter cache. A job started with `start_job(..., arch="tiny",
+size=(H, W))` records `arch` in `train.json`, and a fine-tune always keeps
+its base's architecture and size.
+
 `training.json` settings:
 
 | key | meaning | default |

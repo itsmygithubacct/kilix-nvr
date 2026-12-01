@@ -7,6 +7,7 @@ Usage: test_training.py [KILIX_NVR_BINARY]
 import datetime
 import io
 import json
+import shutil
 import os
 from pathlib import Path
 import sqlite3
@@ -202,6 +203,19 @@ assert json.loads((m001 / "coral.json").read_text()) == {"usable": True, "datase
 assert (m001 / "model_edgetpu.tflite").read_bytes() == b"edgetpu"
 import train_ui  # noqa: E402
 assert "dog AP50 0.50 recall@0.3 0.75" in train_ui.model_summary(info)
+
+# A YOLOX-tiny version says so to the trainer, and a fine-tune of it stays tiny.
+tiny = project.start_job("train", settings, dataset="d002", epochs=1, arch="tiny")
+assert wait(tiny)["state"] == "done"
+assert "--arch tiny" in (tiny.dir / "log.txt").read_text()
+assert training.model_arch(project.root / "models" / tiny.args["model"]) == "tiny"
+again = project.start_job("train", settings, dataset="d002", base=tiny.args["model"], epochs=1)
+assert wait(again)["state"] == "done"
+assert "--arch tiny" in (again.dir / "log.txt").read_text()
+assert training.model_arch(project.root / "models" / again.args["model"]) == "tiny"
+assert "--arch" not in (job.dir / "log.txt").read_text()            # YOLOX-s: as before
+for version in (tiny.args["model"], again.args["model"]):            # later checks count versions
+    shutil.rmtree(project.root / "models" / version)
 
 os.environ["FAKE_TRAINER_FAIL"] = "train"
 failed = wait(project.start_job("train", settings, dataset="d002", base="m001", epochs=2))

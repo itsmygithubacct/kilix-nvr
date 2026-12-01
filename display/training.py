@@ -798,7 +798,7 @@ class Project:
     # ---------------------------------------------------------------- jobs
 
     def start_job(self, kind, settings=None, dataset=None, model=None, base=None,
-                  epochs=60, videos=(), confidence=0.3, sources=None):
+                  epochs=60, videos=(), confidence=0.3, sources=None, arch=None, size=None):
         """Start a background job; returns its Job.  Kinds:
 
         train    dataset -> new model version (from COCO weights or `base`)
@@ -832,12 +832,14 @@ class Project:
         if kind == "train":
             target = next_version(self.root / "models", "m")
             (self.root / "models" / target).mkdir()
-            info = {"dataset": dataset, "base": base, "epochs": int(epochs),
+            if base:
+                arch = model_arch(self.root / "models" / base)
+            info = {"dataset": dataset, "base": base, "epochs": int(epochs), "arch": arch or "s",
                     "dataset_sha256": json.loads((self.root / "datasets" / dataset /
                                                   "audit.json").read_text())["sha256"]}
             (self.root / "models" / target / "train.json").write_text(json.dumps(info, indent=2))
             model = target
-        job = Job(self, job_id, kind, directory, settings,
+        job = Job(self, job_id, kind, directory, settings, arch=arch, size=size,
                   dataset=dataset, model=model, base=base, epochs=int(epochs),
                   videos=list(videos), confidence=confidence, sources=sources)
         self.jobs[job_id] = job
@@ -1130,6 +1132,14 @@ def to_png(path):
     return out.getvalue()
 
 
+def model_arch(model_dir):
+    """YOLOX size a version was trained as (train.json "arch"; older: s)."""
+    try:
+        return json.loads((Path(model_dir) / "train.json").read_text()).get("arch") or "s"
+    except (OSError, ValueError):
+        return "s"
+
+
 def runtime_script():
     for candidate in (HERE / "kilix-yolox-detect", HERE.parent / "tools" / "kilix-yolox-detect",
                       HERE.parent / "libexec" / "kilix-nvr" / "kilix-yolox-detect"):
@@ -1262,6 +1272,12 @@ class Job:
                     size = None
                 if size:
                     argv += ["--size", f"{int(size[0])}x{int(size[1])}"]
+            elif self.args.get("size"):  # from COCO at a chosen input size (H, W)
+                argv += ["--size", "%dx%d" % tuple(self.args["size"])]
+            arch = model_arch(project / "models" / self.args["base"]) if self.args.get("base") \
+                else self.args.get("arch") or "s"
+            if arch != "s":  # trainers without --arch still work for YOLOX-s
+                argv += ["--arch", arch]
         elif self.kind == "evaluate":
             argv = words + ["evaluate", m_arg, d_arg]
         else:
