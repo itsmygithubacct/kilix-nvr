@@ -225,7 +225,7 @@ recorders. If the selected moment has expired, compare the displayed recording
 timestamp with the event time. Use `--config PATH` for another installation or
 `--inside` to use the current Kilix pane.
 
-The upper list shows motion thumbnails and gives person clips priority. The lower list shows the last hour of camera recordings on the wall and the full recording history when a camera is open. Scroll over either list independently. Tab switches the list controlled by the arrow keys.
+The upper list shows motion thumbnails and gives person clips priority. The lower list shows the last hour of camera recordings on the wall and the full recording history when a camera is open. Scroll over either list independently. Tab switches lists. Use Up/Down to select a row and Enter to open it.
 
 ## Manage cameras
 

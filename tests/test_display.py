@@ -40,6 +40,27 @@ class DisplayTests(unittest.TestCase):
             frame = wall.update(key, 30, lambda: None)
             self.assertEqual(wall.picture_of("cam1", ("snapshot",frame))[1], 100)
 
+    def test_keyboard_activates_motion_card(self):
+        src = Mock(api="",host=None,screensaver={})
+        wall = display.Wall(src)
+        self.addCleanup(wall.pool.shutdown)
+        wall.open_clip = Mock()
+        events = [("cam1",100,"motion"),("cam1",101,"person")]
+        wall.targets = [((200,10+i*30,300,40+i*30),wall.open_clip,(event,i))
+                        for i,event in enumerate(events)]
+        wall.clips = events
+        wall.clip_page = 2
+        wall.grip_radius = 4
+        wall.split,wall.panel_boundary = 150,150
+        wall.custom_boundary,wall.record_boundary = 170,190
+        wall.input(3,0,0,ord("j"))
+        wall.input(3,0,0,13)
+        wall.open_clip.assert_called_once_with(events[1],1)
+        wall.open_clip.reset_mock()
+        wall.input(1,230,45,0)
+        wall.open_clip.assert_called_once_with(events[1],1)
+
+
     def test_stale_snapshot_time(self):
         wall = display.Wall(Mock())
         self.addCleanup(wall.pool.shutdown)

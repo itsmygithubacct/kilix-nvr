@@ -159,6 +159,8 @@ int display_input(int *x, int *y, int *value)
         if (event.kind == KITTYIN_EVENT_KEY &&
             event.data.key.action != KITTYKB_ACTION_RELEASE) {
             *value = (int)event.data.key.key;
+            if (*value == KITTYKB_KEY_ENTER) *value = 13;
+            if (*value == KITTYKB_KEY_TAB) *value = 9;
             if (*value == KITTYKB_KEY_ESCAPE) *value = 27;
             if (*value == KITTYKB_KEY_DOWN) *value = 'j';
             if (*value == KITTYKB_KEY_UP) *value = 'k';

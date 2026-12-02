@@ -711,6 +711,8 @@ class Wall:
         self.feedback = ""
         self.feedback_until = 0
         self.manager_requested = False
+        self.key_row = 0
+        self.keyboard_focus = False
         self.focus_panel = "clips"
         self.thumbnails = OrderedDict()
         self.thumb_jobs = {}
@@ -1127,6 +1129,12 @@ class Wall:
         self.motion_anchor = None
         self.expanded_cameras.symmetric_difference_update({camera})
 
+    def panel_targets(self):
+        actions = {"clips": (self.open_clip,), "custom": (self.open_finding,),
+                   "subjects": (self.open_subject,),
+                   "recordings": (self.toggle_recordings, self.open_recording)}
+        return [target for target in self.targets if target[1] in actions[self.focus_panel]]
+
     def scroll(self, step):
         if self.focus_panel == "clips":
             self.motion_anchor = None
@@ -1474,15 +1482,35 @@ class Wall:
             self.select(self.history[idx])
             self.align_recording(self.selected)
             return True
+        if kind in (1, 2):
+            self.keyboard_focus = False
+            self.key_row = 0
         if kind in (1, 2) and x >= self.split:
             self.focus_panel = ("clips" if y < self.panel_boundary else
                                 "custom" if y < self.custom_boundary else
                                 "subjects" if y < self.record_boundary else "recordings")
         if kind == 3 and value == 9:
+            self.keyboard_focus = True
+            self.key_row = 0
             panels = ("clips", "custom", "subjects", "recordings")
             self.focus_panel = panels[(panels.index(self.focus_panel) + 1) % len(panels)]
-        if kind == 2 or (kind == 3 and value in (ord("j"), ord("k"))):
-            self.scroll(value * 3 if kind == 2 else (1 if value == ord("j") else -1))
+        if kind == 3 and value in (ord("j"), ord("k"), 13):
+            self.keyboard_focus = True
+            rows = self.panel_targets()
+            if rows:
+                self.key_row = min(self.key_row, len(rows) - 1)
+                if value == 13:
+                    _, action, args = rows[self.key_row]
+                    action(*args)
+                else:
+                    step = 1 if value == ord("j") else -1
+                    if 0 <= self.key_row + step < len(rows):
+                        self.key_row += step
+                    else:
+                        self.scroll(step)
+            return True
+        if kind == 2:
+            self.scroll(value * 3)
         if kind == 1:
             if self.camera and self.selected and self.scrubber:
                 left, top, right, bottom = self.scrubber
@@ -2031,6 +2059,11 @@ class Wall:
                     else (center - unit, edge, center + unit, edge))
             d.line(grip, fill=color, width=max(3, self.grip_radius))
         end()
+        if self.keyboard_focus and not self.context:
+            rows = self.panel_targets()
+            if rows:
+                self.key_row = min(self.key_row, len(rows) - 1)
+                d.rectangle(rows[self.key_row][0], outline=accent, width=2)
         # Each shown pane's maximize (or restore) button, top right; ahead
         # of every other target, so it wins over a header's own.
         buttons = []
