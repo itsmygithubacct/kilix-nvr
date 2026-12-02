@@ -141,6 +141,28 @@ for i in range(200):
         for event in events - clipped:
             self.assertIn(f"clip for event {event} failed", run.stderr)
 
+    def test_delayed_reply_keeps_the_event_that_offered_the_crop(self):
+        self.command("set", "cam1", "detect=always", "record=stills")
+        self.ffmpeg.write_text(self.ffmpeg.read_text().replace("range(200)", "range(500)")
+                               .replace("i % 16 >= 8", "8 <= i < 12 or i >= 230"))
+        provider = self.root / "model"
+        script = Path(__file__).with_name("fake_detect.py").read_text()
+        script = script.replace("        rows = [", """        import sqlite3, time
+        from pathlib import Path
+        with sqlite3.connect(Path(os.environ['KILIX_NVR_HOME']) / 'state/events.db') as db:
+            while db.execute('SELECT count(*) FROM event').fetchone()[0] < 2:
+                time.sleep(.05)
+        rows = [""")
+        provider.write_text(script)
+        provider.chmod(0o700)
+        self.env["KILIX_OBJECT_DETECTOR"] = str(provider)
+        self.command("run", "--no-publish", "--seconds", "10")
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            first, second = db.execute("SELECT id FROM event ORDER BY id LIMIT 2").fetchall()
+            seen = db.execute("SELECT event FROM detection ORDER BY rowid LIMIT 1").fetchone()
+            self.assertEqual(seen, first)
+            self.assertIsNotNone(db.execute("SELECT path FROM snapshot WHERE event=?", first).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()

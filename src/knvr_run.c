@@ -112,6 +112,9 @@ typedef struct camera_run {
      */
     uint8_t *offered;
     int64_t offered_at;
+    int64_t offered_event;
+    bool offered_still_saved;
+    double offered_snapshot_score;
     /*
      * An exclusive lock on this camera, held for the run.
      *
@@ -549,27 +552,27 @@ static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
 }
 
 static void save_still(knvr_store *store, camera_run *run,
-                       const uint8_t *frame)
+                       int64_t event, bool *saved, const uint8_t *frame)
 {
     char directory[KNVR_PATH_MAX];
     char path[KNVR_PATH_MAX];
 
     /* One per event, not one per detection: twenty stills of the same
      * person crossing the same yard is a directory nobody reads. */
-    if (run->still_saved || run->event_id == 0) {
+    if (*saved || event == 0) {
         return;
     }
     if (!knvr_paths_subdir(directory, sizeof(directory), "media")) {
         return;
     }
     if (snprintf(path, sizeof(path), "%s/%s-%lld.ppm", directory, run->name,
-                 (long long)run->event_id) < 0) {
+                 (long long)event) < 0) {
         return;
     }
     if (write_ppm(path, frame, knvr_watch_width(run->watch),
                   knvr_watch_height(run->watch))) {
-        (void)knvr_store_add_media(store, run->event_id, "still", path);
-        run->still_saved = true;
+        (void)knvr_store_add_media(store, event, "still", path);
+        *saved = true;
     }
 }
 
@@ -580,6 +583,7 @@ static void save_still(knvr_store *store, camera_run *run,
  * the event got.
  */
 static void save_snapshot(knvr_store *store, camera_run *run,
+                          int64_t event, double *best_score,
                           const kod_box *seen, size_t detections, int64_t at)
 {
     const int width = knvr_watch_width(run->watch);
@@ -589,7 +593,7 @@ static void save_snapshot(knvr_store *store, camera_run *run,
     size_t best = 0u;
     uint8_t *copy;
 
-    if (run->event_id == 0 || run->offered == NULL || detections == 0u) {
+    if (event == 0 || run->offered == NULL || detections == 0u) {
         return;
     }
     for (size_t i = 1u; i < detections; i++) {
@@ -597,7 +601,7 @@ static void save_snapshot(knvr_store *store, camera_run *run,
             best = i;
         }
     }
-    if ((double)seen[best].score <= run->snapshot_score) {
+    if ((double)seen[best].score <= *best_score) {
         return;
     }
     if (!knvr_paths_subdir(directory, sizeof(directory), "snapshots")) {
@@ -615,18 +619,18 @@ static void save_snapshot(knvr_store *store, camera_run *run,
                            2, i == best ? 0x30e070u : 0xe0c030u);
     }
     (void)memset(&shot, 0, sizeof(shot));
-    shot.event = run->event_id;
+    shot.event = event;
     shot.at = at;
     shot.score = (double)seen[best].score;
     (void)snprintf(shot.camera, sizeof(shot.camera), "%s", run->name);
     (void)snprintf(shot.label, sizeof(shot.label), "%s",
                    kod_label(seen[best].class_id));
     if (snprintf(shot.path, sizeof(shot.path), "%s/%s-%lld.png", directory,
-                 run->name, (long long)run->event_id) <
+                 run->name, (long long)event) <
             (int)sizeof(shot.path) &&
         knvr_png_write_bgra(shot.path, copy, width, height) &&
         knvr_store_put_snapshot(store, &shot)) {
-        run->snapshot_score = shot.score;
+        *best_score = shot.score;
     }
     free(copy);
 }
@@ -709,6 +713,9 @@ static bool offer_detections(camera_run *run, kod_detector *detector,
     (void)memcpy(run->offered, frame,
                  (size_t)knvr_watch_width(run->watch) *
                      (size_t)knvr_watch_height(run->watch) * 4u);
+    run->offered_event = run->event_id;
+    run->offered_still_saved = run->still_saved;
+    run->offered_snapshot_score = run->snapshot_score;
     run->offered_at = (int64_t)time(NULL);
     return true;
 }
@@ -825,7 +832,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
             continue;
         }
         (void)memset(&row, 0, sizeof(row));
-        row.event = run->event_id;
+        row.event = run->offered_event;
         row.track = object->id;
         (void)snprintf(row.camera, sizeof(row.camera), "%s", run->name);
         (void)snprintf(row.label, sizeof(row.label), "%s",
@@ -850,7 +857,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
         }
         counted[counted_count++] = seen[d];
         (void)memset(&record, 0, sizeof(record));
-        record.event = run->event_id;
+        record.event = run->offered_event;
         record.at = at;
         (void)snprintf(record.label, sizeof(record.label), "%s",
                        knvr_detect_label(box.class_id));
@@ -876,8 +883,11 @@ static void apply_detections(camera_run *run, knvr_store *store,
         }
     }
     if (counted_count > 0u && run->policy.record != KNVR_RECORD_OFF) {
-        save_still(store, run, run->offered);
-        save_snapshot(store, run, counted, counted_count, at);
+        const bool current = run->event_id == run->offered_event;
+        bool *saved = current ? &run->still_saved : &run->offered_still_saved;
+        double *score = current ? &run->snapshot_score : &run->offered_snapshot_score;
+        save_still(store, run, run->offered_event, saved, run->offered);
+        save_snapshot(store, run, run->offered_event, score, counted, counted_count, at);
     }
 }
 
@@ -1132,7 +1142,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
             (void)knvr_store_event_touch(store, run->event_id);
         }
         if (run->policy.record == KNVR_RECORD_STILLS) {
-            save_still(store, run, frame);
+            save_still(store, run, run->event_id, &run->still_saved, frame);
         }
         run->last_motion = (time_t)now;
         if (options->verbose) {
