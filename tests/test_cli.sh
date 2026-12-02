@@ -178,3 +178,15 @@ PYTEST
 if "$command_path" play 2026-12-01 >"$scratch/out" 2>"$scratch/err"; then exit 1; fi
 grep -q 'event ID' "$scratch/err"
 "$command_path" play 2026 | grep -Fxq "$scratch/fixture.mkv"
+
+python3 - "$command_path" "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+import sqlite3, subprocess, sys
+with sqlite3.connect(sys.argv[2]) as db:
+    db.executemany("INSERT INTO event(id,camera,started) VALUES(?,'page-cam1',10)", [(i,) for i in range(90000,90201)])
+args = [sys.argv[1], 'events', '--camera','page-cam1']
+first = subprocess.check_output(args,text=True).splitlines()
+cursor = first[-1].split('--before ')[1]
+second = subprocess.check_output(args + ['--before',cursor],text=True).splitlines()
+ids = [int(row.split()[0]) for row in first[1:-1] + second[1:]]
+assert ids == list(range(90200,89999,-1))
+PYTEST

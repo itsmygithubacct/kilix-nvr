@@ -843,7 +843,8 @@ bool knvr_store_events_counted(
             "(?6 = '' OR EXISTS (SELECT 1 FROM object WHERE "
             "object.event = event.id AND "
             "instr(',' || object.zone || ',', ',' || ?6 || ',') > 0)) "
-            "ORDER BY started DESC LIMIT ?5;",
+            "AND (?8 = 0 OR (started,id) < (?7,?8)) "
+            "ORDER BY started DESC, id DESC LIMIT ?5;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot query events");
     }
@@ -855,6 +856,8 @@ bool knvr_store_events_counted(
     (void)sqlite3_bind_int(statement, 5,
                            query->limit > 0 ? query->limit : DEFAULT_LIMIT);
     (void)sqlite3_bind_text(statement, 6, query->zone, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(statement, 7, query->before_started);
+    sqlite3_bind_int64(statement, 8, query->before_id);
     while (sqlite3_step(statement) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_event(statement, &out[total]);

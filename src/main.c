@@ -89,7 +89,7 @@ static int usage(FILE *stream)
         "                          one camera in the foreground, saying what\n"
         "                          it sees: the same recorder, out loud\n"
         "  events [--since SECONDS] [--camera NAME] [--min-score S]\n"
-        "         [--zone NAME]    what happened\n"
+        "         [--zone NAME] [--before TIME,ID]    what happened\n"
         "  objects <event>         the things it was, not the frames\n"
         "  zones <name>            a camera's zones and what they do\n"
         "  zone add <name> <zone> [inertia=N] [preclusive=yes] [loiter=S]\n"
@@ -945,16 +945,27 @@ static int command_events(int argc, char **argv)
 {
     knvr_store *store = NULL;
     knvr_query query;
-    knvr_event events[256];
+    enum { page_size = 200 };
+    knvr_event events[page_size];
     size_t count = 0u;
 
     knvr_query_init(&query);
+    query.limit = page_size + 1;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--since") == 0 && i + 1 < argc) {
             query.since = (int64_t)time(NULL) - atoll(argv[++i]);
         } else if (strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
             (void)snprintf(query.camera, sizeof(query.camera), "%s",
                            argv[++i]);
+        } else if (strcmp(argv[i], "--before") == 0 && i + 1 < argc) {
+            char *end;
+            const char *cursor = argv[++i];
+            errno = 0;
+            query.before_started = strtoll(cursor, &end, 10);
+            if (errno || end == cursor || *end != ',') return usage(stderr);
+            cursor = end + 1;
+            query.before_id = strtoll(cursor, &end, 10);
+            if (errno || *end || query.before_id <= 0) return usage(stderr);
         } else if (strcmp(argv[i], "--min-score") == 0 && i + 1 < argc) {
             query.min_score = atof(argv[++i]);
         } else if (strcmp(argv[i], "--zone") == 0 && i + 1 < argc) {
@@ -967,7 +978,7 @@ static int command_events(int argc, char **argv)
         return 1;
     }
     size_t matches = 0;
-    if (!knvr_store_events_counted(store, &query, events, 256u, &count, &matches)) {
+    if (!knvr_store_events_counted(store, &query, events, page_size, &count, &matches)) {
         (void)fprintf(stderr, "kilix-nvr: cannot query events\n");
         knvr_store_close(store);
         return 1;
@@ -979,7 +990,7 @@ static int command_events(int argc, char **argv)
     }
     (void)printf("%-6s %-14s %-20s %-8s %-7s %s\n", "ID", "CAMERA", "STARTED",
                  "LASTED", "FRAMES", "BEST");
-    for (size_t i = 0u; i < count && i < 256u; i++) {
+    for (size_t i = 0u; i < count && i < page_size; i++) {
         const knvr_event *event = &events[i];
         char started[32];
         char lasted[24];
@@ -1003,7 +1014,9 @@ static int command_events(int argc, char **argv)
                      (long long)event->motion_frames, best);
     }
     if (matches > count) {
-        (void)printf("... and %zu more\n", matches - count);
+        const knvr_event *last = &events[page_size - 1];
+        printf("Next page: repeat with --before %lld,%lld\n",
+               (long long)last->started, (long long)last->id);
     }
     knvr_store_close(store);
     return 0;

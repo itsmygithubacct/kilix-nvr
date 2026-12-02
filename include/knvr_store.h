@@ -171,6 +171,9 @@ typedef struct knvr_query {
     char zone[KNVR_STORE_LABEL_MAX];
     /* 0 means the store's default. */
     int limit;
+    /* Exclusive continuation key; before_id == 0 starts the first page. */
+    int64_t before_started;
+    int64_t before_id;
 } knvr_query;
 
 void knvr_query_init(knvr_query *query);
