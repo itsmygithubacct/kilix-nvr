@@ -88,6 +88,7 @@ typedef struct feed {
     uint64_t frames;
     int64_t second;            /* the second being accumulated */
     float motion_peak;
+    bool has_regions;
     float sound_peak;
     float scores[KSD_CLASS_COUNT];
     bool online;
@@ -440,8 +441,9 @@ static bool feed_step(feed *at, knvr_store *store)
     }
     if (pixels == NULL) {
         if (at->second != 0 && now != at->second) {
-            (void)knvr_store_pulse(store, at->name, at->second,
-                                   at->motion_peak, at->sound_peak);
+            (void)knvr_store_motion_sample(store, at->name, at->second,
+                                           at->motion_peak, at->sound_peak, at->has_regions);
+            at->has_regions = false;
             knvr_ring_push(&at->motion_ring, at->motion_peak);
             knvr_ring_push(&at->sound_ring, at->sound_peak);
             at->motion_peak = 0.0f;
@@ -491,8 +493,9 @@ static bool feed_step(feed *at, knvr_store *store)
     if (at->second == 0) {
         at->second = now;
     } else if (now != at->second) {
-        (void)knvr_store_pulse(store, at->name, at->second, at->motion_peak,
-                               at->sound_peak);
+        (void)knvr_store_motion_sample(store, at->name, at->second, at->motion_peak,
+                               at->sound_peak, at->has_regions);
+        at->has_regions = false;
         knvr_ring_push(&at->motion_ring, at->motion_peak);
         knvr_ring_push(&at->sound_ring, at->sound_peak);
         at->motion_peak = 0.0f;
@@ -500,6 +503,7 @@ static bool feed_step(feed *at, knvr_store *store)
         at->second = now;
     }
 
+    at->has_regions |= moved_count > 0u && !result.calibrating;
     at->box_count = 0u;
     if (at->detector != NULL && moved_count > 0u) {
         for (size_t i = 0u; i < moved_count && i < 32u; i++) {
@@ -1043,14 +1047,14 @@ static void draw_events(sr_canvas *canvas, const view *state, int x, int y,
                          18.0f, PICKED, 1.0f);
         }
         if (event->best_score > 0.0) {
-            colour = strcmp(event->best_label, "person") == 0 ? LIVE
+            colour = strcmp(event->severity, "alert") == 0 ? LIVE
                                                               : 0x00FFB020u;
-            (void)snprintf(line, sizeof(line), "%s %-10s %s %.2f", stamp,
-                           event->camera, event->best_label,
+            (void)snprintf(line, sizeof(line), "%s %-10s %s %s %.2f", stamp,
+                           event->camera, event->severity, event->best_label,
                            event->best_score);
         } else {
-            (void)snprintf(line, sizeof(line), "%s %-10s motion", stamp,
-                           event->camera);
+            (void)snprintf(line, sizeof(line), "%s %-10s %s motion", stamp,
+                           event->camera, event->severity);
         }
         sr_text(canvas, (float)(x + 8), (float)row, line, colour, 1.0f, 1);
         row += 18;
@@ -1066,6 +1070,7 @@ static void refresh_events(view *state)
     }
     state->events_read = time(NULL);
     knvr_query_init(&query);
+    query.review_only = true;
     query.limit = EVENTS_SHOWN;
     (void)knvr_store_events(state->store, &query, state->events,
                             EVENTS_SHOWN, &state->event_count);

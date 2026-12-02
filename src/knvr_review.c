@@ -91,14 +91,14 @@ static void draw_list(
         if (event->best_score > 0.0) {
             /* What it was matters more than that something moved, so the
              * label is what the eye lands on. */
-            colour = strcmp(event->best_label, "person") == 0 ? PERSON
+            colour = strcmp(event->severity, "alert") == 0 ? PERSON
                                                               : MARK;
-            (void)snprintf(line, sizeof(line), "%-14s %-10s %s %.2f",
-                           when, event->camera, event->best_label,
+            (void)snprintf(line, sizeof(line), "%-14s %-10s %s %s %.2f",
+                           when, event->camera, event->severity, event->best_label,
                            event->best_score);
         } else {
-            (void)snprintf(line, sizeof(line), "%-14s %-10s motion %llds",
-                           when, event->camera,
+            (void)snprintf(line, sizeof(line), "%-14s %-10s %s motion %llds",
+                           when, event->camera, event->severity,
                            (long long)(event->ended > 0
                                            ? event->ended - event->started
                                            : 0));
@@ -203,7 +203,10 @@ int knvr_review(knvr_store *store)
     if (events == NULL) {
         return 1;
     }
-    if (!knvr_store_events(store, NULL, events, EVENTS_MAX, &count)) {
+    knvr_query query;
+    knvr_query_init(&query);
+    query.review_only = true;
+    if (!knvr_store_events(store, &query, events, EVENTS_MAX, &count)) {
         free(events);
         return 1;
     }

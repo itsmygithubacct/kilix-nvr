@@ -108,6 +108,14 @@ static bool migrate(sqlite3 *db)
                                   "REAL NOT NULL DEFAULT 0.7") &&
            knvr_sqlite_add_column(db, "camera", "video_days",
                                   "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "camera", "retain_mode",
+                                  "TEXT NOT NULL DEFAULT 'all'") &&
+           knvr_sqlite_add_column(db, "camera", "alert_labels",
+                                  "TEXT NOT NULL DEFAULT 'person,car'") &&
+           knvr_sqlite_add_column(db, "camera", "alert_zones",
+                                  "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "camera", "detection_labels",
+                                  "TEXT NOT NULL DEFAULT ''") &&
            knvr_sqlite_add_column(db, "detector", "repeat",
                                   "INTEGER NOT NULL DEFAULT 30");
 }
@@ -293,12 +301,21 @@ static void read_row(sqlite3_stmt *statement, knvr_camera *out)
                    objects != NULL ? (const char *)objects : "");
     out->snapshot_days = sqlite3_column_int(statement, 11);
     out->threshold = sqlite3_column_double(statement, 12);
+    (void)snprintf(out->retain_mode, sizeof(out->retain_mode), "%s",
+                   sqlite3_column_text(statement, 14));
+    (void)snprintf(out->alert_labels, sizeof(out->alert_labels), "%s",
+                   sqlite3_column_text(statement, 15));
+    (void)snprintf(out->alert_zones, sizeof(out->alert_zones), "%s",
+                   sqlite3_column_text(statement, 16));
+    (void)snprintf(out->detection_labels, sizeof(out->detection_labels), "%s",
+                   sqlite3_column_text(statement, 17));
     out->video_days = sqlite3_column_int(statement, 13);
 }
 
 static const char SELECT_COLUMNS[] =
     "SELECT name, record, detect, motion, audio, sound_events, retain_days, "
-    "mask, zones, min_score, objects, snapshot_days, threshold, video_days FROM camera";
+    "mask, zones, min_score, objects, snapshot_days, threshold, video_days, "
+    "retain_mode, alert_labels, alert_zones, detection_labels FROM camera";
 
 bool knvr_config_get(
     const knvr_config *config, const char *name, knvr_camera *out)
@@ -339,7 +356,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
             "UPDATE camera SET record = ?2, detect = ?3, motion = ?4, "
             "audio = ?5, sound_events = ?6, retain_days = ?7, mask = ?8, "
             "zones = ?9, min_score = ?10, objects = ?11, "
-            "snapshot_days = ?12, threshold = ?13, video_days = ?14 "
+            "snapshot_days = ?12, threshold = ?13, video_days = ?14, "
+            "retain_mode = ?15, alert_labels = ?16, alert_zones = ?17, detection_labels = ?18 "
             "WHERE name = ?1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot write");
@@ -360,6 +378,10 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
     (void)sqlite3_bind_int(statement, 12, camera->snapshot_days);
     (void)sqlite3_bind_double(statement, 13, camera->threshold);
     (void)sqlite3_bind_int(statement, 14, camera->video_days);
+    (void)sqlite3_bind_text(statement, 15, camera->retain_mode, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 16, camera->alert_labels, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 17, camera->alert_zones, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 18, camera->detection_labels, -1, SQLITE_TRANSIENT);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -406,9 +428,18 @@ bool knvr_config_list(
 
 /* ------------------------------- settings ------------------------------- */
 
+const char *knvr_camera_retain_mode(const knvr_camera *camera)
+{
+    if (camera->record == KNVR_RECORD_MOTION && strcmp(camera->retain_mode, "all") == 0) {
+        return "motion";
+    }
+    return camera->retain_mode;
+}
+
 const char *knvr_record_mode_name(knvr_record_mode mode)
 {
     switch (mode) {
+    case KNVR_RECORD_MOTION:     return "motion";
     case KNVR_RECORD_OFF:        return "off";
     case KNVR_RECORD_STILLS:     return "stills";
     case KNVR_RECORD_CLIPS:      return "clips";
@@ -478,7 +509,7 @@ bool knvr_camera_set(
     value = equals + 1;
 
     if (strcmp(key, "record") == 0) {
-        for (int mode = KNVR_RECORD_OFF; mode <= KNVR_RECORD_CONTINUOUS;
+        for (int mode = KNVR_RECORD_OFF; mode <= KNVR_RECORD_MOTION;
              mode++) {
             if (strcmp(value, knvr_record_mode_name(
                                   (knvr_record_mode)mode)) != 0) {
@@ -488,7 +519,7 @@ bool knvr_camera_set(
             return true;
         }
         if (reason != NULL) {
-            *reason = "record is off, stills, clips or continuous";
+            *reason = "record is off, stills, clips, continuous or motion";
         }
         return false;
     }
@@ -595,6 +626,28 @@ bool knvr_camera_set(
             return false;
         }
         camera->threshold = score;
+        return true;
+    }
+    if (strcmp(key, "retain_mode") == 0) {
+        if (strcmp(value, "all") != 0 && strcmp(value, "motion") != 0 &&
+            strcmp(value, "active_objects") != 0) {
+            if (reason != NULL) { *reason = "retain_mode is all, motion or active_objects"; }
+            return false;
+        }
+        (void)snprintf(camera->retain_mode, sizeof(camera->retain_mode), "%s", value);
+        return true;
+    }
+    if (strcmp(key, "alert_labels") == 0 || strcmp(key, "alert_zones") == 0 ||
+        strcmp(key, "detection_labels") == 0) {
+        char *list = camera->detection_labels;
+        if (strcmp(key, "alert_labels") == 0) { list = camera->alert_labels; }
+        if (strcmp(key, "alert_zones") == 0) { list = camera->alert_zones; }
+        if (strlen(value) >= sizeof(camera->alert_labels) ||
+            strpbrk(value, "\r\n\t") != NULL) {
+            if (reason != NULL) { *reason = "invalid review list"; }
+            return false;
+        }
+        strcpy(list, value);
         return true;
     }
     if (strcmp(key, "objects") == 0) {

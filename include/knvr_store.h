@@ -49,6 +49,7 @@ typedef struct knvr_event {
      * Stored rather than derived so the common query - "show me events
      * that were probably a person" - does not join every detection. */
     double best_score;
+    char severity[12];
     char best_label[KNVR_STORE_LABEL_MAX];
 } knvr_event;
 
@@ -64,6 +65,7 @@ typedef struct knvr_detection {
     /* The tracked object this detection belongs to, or 0 when nothing was
      * tracking - a sound event, or a detection from before tracking
      * existed. */
+    bool active;  /* moving tracked object at this observation */
     int64_t track;
     /* The zone it was standing in, or empty. */
     char zone[KNVR_STORE_LABEL_MAX];
@@ -117,6 +119,13 @@ bool knvr_store_event_open(
     knvr_store *store, const char *camera, knvr_trigger trigger,
     int64_t at, int64_t *event_id);
 
+struct knvr_camera;
+bool knvr_store_event_open_policy(knvr_store *store, const struct knvr_camera *policy,
+                                  knvr_trigger trigger, int64_t at, int64_t *event_id);
+
+bool knvr_store_segment_activity(knvr_store *store, const char *camera, int64_t from,
+                                 int64_t to, bool active_objects, bool *keep);
+
 /* Note another frame of movement against the open event. */
 bool knvr_store_event_touch(knvr_store *store, int64_t event_id);
 
@@ -168,6 +177,8 @@ typedef struct knvr_query {
     char zone[KNVR_STORE_LABEL_MAX];
     /* 0 means the store's default. */
     int limit;
+    char severity[12];
+    bool review_only;
 } knvr_query;
 
 void knvr_query_init(knvr_query *query);
@@ -233,6 +244,9 @@ typedef struct knvr_pulse {
  * the larger value, so a caller can hand over every frame without
  * tracking which second it is in.
  */
+bool knvr_store_motion_sample(knvr_store *store, const char *camera, int64_t at,
+                              float motion, float audio, bool has_regions);
+
 bool knvr_store_pulse(
     knvr_store *store, const char *camera, int64_t at, float motion,
     float audio);

@@ -59,6 +59,8 @@ static void init_run(camera_run *run)
 {
     memset(run, 0, sizeof(*run));
     strcpy(run->name, "synthetic-consumer");
+    strcpy(run->policy.name, run->name);
+    strcpy(run->policy.alert_labels, "person,car");
     run->policy.record = KNVR_RECORD_OFF;
     run->watch = (knvr_watch *)pixels; /* opaque token, used only by replay */
     run->offered = pixels;

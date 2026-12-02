@@ -1,4 +1,5 @@
 #include "knvr_store.h"
+#include "knvr_config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -525,6 +526,7 @@ static bool test_an_older_store_is_migrated(void)
     CHECK(knvr_store_events(store, NULL, events, 4u, &count));
     CHECK(count == 1u);
     CHECK(events[0].id == 7);
+    CHECK(strcmp(events[0].severity, "alert") == 0);
     CHECK(knvr_store_detections(store, 7, read, 4u, &count));
     CHECK(count == 1u);
     CHECK(strcmp(read[0].label, "person") == 0);
@@ -544,6 +546,41 @@ static bool test_an_older_store_is_migrated(void)
         object.last_seen = 1759000012;
         CHECK(knvr_store_put_object(store, &object));
     }
+    knvr_store_close(store);
+    return true;
+}
+
+static bool test_review_severity(void)
+{
+    knvr_store *store = NULL;
+    knvr_camera camera = {.name = "front", .alert_labels = "person,car",
+                          .alert_zones = "door,gate", .detection_labels = "dog"};
+    knvr_detection row = {.label = "person", .score = 0.8, .zone = "gateway"};
+    knvr_event event;
+    knvr_query query;
+    size_t count;
+
+    CHECK(fresh(&store));
+    CHECK(knvr_store_event_open_policy(store, &camera, KNVR_TRIGGER_MOTION, NOW, &row.event));
+    knvr_query_init(&query);
+    query.review_only = true;
+    CHECK(knvr_store_add_detection(store, &row));
+    CHECK(knvr_store_events(store, &query, &event, 1, &count) && count == 0);
+    strcpy(row.zone, "gate");
+    strcpy(row.label, "dog");
+    CHECK(knvr_store_add_detection(store, &row));
+    strcpy(query.severity, "detection");
+    CHECK(knvr_store_events(store, &query, &event, 1, &count) && count == 1);
+    strcpy(row.label, "car");
+    row.score = 0.6;
+    CHECK(knvr_store_add_detection(store, &row));
+    strcpy(row.label, "dog");
+    CHECK(knvr_store_add_detection(store, &row));
+    CHECK(knvr_store_events(store, &query, &event, 1, &count) && count == 0);
+    strcpy(query.severity, "alert");
+    CHECK(knvr_store_events(store, &query, &event, 1, &count) && count == 1);
+    CHECK(strcmp(event.severity, "alert") == 0);
+    CHECK(strcmp(event.best_label, "person") == 0);
     knvr_store_close(store);
     return true;
 }
@@ -621,6 +658,7 @@ main(void)
         {"zones accumulate", test_zones_accumulate},
         {"detections carry their track",
          test_detections_carry_their_track},
+        {"review severity and zone membership", test_review_severity},
         {"an older store is migrated", test_an_older_store_is_migrated},
         {"snapshots expire on their own clock",
          test_snapshots_expire_on_their_own_clock}

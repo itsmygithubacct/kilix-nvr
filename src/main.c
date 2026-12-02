@@ -66,8 +66,9 @@ static int usage(FILE *stream)
         "                          hourly prune so retention actually runs\n"
         "  watch <name> [--seconds N] [--render OUT.ppm]\n"
         "                          one camera in the foreground, saying what\n"
-        "                          it sees: the same recorder, out loud\n"
-        "  events [--since SECONDS] [--camera NAME] [--min-score S]\n"
+        "                          it sees: the same recorder, out loud\n");
+    (void)fprintf(stream,
+        "  events [--since SECONDS] [--camera NAME] [--min-score S] [--severity alert|detection]\n"
         "         [--zone NAME]    what happened\n"
         "  objects <event>         the things it was, not the frames\n"
         "  zones <name>            a camera's zones and what they do\n"
@@ -116,14 +117,14 @@ static int usage(FILE *stream)
     (void)fprintf(
         stream,
         "\n"
-        "Capabilities: record=off|stills|clips|continuous,\n"
+        "Capabilities: record=off|stills|clips|continuous|motion, retain_mode=all|motion|active_objects,\n"
         "detect=off|always|on-view, motion=on|off, audio=on|off,\n"
         "sound_events=on|off, retain_days=N (default 14), snapshot_days=N\n"
         "(default 30), video_days=N (clips mode: keep the full video N days,\n"
         "default 0 = pre-roll only), "
         "min_score=0..1 (default 0.5), threshold=0..1 (default\n"
         "0.7), objects=person,dog,...,\n"
-        "mask=PATH, zones=PATH\n"
+        "mask=PATH, zones=PATH, alert_labels=person,car, alert_zones=, detection_labels=\n"
         "\n"
         "Cameras and their URLs come from kilix-rtsp's cameras.conf; this\n"
         "stores only what to do with them.  Data lives under\n"
@@ -334,12 +335,12 @@ static int command_cameras(knvr_config *config, bool settings)
     if (settings) {
         for (size_t i = 0; i < count && i < KNVR_CAMERA_MAX; i++) {
             const knvr_camera *c = &cameras[i];
-            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%d\n", c->name,
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%d\t%s\t%s\t%s\t%s\n", c->name,
                    knvr_record_mode_name(c->record), knvr_detect_policy_name(c->detect),
                    c->motion ? "on" : "off", c->audio ? "on" : "off",
                    c->sound_events ? "on" : "off", c->retain_days,
                    c->snapshot_days, c->min_score, c->threshold, c->objects,
-                   c->video_days);
+                   c->video_days, c->retain_mode, c->alert_labels, c->alert_zones, c->detection_labels);
         }
         return count <= KNVR_CAMERA_MAX ? 0 : 1;
     }
@@ -347,9 +348,9 @@ static int command_cameras(knvr_config *config, bool settings)
         (void)printf("no cameras yet; add one with `kilix-nvr add <name>`\n");
         return 0;
     }
-    (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %-6s %s\n",
+    (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %-6s %-14s %s\n",
                  "CAMERA", "RECORD", "DETECT", "MOTION", "AUDIO", "RETAIN",
-                 "VIDEO", "SNAPS", "SCORE", "OBJECTS");
+                 "VIDEO", "SNAPS", "SCORE", "RETAIN_MODE", "OBJECTS");
     for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
         const knvr_camera *camera = &cameras[i];
         char retain[16];
@@ -366,7 +367,7 @@ static int command_cameras(knvr_config *config, bool settings)
 
             /* Full video: continuous keeps it for RETAIN; clips keeps it
              * for video_days, or only the pre-roll buffer. */
-            if (camera->record == KNVR_RECORD_CONTINUOUS) {
+            if (camera->record == KNVR_RECORD_CONTINUOUS || camera->record == KNVR_RECORD_MOTION) {
                 (void)snprintf(video, sizeof(video), "%s", retain);
             } else if (camera->record == KNVR_RECORD_CLIPS &&
                        camera->video_days > 0) {
@@ -382,12 +383,12 @@ static int command_cameras(knvr_config *config, bool settings)
             } else {
                 (void)snprintf(snaps, sizeof(snaps), "-");
             }
-            (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %-6.2f %s",
+            (void)printf("%-16s %-11s %-8s %-7s %-6s %-7s %-6s %-6s %-6.2f %-14s %s",
                          camera->name, knvr_record_mode_name(camera->record),
                          knvr_detect_policy_name(camera->detect),
-                         camera->motion ? "on" : "off",
+                         (camera->motion || camera->record == KNVR_RECORD_MOTION) ? "on" : "off",
                          camera->audio ? "on" : "off", retain, video, snaps,
-                         camera->min_score,
+                         camera->min_score, knvr_camera_retain_mode(camera),
                          camera->objects[0] != '\0' ? camera->objects : "all");
         }
         /* The one place on-view blindness is reported.  A warning on every
@@ -901,6 +902,12 @@ static int command_events(int argc, char **argv)
         } else if (strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
             (void)snprintf(query.camera, sizeof(query.camera), "%s",
                            argv[++i]);
+        } else if (strcmp(argv[i], "--severity") == 0 && i + 1 < argc) {
+            const char *severity = argv[++i];
+            if (strcmp(severity, "alert") && strcmp(severity, "detection")) {
+                return usage(stderr);
+            }
+            strcpy(query.severity, severity);
         } else if (strcmp(argv[i], "--min-score") == 0 && i + 1 < argc) {
             query.min_score = atof(argv[++i]);
         } else if (strcmp(argv[i], "--zone") == 0 && i + 1 < argc) {
@@ -913,6 +920,7 @@ static int command_events(int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
+    query.review_only = true;
     if (!knvr_store_events(store, &query, events, 256u, &count)) {
         (void)fprintf(stderr, "kilix-nvr: cannot query events\n");
         knvr_store_close(store);
@@ -923,8 +931,8 @@ static int command_events(int argc, char **argv)
         knvr_store_close(store);
         return 0;
     }
-    (void)printf("%-6s %-14s %-20s %-8s %-7s %s\n", "ID", "CAMERA", "STARTED",
-                 "LASTED", "FRAMES", "BEST");
+    (void)printf("%-6s %-14s %-20s %-8s %-7s %-10s %s\n", "ID", "CAMERA", "STARTED",
+                 "LASTED", "FRAMES", "SEVERITY", "BEST");
     for (size_t i = 0u; i < count && i < 256u; i++) {
         const knvr_event *event = &events[i];
         char started[32];
@@ -944,9 +952,9 @@ static int command_events(int argc, char **argv)
         } else {
             (void)snprintf(best, sizeof(best), "-");
         }
-        (void)printf("%-6lld %-14s %-20s %-8s %-7lld %s\n",
+        (void)printf("%-6lld %-14s %-20s %-8s %-7lld %-10s %s\n",
                      (long long)event->id, event->camera, started, lasted,
-                     (long long)event->motion_frames, best);
+                     (long long)event->motion_frames, event->severity, best);
     }
     if (count > 256u) {
         (void)printf("... and %zu more\n", count - 256u);
@@ -1004,6 +1012,15 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
+    /* Decide segment overlap while the supporting evidence is still indexed. */
+    (void)memset(&result, 0, sizeof(result));
+    if (!knvr_clip_prune_segments_with_store(config, store, (int64_t)time(NULL), dry_run, &result)) {
+        (void)fprintf(stderr, "kilix-nvr: cannot prune segments\n");
+        knvr_store_close(store);
+        return 1;
+    }
+    segments_removed = result.media_removed;
+    bytes_freed += result.bytes_freed;
     /* Per-camera age first, the global cap behind it.  A size cap alone
      * silently shortens the retention of whichever camera is busiest. */
     for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
@@ -1079,22 +1096,6 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     if (cap_bytes > 0u &&
         knvr_store_prune_size(store, cap_bytes, dry_run, &result)) {
         events_removed += result.events_removed;
-        bytes_freed += result.bytes_freed;
-    }
-    /*
-     * The segments, which nothing used to touch.
-     *
-     * They are written by ffmpeg without telling the store, so no media
-     * row ever referred to them and no retention rule ever reached them:
-     * a camera on `continuous` filled the disk while this command
-     * reported success.  Counted separately from events, because a
-     * segment is not an event and adding them together would make both
-     * numbers meaningless.
-     */
-    (void)memset(&result, 0, sizeof(result));
-    if (knvr_clip_prune_segments(config, (int64_t)time(NULL), dry_run,
-                                 &result)) {
-        segments_removed = result.media_removed;
         bytes_freed += result.bytes_freed;
     }
     (void)printf("%s %zu event%s, %zu snapshot%s and %zu segment%s, "
@@ -2039,13 +2040,13 @@ static int command_detector(knvr_config *config, int argc, char **argv)
             }
         }
         if (knvr_config_get(config, detector.camera, &camera)) {
-            if (detector.mode == KNVR_DETECTOR_MOTION && !camera.motion) {
+            if (detector.mode == KNVR_DETECTOR_MOTION && !camera.motion && camera.record != KNVR_RECORD_MOTION) {
                 (void)printf("note: %s has motion=off, so a motion "
                              "detector never runs; set motion=on\n",
                              camera.name);
             }
             if (detector.mode == KNVR_DETECTOR_SWEEP &&
-                camera.record != KNVR_RECORD_CONTINUOUS &&
+                camera.record != KNVR_RECORD_CONTINUOUS && camera.record != KNVR_RECORD_MOTION &&
                 !(camera.record == KNVR_RECORD_CLIPS &&
                   camera.video_days > 0)) {
                 (void)printf("note: %s keeps no full video to sweep; use "

@@ -13,6 +13,7 @@
 #include "knvr_paths.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -286,7 +287,7 @@ bool knvr_clip_cut(knvr_store *store, const knvr_event *event, char *out,
 
 /* ------------------------------ the segments ----------------------------- */
 
-static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
+static bool sweep_camera(knvr_store *store, const knvr_camera *camera, int64_t now, bool dry_run,
                          knvr_prune_result *result)
 {
     char segments[KNVR_PATH_MAX];
@@ -294,21 +295,18 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
     DIR *handle;
     struct dirent *entry;
     int64_t keep_seconds;
+    const char *mode = knvr_camera_retain_mode(camera);
+    int64_t cache_seconds = 120;  /* allow rotation and late detector results */
 
     if (camera->record == KNVR_RECORD_CLIPS) {
         /* The full video normally goes once clips are cut from it;
          * video_days keeps it longer, alongside the clips. */
-        keep_seconds = CLIP_SEGMENT_KEEP_SECONDS;
+        cache_seconds = CLIP_SEGMENT_KEEP_SECONDS;
+        keep_seconds = cache_seconds;
         if ((int64_t)camera->video_days * 24 * 60 * 60 > keep_seconds) {
             keep_seconds = (int64_t)camera->video_days * 24 * 60 * 60;
         }
-    } else if (camera->record == KNVR_RECORD_CONTINUOUS) {
-        if (camera->retain_days <= 0) {
-            /* No age rule for this camera, so the global size cap is the
-             * only limit - which is a choice, and not one to override
-             * here by inventing a default nobody set. */
-            return true;
-        }
+    } else if (camera->record == KNVR_RECORD_CONTINUOUS || camera->record == KNVR_RECORD_MOTION) {
         keep_seconds = (int64_t)camera->retain_days * 24 * 60 * 60;
     } else {
         /* Not recording video at all; anything under its directory is
@@ -316,14 +314,16 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
          * the setting changed is not this function's decision. */
         return true;
     }
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
-        snprintf(directory, sizeof(directory), "%s/%s", segments,
-                 camera->name) < 0) {
+    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) {
+        return false;
+    }
+    int length = snprintf(directory, sizeof(directory), "%s/%s", segments, camera->name);
+    if (length < 0 || (size_t)length >= sizeof(directory)) {
         return false;
     }
     handle = opendir(directory);
     if (handle == NULL) {
-        return true;   /* nothing recorded yet is not a failure */
+        return errno == ENOENT;
     }
     while ((entry = readdir(handle)) != NULL) {
         char path[KNVR_PATH_MAX];
@@ -332,33 +332,50 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
         if (entry->d_name[0] == '.') {
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s", directory,
-                     entry->d_name) < 0) {
+        length = snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
+        if (length < 0 || (size_t)length >= sizeof(path)) {
+            (void)closedir(handle);
+            return false;
+        }
+        if (lstat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
             continue;
         }
-        if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
-            continue;
+        if (keep_seconds == 0 || (int64_t)info.st_mtime > now - keep_seconds) {
+            time_t start;
+            bool keep = true;
+
+            if (strcmp(mode, "all") == 0 || info.st_mtime > now - cache_seconds ||
+                strlen(entry->d_name) != 23u || strcmp(entry->d_name + 19, ".mkv") != 0 ||
+                !segment_started(entry->d_name, &start) || start > info.st_mtime) {
+                continue;
+            }
+            if (!knvr_store_segment_activity(store, camera->name, start - PREROLL_SECONDS,
+                                             info.st_mtime + PREROLL_SECONDS,
+                                             strcmp(mode, "active_objects") == 0, &keep)) {
+                (void)closedir(handle);
+                return false;
+            }
+            if (keep) {
+                continue;
+            }
         }
-        if ((int64_t)info.st_mtime > now - keep_seconds) {
-            continue;
+        if (!dry_run && remove(path) != 0) {
+            if (errno == ENOENT) { continue; }
+            (void)fprintf(stderr, "kilix-nvr: cannot remove %s\n", path);
+            (void)closedir(handle);
+            return false;
         }
-        /* The one being written has the newest mtime and is therefore
-         * never old enough to reach here - but it is worth saying why
-         * that is safe rather than leaving it to arithmetic. */
         if (result != NULL) {
             result->media_removed++;
             result->bytes_freed += (uint64_t)info.st_size;
-        }
-        if (!dry_run && remove(path) != 0) {
-            (void)fprintf(stderr, "kilix-nvr: cannot remove %s\n", path);
         }
     }
     (void)closedir(handle);
     return true;
 }
 
-bool knvr_clip_prune_segments(knvr_config *config, int64_t now, bool dry_run,
-                              knvr_prune_result *result)
+bool knvr_clip_prune_segments_with_store(knvr_config *config, knvr_store *store,
+                                         int64_t now, bool dry_run, knvr_prune_result *result)
 {
     knvr_camera cameras[KNVR_CAMERA_MAX];
     size_t count = 0u;
@@ -370,9 +387,21 @@ bool knvr_clip_prune_segments(knvr_config *config, int64_t now, bool dry_run,
         return false;
     }
     for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
-        if (!sweep_camera(&cameras[i], now, dry_run, result)) {
+        if (!sweep_camera(store, &cameras[i], now, dry_run, result)) {
             return false;
         }
     }
     return true;
+}
+
+bool knvr_clip_prune_segments(knvr_config *config, int64_t now, bool dry_run,
+                              knvr_prune_result *result)
+{
+    knvr_store *store = NULL;
+    if (config == NULL || !knvr_store_open(&store, NULL)) {
+        return false;
+    }
+    bool ok = knvr_clip_prune_segments_with_store(config, store, now, dry_run, result);
+    knvr_store_close(store);
+    return ok;
 }

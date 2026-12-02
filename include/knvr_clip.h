@@ -95,5 +95,8 @@ bool knvr_clip_finish(
 bool knvr_clip_prune_segments(
     knvr_config *config, int64_t now, bool dry_run,
     knvr_prune_result *result);
+bool knvr_clip_prune_segments_with_store(
+    knvr_config *config, knvr_store *store, int64_t now, bool dry_run,
+    knvr_prune_result *result);
 
 #endif /* KNVR_CLIP_H */
