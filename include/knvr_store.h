@@ -277,6 +277,9 @@ typedef struct knvr_prune_result {
  * reports what would go without touching anything, because the first
  * question about a delete is always "what exactly".
  */
+/* Share one read snapshot across age and size preview on this handle until close. */
+bool knvr_store_begin_prune_preview(knvr_store *store);
+
 bool knvr_store_prune_age(
     knvr_store *store, const knvr_retention *rule, int64_t now,
     bool dry_run, knvr_prune_result *result);

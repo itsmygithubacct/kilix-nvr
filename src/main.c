@@ -1012,6 +1012,11 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         free(cameras);
         return 1;
     }
+    if (dry_run && !knvr_store_begin_prune_preview(store)) {
+        free(cameras);
+        knvr_store_close(store);
+        return 1;
+    }
     /* Per-camera age first, the global cap behind it.  A size cap alone
      * silently shortens the retention of whichever camera is busiest. */
     for (size_t i = 0u; i < count; i++) {

@@ -27,6 +27,7 @@
 struct knvr_store {
     sqlite3 *db;
     char error[ERROR_MAX];
+    bool preview;
 };
 
 static bool fail_sqlite(knvr_store *store, const char *what)
@@ -1054,6 +1055,22 @@ static bool remove_event(knvr_store *store, int64_t event_id, bool dry_run,
     return true;
 }
 
+static const char PREVIEW_TABLE[] =
+    "CREATE TEMP TABLE IF NOT EXISTS prune_excluded(id INTEGER PRIMARY KEY);";
+
+bool knvr_store_begin_prune_preview(knvr_store *store)
+{
+    if (!store || sqlite3_exec(store->db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    store->preview = sqlite3_exec(store->db, PREVIEW_TABLE, NULL, NULL, NULL) == SQLITE_OK;
+    return store->preview;
+}
+
+static bool exclude_event(knvr_store *store, int64_t id)
+{
+    return retire_statement(store, "INSERT OR IGNORE INTO prune_excluded VALUES(?1)", id, NULL);
+}
+
 bool knvr_store_prune_age(
     knvr_store *store, const knvr_retention *rule, int64_t now,
     bool dry_run, knvr_prune_result *result)
@@ -1074,31 +1091,27 @@ bool knvr_store_prune_age(
     }
     cutoff = now - (int64_t)rule->days * 86400;
 
-    /* Collected before deleting: stepping a SELECT while DELETEing rows it
-     * is walking is the kind of thing that works until it does not. */
-    if (sqlite3_prepare_v2(
-            store->db,
-            "SELECT id FROM event WHERE ended > 0 AND ended < ?1 AND "
-            "(?2 = '' OR camera = ?2) ORDER BY started LIMIT ?3;",
-            -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot select expired events");
-    }
-    (void)sqlite3_bind_int64(statement, 1, cutoff);
-    (void)sqlite3_bind_text(statement, 2, rule->camera, -1,
-                            SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int(statement, 3,
-                           (int)(sizeof(doomed) / sizeof(doomed[0])));
-    while (sqlite3_step(statement) == SQLITE_ROW &&
-           count < sizeof(doomed) / sizeof(doomed[0])) {
-        doomed[count++] = sqlite3_column_int64(statement, 0);
-    }
-    sqlite3_finalize(statement);
-
-    for (size_t i = 0u; i < count; i++) {
-        if (!remove_event(store, doomed[i], dry_run, result)) {
-            return false;
+    int64_t cursor = 0;
+    do {
+        if (sqlite3_prepare_v2(store->db,
+                "SELECT id FROM event WHERE ended > 0 AND ended < ?1 "
+                "AND (?2='' OR camera=?2) AND id>?3 ORDER BY id LIMIT 512",
+                -1, &statement, NULL) != SQLITE_OK)
+            return fail_sqlite(store, "cannot select expired events");
+        sqlite3_bind_int64(statement, 1, cutoff);
+        sqlite3_bind_text(statement, 2, rule->camera, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(statement, 3, cursor);
+        count = 0;
+        while (sqlite3_step(statement) == SQLITE_ROW)
+            doomed[count++] = sqlite3_column_int64(statement, 0);
+        if (sqlite3_finalize(statement) != SQLITE_OK)
+            return fail_sqlite(store, "cannot read expired events");
+        for (size_t i = 0; i < count; i++) {
+            cursor = doomed[i];
+            if (!remove_event(store, cursor, dry_run, result) ||
+                (store->preview && !exclude_event(store, cursor))) return false;
         }
-    }
+    } while (count == sizeof(doomed) / sizeof(doomed[0]));
     return true;
 }
 
@@ -1115,13 +1128,19 @@ static bool prune_size_locked(
     if (store == NULL) {
         return false;
     }
-    if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes), 0) FROM media;",
+    if (sqlite3_exec(store->db, PREVIEW_TABLE, NULL, NULL, NULL) != SQLITE_OK ||
+        (!store->preview && sqlite3_exec(store->db, "DELETE FROM prune_excluded",
+                                        NULL, NULL, NULL) != SQLITE_OK)) return false;
+    if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes), 0) FROM media "
+                                      "WHERE event NOT IN (SELECT id FROM prune_excluded);",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot measure the store");
     }
-    if (sqlite3_step(statement) == SQLITE_ROW) {
-        total = (uint64_t)sqlite3_column_int64(statement, 0);
+    if (sqlite3_step(statement) != SQLITE_ROW) {
+        sqlite3_finalize(statement);
+        return fail_sqlite(store, "cannot read archive size");
     }
+    total = (uint64_t)sqlite3_column_int64(statement, 0);
     sqlite3_finalize(statement);
     if (total <= limit_bytes) {
         return true;
@@ -1135,12 +1154,15 @@ static bool prune_size_locked(
         uint64_t logical_bytes;
 
         if (sqlite3_prepare_v2(
-                store->db, "SELECT id FROM event WHERE ended > 0 ORDER BY started LIMIT 1;",
+                store->db, "SELECT id FROM event WHERE ended > 0 AND id NOT IN "
+                           "(SELECT id FROM prune_excluded) ORDER BY started,id LIMIT 1;",
                 -1, &statement, NULL) != SQLITE_OK) {
             return fail_sqlite(store, "cannot select the oldest event");
         }
-        if (sqlite3_step(statement) != SQLITE_ROW) {
+        int next = sqlite3_step(statement);
+        if (next != SQLITE_ROW) {
             sqlite3_finalize(statement);
+            if (next != SQLITE_DONE) return fail_sqlite(store, "cannot select oldest event");
             break;   /* nothing left to remove */
         }
         oldest = sqlite3_column_int64(statement, 0);
@@ -1161,13 +1183,7 @@ static bool prune_size_locked(
 
             total = freed >= total ? 0u : total - freed;
         }
-        if (dry_run) {
-            /* A dry run cannot shrink anything, so without this it would
-             * walk the whole store reporting every event as doomed. */
-            if (logical_bytes == 0) {
-                break;
-            }
-        }
+        if (dry_run && !exclude_event(store, oldest)) return false;
     }
     return true;
 }
@@ -1176,6 +1192,7 @@ bool knvr_store_prune_size(knvr_store *store, uint64_t limit_bytes, bool dry_run
                            knvr_prune_result *result)
 {
     if (store == NULL) return false;
+    if (store->preview) return dry_run && prune_size_locked(store, limit_bytes, true, result);
     if (sqlite3_exec(store->db, dry_run ? "BEGIN" : "BEGIN IMMEDIATE",
                      NULL, NULL, NULL) != SQLITE_OK)
         return fail_sqlite(store, "cannot start size prune");

@@ -288,5 +288,24 @@ class Retention(unittest.TestCase):
         self.assertTrue(tl.picture("cam1", when).stat().st_size)
         self.assertIsNone(tl.covering(tl.segments("cam1"), when + dt.timedelta(minutes=1)))
 
+
+    def test_preview(self):
+        old = self.now - 30 * DAY
+        with self.db:
+            self.db.executemany("INSERT INTO event(camera,started,ended) VALUES('cam1',?,?)",
+                                ((old+i, old+i+1) for i in range(513)))
+        self.media(1, 8 * 1024**2)
+        recent = []
+        for i, size in enumerate((1, 2, 4)):
+            event = self.event(self.now+i, self.now+i+1)
+            self.media(event, size * 1024**2)
+            recent.append(event)
+        # Binary weights uniquely identify the media selected for eviction.
+        expected = "515 events, 0 snapshots and 0 segments, 11.0 MB"
+        self.assertIn(expected, self.run_cli("prune", "--dry-run", "--cap-mb", 4).stdout)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM event").fetchone(), (516,))
+        self.assertIn(expected, self.run_cli("prune", "--cap-mb", 4).stdout)
+        self.assertEqual(self.db.execute("SELECT id FROM event").fetchall(), [(recent[-1],)])
+
 if __name__ == "__main__":
     unittest.main()
