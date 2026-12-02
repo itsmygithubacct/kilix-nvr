@@ -323,6 +323,25 @@ class DisplayTests(unittest.TestCase):
             wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
         self.assertTrue(any("Kilix cameras unavailable" in str(c) for c in draw.call_args_list))
 
+    def test_detector_label_query_does_not_block_input(self):
+        import threading
+        release = threading.Event()
+        src = Mock()
+        src.detector_labels.side_effect = lambda name: release.wait(1) and ["cat"]
+        wall = display.Wall(src)
+        try:
+            wall.labels_of("pets")
+            self.assertIn(("detector labels", "pets"), wall.jobs)
+            wall.context = (0, 0, "cam1", ("add", None))
+            wall.input(3, 0, 0, 27)
+            self.assertIsNone(wall.context)
+            release.set()
+            wall.jobs[("detector labels", "pets")].result(timeout=2)
+            self.assertEqual(wall.labels_of("pets"), ["cat"])
+        finally:
+            release.set()
+            wall.pool.shutdown()
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
@@ -696,6 +715,8 @@ class DisplayTests(unittest.TestCase):
             wall.draw(1000, 800, font)
             add = [b for b, a in wall.context_targets if a == "Add detection ›"][0]
             wall.input(1, add[0] + 1, add[1] + 1, 0)
+            wall.draw(1000, 800, font)
+            wall.jobs[("detector labels", "pets")].result(timeout=2)
             wall.draw(1000, 800, font)
             # Which detector, and which of its classes.
             self.assertEqual([a for _, a in wall.context_targets], ["pets › Bella", "pets › Rover"])

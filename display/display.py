@@ -720,7 +720,6 @@ class Wall:
         self.custom_groups = {}
         self.finding_info = {}
         self.finding_boxes = {}
-        self.detector_labels = {}
         # A box being drawn by hand: camera, detector, label, the frozen
         # picture and its moment; where it is shown, and the drag so far.
         self.drawing = None
@@ -1181,13 +1180,8 @@ class Wall:
         return sorted((custom.get("attached") or {}).get(camera, []))
 
     def labels_of(self, detector):
-        if detector not in self.detector_labels:
-            try:
-                self.detector_labels[detector] = self.sources.detector_labels(detector)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                self.message(f"Could not ask {detector} for its classes: {exc}")
-                return []
-        return self.detector_labels[detector]
+        return self.update(("detector labels", detector), 60,
+                           self.sources.detector_labels, detector) or []
 
     def picture_of(self, camera, selection):
         """The picture a right-click was on, frozen, and its moment."""
@@ -2066,7 +2060,9 @@ class Wall:
                 options = [f"{name} › {label}" for name in self.attached_detectors(camera)
                            for label in self.labels_of(name)]
                 if not options:
-                    options = ["(no classes to offer)"]
+                    pending = any(("detector labels", name) in self.jobs
+                                  for name in self.attached_detectors(camera))
+                    options = ["(loading classes…)" if pending else "(no classes to offer)"]
             elif selection[0] == "finding":
                 options += verdict_options(selection[1], self.finding_info.get(selection[1]),
                                            self.findings)
@@ -2099,7 +2095,7 @@ class Wall:
             for i, action in enumerate(options, 1):
                 yy = top + i * step
                 text(left+pad, yy+2, action)
-                if action not in ("Cancel", "(no classes to offer)"):
+                if action not in ("Cancel", "(loading classes…)", "(no classes to offer)"):
                     self.context_targets.append(((left, yy, left+width, yy+step), action))
         if self.drawing is not None:
             drawing = self.drawing
