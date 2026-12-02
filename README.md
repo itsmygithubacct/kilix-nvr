@@ -92,19 +92,17 @@ when you add the camera, and you can change any of them afterwards:
 | capability | values | on a new camera |
 | --- | --- | --- |
 | record | `off` / `stills` / `clips` / `continuous` | **`continuous`** |
-| pre-roll | seconds, `continuous` only | 10 s |
 | motion detection | on / off (right-click a live tile to toggle) | **on** |
 | object detection | `off` / `always` / `on-view` | off |
 | object classes | any COCO labels | person + animals |
 | audio record | on / off | off |
 | audio detection | on / off | off |
 | zone map | a kilix-mask file | — |
-| decode size | W×H | camera's substream |
-| container | `mkv` / `mp4` / `mov` | `mkv` |
 | retain days | days this camera keeps | 14 |
 
 **New cameras record continuously with motion enabled and 14 days of retention**
 when the recorder runs. Set `record=off` to disable footage recording.
+Clip pre-roll is fixed at ten seconds, subject to available footage.
 
 Object detection implies motion detection, which is its gate. Motion detection
 on its own is a complete configuration — events for movement, without ever

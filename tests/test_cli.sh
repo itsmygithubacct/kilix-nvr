@@ -190,3 +190,20 @@ second = subprocess.check_output(args + ['--before',cursor],text=True).splitline
 ids = [int(row.split()[0]) for row in first[1:-1] + second[1:]]
 assert ids == list(range(90200,89999,-1))
 PYTEST
+
+python3 - "$command_path" <<'PYTEST'
+import re, subprocess, sys
+from pathlib import Path
+doc = Path('README.md').read_text().split('## What you configure')[1].split('## ')[0]
+rows = [s.split('|')[1].strip() for s in doc.splitlines() if s.startswith('|')]
+assert not {'container','pre-roll','decode size'} & set(rows)
+subprocess.run([sys.argv[1],"add","cam1"],check=True)
+examples = {'motion detection':'motion=on','object detection':'detect=on-view',
+            'object classes':'objects=person','audio record':'audio=on',
+            'audio detection':'sound_events=on','zone map':'zones=/tmp/zones.png','retain days':'retain_days=7'}
+assert set(rows[2:]) == set(examples) | {'record'}
+for label in examples:
+    subprocess.run([sys.argv[1],'set','cam1',examples[label]], check=True)
+for mode in re.findall(r'`([a-z]+)`',next(s for s in doc.splitlines() if s.startswith('| record |')).split('|')[2]):
+    subprocess.run([sys.argv[1],'set','cam1','record='+mode],check=True)
+PYTEST
