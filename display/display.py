@@ -2280,12 +2280,14 @@ def run(sources, config_path=CONFIG):
     try:
         running = True
         while running:
+            if editor is not None and editor.poll() is not None:
+                editor = None
             if wall.manager_requested or wall.command:
                 wall.manager_requested = False
                 binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
                 command, wall.command = wall.command, None
                 if not command and not sources.host and os.environ.get("DISPLAY"):
-                    if editor is None or editor.poll() is not None:
+                    if editor is None:
                         editor = subprocess.Popen([binary, "camera", "gui"])
                         editor_started = time.monotonic()
                     elif time.monotonic() - editor_started > 2:

@@ -166,6 +166,27 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(wall.command, ("Save as…", "cam1", ("row", row)))
         self.assertEqual(wall.selected, row)
 
+    def test_reap_manager_during_wall_loop(self):
+        sources = Mock(host=None)
+        manager = Mock()
+        manager.poll.return_value = 0
+        wall = Mock(manager_requested=True, command=None, saver_on=False, drag_divider=None)
+        wall.camera = None
+        wall.draw.return_value = wall.canvas_image
+        wall.pixels = b"rgba"
+        wall.input.return_value = False
+        term = Mock()
+        term.display_start.return_value = 0
+        term.display_frame.return_value = 1
+        with patch.object(display.C, "CDLL", return_value=term), patch.object(
+                display, "Wall", return_value=wall), patch.dict(os.environ, {"DISPLAY": ":0"}), patch.object(
+                subprocess, "Popen", return_value=manager):
+            term.display_input.side_effect = [0, 3]
+            term.display_frame.side_effect = [1, 0]
+            wall.input.return_value = True
+            display.run(sources)
+        manager.poll.assert_called()
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
