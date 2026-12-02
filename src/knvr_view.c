@@ -1354,6 +1354,9 @@ int knvr_view(
          * strip already knows where it was drawn. */
         session_options.mouse_tracking = KITTYIN_MOUSE_TRACKING_DRAG;
         session_options.pixel_mouse = true;
+        /* A view the wall killed cannot unlink its frames; take back any
+         * whose process is gone before adding our own. */
+        (void)kittyts_reap_orphans();
         if (kittyts_start(&session, STDIN_FILENO, STDOUT_FILENO,
                           &session_options) != 0) {
             (void)fprintf(stderr, "kilix-nvr: %s\n",

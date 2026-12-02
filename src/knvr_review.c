@@ -214,6 +214,9 @@ int knvr_review(knvr_store *store)
 
     kittyts_session_init(&session);
     kittyts_options_init(&options);
+    /* A view the wall killed cannot unlink its frames; take back any
+     * whose process is gone before adding our own. */
+    (void)kittyts_reap_orphans();
     if (kittyts_start(&session, STDIN_FILENO, STDOUT_FILENO, &options) != 0) {
         (void)fprintf(stderr, "kilix-nvr: %s\n",
                       errno == ENOTSUP
