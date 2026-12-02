@@ -221,6 +221,10 @@ bool knvr_store_detections(
  * the recorder's answer beats loading a second copy of the model to
  * re-derive it.
  */
+bool knvr_store_detections_between(
+    const knvr_store *store, const char *camera, int64_t since, int64_t until,
+    knvr_detection *out, size_t capacity, size_t *count);
+
 bool knvr_store_recent_detections(
     const knvr_store *store, const char *camera, int64_t since,
     knvr_detection *out, size_t capacity, size_t *count);

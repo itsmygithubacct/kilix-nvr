@@ -864,8 +864,8 @@ bool knvr_store_events(
     return knvr_store_events_counted(store, query, out, capacity, count, NULL);
 }
 
-bool knvr_store_recent_detections(
-    const knvr_store *store, const char *camera, int64_t since,
+bool knvr_store_detections_between(
+    const knvr_store *store, const char *camera, int64_t since, int64_t until,
     knvr_detection *out, size_t capacity, size_t *count)
 {
     knvr_store *mutable_store = (knvr_store *)store;
@@ -885,7 +885,7 @@ bool knvr_store_recent_detections(
             store->db,
             "SELECT d.event, d.at, d.label, d.score, d.x, d.y, d.w, d.h, "
             "d.track, d.zone FROM detection d JOIN event e ON d.event = e.id "
-            "WHERE e.camera = ?1 AND d.at >= ?2 AND d.w > 0 "
+            "WHERE e.camera = ?1 AND d.at >= ?2 AND d.at <= ?4 AND d.w > 0 "
             "ORDER BY d.at DESC LIMIT ?3;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot query recent detections");
@@ -893,6 +893,7 @@ bool knvr_store_recent_detections(
     (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_int64(statement, 2, since);
     (void)sqlite3_bind_int(statement, 3, (int)capacity);
+    (void)sqlite3_bind_int64(statement, 4, until);
     while (sqlite3_step(statement) == SQLITE_ROW && total < capacity) {
         const unsigned char *label = sqlite3_column_text(statement, 2);
         const unsigned char *zone = sqlite3_column_text(statement, 9);
@@ -918,6 +919,14 @@ bool knvr_store_recent_detections(
         *count = total;
     }
     return true;
+}
+
+bool knvr_store_recent_detections(
+    const knvr_store *store, const char *camera, int64_t since,
+    knvr_detection *out, size_t capacity, size_t *count)
+{
+    return knvr_store_detections_between(store, camera, since, INT64_MAX,
+                                         out, capacity, count);
 }
 
 bool knvr_store_detections(

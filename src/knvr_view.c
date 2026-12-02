@@ -131,6 +131,8 @@ typedef struct replay {
     int strip_x;
     int strip_w;
     int strip_y;
+    knvr_store *store;
+    int64_t marks_at;
     knvr_detection marks[64];
     size_t mark_count;
     float day[720];          /* the day's motion, one bucket per column */
@@ -757,12 +759,11 @@ static void replay_open(struct view *state, const knvr_event *event)
     back->paused = false;
     audio_start(back);
 day:
-    back->mark_count = 0u;
-    (void)knvr_store_detections(state->store, event->id, back->marks, 64u,
-                                &back->mark_count);
-    if (back->mark_count > 64u) {
-        back->mark_count = 64u;
-    }
+    back->store = state->store;
+    back->marks_at = back->at;
+    (void)knvr_store_detections_between(back->store, back->camera, back->at - 1,
+                                         back->at + 1, back->marks, 64,
+                                         &back->mark_count);
     /* The day the event is in, for the scrubber. */
     midnight = (time_t)event->started;
     if (localtime_r(&midnight, &parts) != NULL) {
@@ -855,6 +856,11 @@ static void replay_step(replay *back)
         kod_box shown[KOD_BOX_MAX];
         size_t count = 0u;
 
+        if (back->at != back->marks_at) {
+            back->marks_at = back->at;
+            (void)knvr_store_detections_between(back->store, back->camera,
+                back->at - 1, back->at + 1, back->marks, 64, &back->mark_count);
+        }
         for (size_t i = 0u; i < back->mark_count && count < KOD_BOX_MAX;
              i++) {
             const knvr_detection *mark = &back->marks[i];

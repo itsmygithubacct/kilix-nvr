@@ -157,6 +157,28 @@ static void check_civil_day(knvr_store *store)
     tzset();
 }
 
+static void check_last_annotation(knvr_store *store)
+{
+    int64_t event;
+    assert(knvr_store_event_open(store,"cam2",KNVR_TRIGGER_MOTION,500,&event));
+    knvr_detection mark = {.event=event,.w=5,.h=5,.score=.9};
+    strcpy(mark.label,"person");
+    for (int i=0; i<80; i++) {
+        mark.at=500+i;
+        mark.x=i;
+        assert(knvr_store_add_detection(store,&mark));
+    }
+    view state={.store=store};
+    knvr_event selected={.id=event,.started=579,.camera="cam2"};
+    replay_open(&state,&selected);
+    bool found=false;
+    for(size_t i=0;i<state.back.mark_count;i++) {
+        if (state.back.marks[i].x==79) found=true;
+    }
+    assert(found);
+    replay_stop(&state.back);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -195,6 +217,7 @@ int main(void)
     check_sidebar();
     check_opening_frame();
     check_civil_day(state.store);
+    check_last_annotation(state.store);
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");
