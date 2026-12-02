@@ -328,5 +328,31 @@ class Retention(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("expired", result.stderr)
 
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_extraction(self):
+        instant = (self.now // 60 - 1) * 60
+        source = self.segment(instant - 5)
+        later = self.segment(instant + 15)
+        source.write_bytes(b"invalid media")
+        tl = timelapse.Timelapse(self.home)
+        when = dt.datetime.fromtimestamp(instant, dt.timezone.utc).replace(tzinfo=None)
+        tl.set("cam1", times=[when.strftime("%H:%M")])
+        partial = tl.picture("cam1", when).with_suffix(".part.jpg")
+        partial.parent.mkdir(parents=True)
+        partial.touch()
+        result = subprocess.run([sys.executable, str(ROOT / "display/timelapse.py"), "capture"],
+                                env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cam1", result.stderr)
+        self.assertEqual(tl.list("cam1"), [])
+        with self.assertRaises(timelapse.Problem):
+            tl.render("cam1", self.home / "empty.mp4")
+        from unittest.mock import patch
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 120)):
+            with self.assertRaises(timelapse.Problem):
+                tl.capture(now=when)
+        self.assertEqual(set(partial.parent.iterdir()), {partial})
+
 if __name__ == "__main__":
     unittest.main()

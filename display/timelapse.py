@@ -184,6 +184,7 @@ class Timelapse:
         now = now or dt.datetime.now()
         extract = extract or extract_frame
         taken = []
+        errors = []
         for camera in self.cameras():
             slots = self.due(camera, now)
             if not slots:
@@ -194,14 +195,22 @@ class Timelapse:
                 if not hit:
                     continue
                 out = self.picture(camera, when)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                if extract(hit[0], hit[1], out):
+                try:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    if not extract(hit[0], hit[1], out):
+                        raise Problem("no frame produced")
                     taken.append((camera, when, out))
+                except (Problem, OSError, subprocess.SubprocessError) as error:
+                    errors.append(f"{camera} {when:%Y-%m-%d %H:%M}: {error}")
+        if errors:
+            raise Problem("\n".join(errors))
         return taken
 
     def list(self, camera):
         folder = self.camera_dir(self.pictures, camera)
-        return sorted(folder.glob("*.jpg")) if folder.is_dir() else []
+        return sorted(p for p in folder.glob("*.jpg")
+                      if re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d\.\d\d\.jpg", p.name)
+                      and p.is_file()) if folder.is_dir() else []
 
     # -- playback -------------------------------------------------------
     def render(self, camera, output, fps=8, since=None, until=None, width=1280):
@@ -228,15 +237,20 @@ class Timelapse:
 
 
 def extract_frame(segment, offset, out):
-    tmp = out.with_suffix(".part.jpg")
-    result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", f"{offset:.2f}",
-                             "-i", str(segment), "-frames:v", "1", "-q:v", "3", str(tmp)],
-                            capture_output=True, timeout=120)
-    if result.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+    with tempfile.NamedTemporaryFile(dir=out.parent, prefix=".capture-", suffix=".jpg",
+                                     delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                                 "-ss", f"{offset:.2f}", "-i", str(segment),
+                                 "-frames:v", "1", "-q:v", "3", str(tmp)],
+                                capture_output=True, text=True, timeout=120)
+        if result.returncode or not tmp.stat().st_size:
+            raise Problem(result.stderr.strip() or "ffmpeg produced no picture")
         tmp.replace(out)
         return True
-    tmp.unlink(missing_ok=True)
-    return False
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 TIMER = """[Unit]
