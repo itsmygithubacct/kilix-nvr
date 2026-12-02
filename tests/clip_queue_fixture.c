@@ -2,6 +2,7 @@
 #include "knvr_watch.h"
 #include "knvr_clip.h"
 #include <time.h>
+#include <stdio.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -11,6 +12,24 @@
 #include "kilix_sound_detect.h"
 
 static _Thread_local time_t tick;
+static int fixture_rate(void)
+{
+    const char *rate = getenv("FIXTURE_POLL_RATE");
+    return rate != NULL ? atoi(rate) : 1;
+}
+
+int __real_clock_gettime(clockid_t clock, struct timespec *value);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *value)
+{
+    if (clock == CLOCK_MONOTONIC && getenv("FIXTURE_POLL_RATE") != NULL) {
+        int rate = fixture_rate();
+        value->tv_sec = 100 + tick / rate;
+        value->tv_nsec = (tick % rate) * (1000000000L / rate);
+        return 0;
+    }
+    return __real_clock_gettime(clock, value);
+}
 time_t __wrap_time(time_t *out);
 int __real_nanosleep(const struct timespec *, struct timespec *);
 int __wrap_nanosleep(const struct timespec *, struct timespec *);
@@ -21,7 +40,7 @@ bool __wrap_knvr_clip_finish(knvr_store *, pid_t, int64_t, const char *, bool *)
 
 time_t __wrap_time(time_t *out)
 {
-    const time_t now = 1700000000 + tick;
+    const time_t now = 1700000000 + tick / fixture_rate();
     if (out != NULL) *out = now;
     return now;
 }
@@ -40,12 +59,17 @@ bool __wrap_knvr_watch_step(knvr_watch *watch, const uint8_t **frame,
     (void)watch;
     *frame = pixels;
     *count = (tick % 7 == 0 && capacity > 0) ? 1u : 0u;
+    if (getenv("FIXTURE_POLL_RATE") != NULL) *count = tick == 0 ? 1u : 0u;
     if (*count) boxes[0] = (knvr_box){100, 100, 40, 40};
     return true;
 }
 bool __wrap_knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
 {
-    (void)event; (void)now; (void)patience;
+    if (getenv("FIXTURE_POLL_RATE") != NULL) {
+        bool __real_knvr_clip_ready(const knvr_event *, int64_t, int);
+        (void)__real_knvr_clip_ready(event, now, patience);
+        fputs("clip readiness scan\n", stderr);
+    }
     return false;
 }
 pid_t __wrap_knvr_clip_start(const knvr_event *event, char *path, size_t size)

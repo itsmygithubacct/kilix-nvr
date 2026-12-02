@@ -434,6 +434,22 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             with sqlite3.connect(self.nvr / "state/events.db") as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM event WHERE ended=0").fetchone()[0], 0)
 
+    def test_pending_clip_scans_are_independent_of_frame_rate(self):
+        self.command("set", "cam1", "record=clips")
+        segments = self.nvr / "segments/cam1"
+        segments.mkdir(parents=True)
+        for index in range(2000):
+            name = time.strftime("%Y-%m-%d_%H.%M.%S.mkv", time.gmtime(1600000000 + 60*index))
+            (segments / name).touch()
+        for rate in (10, 50):
+            run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
+                                  "--no-publish", "--seconds", "10"],
+                                 env={**self.env, "FIXTURE_POLL_RATE": str(rate)},
+                                 text=True, capture_output=True, check=True, timeout=15)
+            scans = run.stderr.count("clip readiness scan")
+            self.assertGreater(scans, 0)
+            self.assertLessEqual(scans, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

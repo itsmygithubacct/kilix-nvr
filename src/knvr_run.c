@@ -173,6 +173,7 @@ typedef struct camera_run {
     char clip_path[KNVR_PATH_MAX];
     knvr_event clip_queue[CLIP_QUEUE_MAX];
     size_t clip_queued;
+    int64_t clip_check_ms;
     uint32_t clips_cut;
     uint32_t clips_dropped;
 
@@ -1055,7 +1056,8 @@ static void enqueue_clip(camera_run *run, int64_t ended)
     event->id = run->event_id;
     event->started = run->event_started;
     event->ended = ended;
-    (void)snprintf(event->camera, sizeof(event->camera), "%s", run->name);
+    _Static_assert(sizeof(event->camera) >= sizeof(run->name), "camera name fits clip queue");
+    memcpy(event->camera, run->name, sizeof(run->name));
 }
 
 static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool draining)
@@ -1073,7 +1075,15 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
     }
     if (run->clip_queued == 0u) return;
     const knvr_event *event = &run->clip_queue[0];
-    if (!draining && !knvr_clip_ready(event, (int64_t)time(NULL), CLIP_PATIENCE_SECONDS)) return;
+    if (!draining) {
+        int64_t now_ms = monotonic_ms();
+        if (now_ms < run->clip_check_ms) return;
+        if (!knvr_clip_ready(event, (int64_t)time(NULL), CLIP_PATIENCE_SECONDS)) {
+            run->clip_check_ms = now_ms + 1000;
+            return;
+        }
+    }
+    run->clip_check_ms = 0;
     run->clipper = knvr_clip_start(event, run->clip_path, sizeof(run->clip_path));
     run->clip_event = event->id;
     if (run->clipper <= 0) clip_failed(run, event->id, "cannot start cut");
