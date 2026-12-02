@@ -40,6 +40,65 @@ class DisplayTests(unittest.TestCase):
             frame = wall.update(key, 30, lambda: None)
             self.assertEqual(wall.picture_of("cam1", ("snapshot",frame))[1], 100)
 
+    def test_local_tiles_read_the_recorder_ring(self):
+        """Kilix tiles on the recorder's machine read its published frames
+        through one attachment instead of starting a decoder per picture,
+        fall back to the camera when the feed stops, and recover."""
+        import io
+        producer_binary = BINARY.parent / "ring-producer"
+        encoded = io.BytesIO()
+        Image.new("RGB", (32, 18), (1, 2, 3)).save(encoded, format="JPEG")
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        launch = subprocess.Popen  # the wall's own launches are patched below
+
+        def producer(fill):
+            proc = launch([str(producer_binary), "cam1", str(fill)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(proc.kill)
+            self.assertEqual(proc.stdout.readline().strip(), b"ready")
+            return proc
+
+        with patch.dict(os.environ, {"KILIX_NVR_HOME": home.name}), \
+             patch.object(display.LocalFrames, "FRESH_MS", 400), \
+             patch.object(display.LocalFrames, "WAIT", 0.6):
+            sources = display.Sources({})
+            first = producer(0x40)
+            with patch.object(sources, "archive", return_value=encoded.getvalue()) as archive, \
+                 patch.object(display.subprocess, "run") as run, \
+                 patch.object(display.subprocess, "Popen") as popen:
+                for _ in range(5):
+                    image = sources.snapshot("cam1", False)
+                    self.assertEqual(image.size, (480, 270))
+                    self.assertEqual(image.getpixel((240, 135)), (0x40, 0x40, 0x40))
+                    self.assertIn("received_at", image.info)
+                archive.assert_not_called()
+                run.assert_not_called()
+                popen.assert_not_called()
+
+                # The recorder stops: the camera's own snapshot again.
+                first.stdin.close()
+                first.wait(timeout=5)
+                time.sleep(0.5)  # past FRESH_MS: its last frame is stale
+                image = sources.snapshot("cam1", False)
+                archive.assert_called_once_with("snapshot", "cam1")
+                self.assertEqual(image.size, (32, 18))
+
+                # It comes back under the same name: its frames again.
+                archive.reset_mock()
+                second = producer(0x80)
+                image = sources.snapshot("cam1", False)
+                archive.assert_not_called()
+                self.assertEqual(image.getpixel((0, 0)), (0x80, 0x80, 0x80))
+                second.stdin.close()
+                second.wait(timeout=5)
+
+            # A remote recorder's rings are not this machine's.
+            remote = display.Sources({"recorder_ssh": "nvr.example.invalid"})
+            with patch.object(remote, "archive", return_value=encoded.getvalue()) as archive:
+                remote.snapshot("cam1", False)
+                archive.assert_called_once_with("snapshot", "cam1")
+
     def test_keyboard_activates_motion_card(self):
         src = Mock(api="",host=None,screensaver={})
         wall = display.Wall(src)

@@ -111,7 +111,8 @@ DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
 	training.py train_ui.py timelapse.py screensaver.py
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
-DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
+DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so \
+	$(DISPLAY_DIR)/frames.so
 TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))
 MASK_EDITOR := $(DISPLAY_DIR)/kilix-mask
 all: $(COMMAND) $(DISPLAY_OUTPUT) $(TRAIN_OUTPUT) $(MASK_EDITOR)
@@ -137,6 +138,11 @@ $(DISPLAY_DIR)/terminal.so: display/terminal.c $(TERMINAL_OBJECTS)
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared $^ $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
+
+# The recorder's ring and the name it publishes under, for local tiles.
+$(DISPLAY_DIR)/frames.so: display/frames.c $(STATIC_LIB) $(VENDOR_OBJECTS)
+	mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared $^ $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
 $(BUILD_DIR) $(BUILD_DIR)/vendor:
 	mkdir -p $@
@@ -170,12 +176,16 @@ $(BUILD_DIR)/clip-queue-fixture: src/main.c tests/clip_queue_fixture.c $(STATIC_
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ \
 		$(foreach f,$(CLIP_FIXTURE_WRAPS),-Xlinker --wrap=$(f)) $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
+$(BUILD_DIR)/ring-producer: tests/ring_producer_fixture.c $(STATIC_LIB) $(VENDOR_OBJECTS)
+	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ \
+		$(LDLIBS) $(VENDOR_LDLIBS) -o $@
+
 #
 # The C tests keep their fixtures under a relative build/, so they run from
 # a fresh directory inside the selected BUILD_DIR rather than the source
 # tree, and never see another build's fixtures.
 TEST_WORK := $(abspath $(BUILD_DIR))/test-work
-test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer $(BUILD_DIR)/test-provider_path $(BUILD_DIR)/test-cpp-api
+test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer $(BUILD_DIR)/test-provider_path $(BUILD_DIR)/test-cpp-api
 	@set -e; rm -rf "$(TEST_WORK)"; mkdir -p "$(TEST_WORK)/build"; \
 	ln -s "$(CURDIR)/tests" "$(TEST_WORK)/tests"; \
 	ln -s "$(CURDIR)/tools" "$(TEST_WORK)/tools"; \

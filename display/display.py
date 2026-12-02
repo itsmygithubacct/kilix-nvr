@@ -152,6 +152,79 @@ class PreviewFile:
         return os.fspath(self.path)
 
 
+class LocalFrames:
+    """The local recorder's published frames, one ring attachment per camera.
+
+    A Kilix tile on the recorder's own machine reads the frame the recorder
+    already decoded instead of opening another camera session and decoder for
+    every picture. latest() returns None whenever the recorder has no fresh
+    frame for the camera, and the caller uses the camera itself."""
+    WIDTH, HEIGHT = 640, 360  # the recorder's decode size
+    FRESH_MS = 2000
+    WAIT = 1.0  # for the first frame after attaching
+
+    def __init__(self, path=HERE / "frames.so"):
+        self.lock = threading.Lock()
+        self.rings = {}
+        try:
+            lib = C.CDLL(str(path))
+        except OSError:
+            self.lib = None
+            return
+        lib.frames_open.argtypes = [C.c_char_p]
+        lib.frames_open.restype = C.c_void_p
+        lib.frames_close.argtypes = [C.c_void_p]
+        lib.frames_close.restype = None
+        lib.frames_read.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t,
+                                    C.POINTER(C.c_ulonglong)]
+        lib.frames_read.restype = C.c_int
+        self.lib = lib
+
+    def _drop(self, cam):
+        ring = self.rings.pop(cam, None)
+        if ring:
+            self.lib.frames_close(ring)
+
+    def latest(self, cam):
+        from PIL import Image
+
+        if self.lib is None:
+            return None
+        size = self.WIDTH * self.HEIGHT * 4
+        pixels = bytearray(size)
+        buffer = (C.c_char * size).from_buffer(pixels)
+        sequence = C.c_ulonglong()
+        deadline = time.monotonic() + self.WAIT
+        reattached = False
+        while True:
+            with self.lock:
+                ring = self.rings.get(cam)
+                if ring is None:
+                    ring = self.lib.frames_open(os.fsencode(cam))
+                    if not ring:
+                        return None
+                    self.rings[cam] = ring
+                    reattached = True
+                age = self.lib.frames_read(ring, buffer, size, C.byref(sequence))
+                if not 0 <= age < self.FRESH_MS and not reattached:
+                    # Gone quiet: the recorder may have restarted under the
+                    # same name, so look the ring up again.
+                    self._drop(cam)
+                    continue
+            if 0 <= age < self.FRESH_MS:
+                break
+            # Attached just now: the recorder copies the next frame in.
+            if time.monotonic() >= deadline:
+                with self.lock:
+                    self._drop(cam)
+                return None
+            time.sleep(0.05)
+        del buffer
+        image = Image.frombuffer("RGBA", (self.WIDTH, self.HEIGHT), bytes(pixels),
+                                 "raw", "BGRA", 0, 1)
+        return image.convert("RGB").resize((480, 270), Image.BILINEAR)
+
+
 class Sources:
     def __init__(self, settings):
         self.api = settings.get("frigate_url", "").rstrip("/")
@@ -165,6 +238,8 @@ class Sources:
         self.object_ids = {False: {}, True: {}}
         self.object_clips = {False: {}, True: {}}
         self.archive_script = (HERE / "archive.py").read_bytes()
+        self.local_frames = None
+        self.local_frames_lock = threading.Lock()
 
     def timelapse(self, camera, fps=TIMELAPSE_FPS):
         """Render a camera's timelapse where its pictures are (the recorder,
@@ -353,6 +428,14 @@ class Sources:
     def snapshot(self, cam, frigate, boxes=False):
         from PIL import Image
 
+        if not frigate and not self.host:
+            with self.local_frames_lock:
+                if self.local_frames is None:
+                    self.local_frames = LocalFrames()
+            frame = self.local_frames.latest(cam)
+            if frame is not None:
+                frame.info["received_at"] = time.time()
+                return frame
         data = (
             request(
                 f"{self.api}/api/{urllib.parse.quote(cam, safe='')}/latest.jpg",
