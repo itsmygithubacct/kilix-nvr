@@ -180,7 +180,7 @@ void knvr_custom_probe_labels(const char *name, char *out, size_t size)
 {
     char storage[1024];
     const char *argv[KNVR_CUSTOM_WORDS_MAX + 1];
-    char text[4096];
+    char text[KNVR_DETECTOR_LABELS_MAX + 1];
     size_t words = 0u;
     size_t at = 0u;
     int fd = -1;
@@ -203,13 +203,23 @@ void knvr_custom_probe_labels(const char *name, char *out, size_t size)
     if (child < 0) {
         return;
     }
-    (void)read_child(child, fd, text, sizeof(text), LABEL_PROBE_SECONDS);
+    size_t length = read_child(child, fd, text, sizeof(text), LABEL_PROBE_SECONDS);
+    if (length >= sizeof(text) - 1) {
+        fprintf(stderr, "kilix-nvr: detector class list exceeds available space\n");
+        return;
+    }
     for (char *line = text; *line != '\0';) {
         char *end = strchr(line, '\n');
         size_t kept = 0u;
 
         if (end != NULL) {
             *end = '\0';
+        }
+        if (strlen(line) >= KNVR_CLASS_NAME_MAX ||
+            strlen(line) + (at != 0) >= size - at) {
+            fprintf(stderr, "kilix-nvr: detector class name or list is too long\n");
+            out[0] = '\0';
+            return;
         }
         if (at > 0u && at + 1u < size) {
             out[at++] = ',';
@@ -452,7 +462,7 @@ void knvr_custom_announce(const knvr_finding *finding)
         }
     }
     if (frigate != NULL && frigate[0] != '\0') {
-        char label[KNVR_STORE_LABEL_MAX * 3];
+        char label[KNVR_CLASS_NAME_MAX * 3];
         char detector[KNVR_STORE_LABEL_MAX * 6];
         char camera[KNVR_STORE_NAME_MAX * 3];
         char url[1024];
@@ -492,7 +502,7 @@ void knvr_custom_announce(const knvr_finding *finding)
 
 typedef struct engine {
     char name[KNVR_DETECTOR_NAME_MAX];
-    char labels[192];        /* what `--labels` said, for attachments
+    char labels[KNVR_DETECTOR_LABELS_MAX];        /* what `--labels` said, for attachments
                               * that name none themselves */
     kod_detector *detector;
     int64_t retry_at;

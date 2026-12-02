@@ -2040,7 +2040,7 @@ static int command_detector(knvr_config *config, int argc, char **argv)
         }
         print_detector(&detector, false);
         if (detector.labels[0] == '\0') {
-            char named[192];
+            char named[KNVR_DETECTOR_LABELS_MAX];
 
             knvr_custom_probe_labels(detector.name, named, sizeof(named));
             if (named[0] != '\0') {
@@ -2167,7 +2167,7 @@ static int command_verdict(int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (strlen(label) >= KNVR_STORE_LABEL_MAX || strpbrk(label, "\t\n") != NULL) {
+    if (strlen(label) >= KNVR_CLASS_NAME_MAX || strpbrk(label, "\t\n") != NULL) {
         (void)fprintf(stderr, "kilix-nvr: that label is not usable\n");
         return 2;
     }
@@ -2322,7 +2322,7 @@ static int command_label(knvr_config *config, int argc, char **argv)
     }
     if (strlen(argv[1]) >= KNVR_STORE_LABEL_MAX ||
         strpbrk(argv[1], "/\t\n ") != NULL || argv[1][0] == '\0' ||
-        strlen(argv[2]) >= KNVR_STORE_LABEL_MAX ||
+        strlen(argv[2]) >= KNVR_CLASS_NAME_MAX ||
         strpbrk(argv[2], "\t\n") != NULL || argv[2][0] == '\0') {
         (void)fprintf(stderr, "kilix-nvr: that detector or class is not usable\n");
         return 2;

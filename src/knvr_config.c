@@ -12,6 +12,7 @@
  */
 
 #include "knvr_config.h"
+#include "knvr_store.h"
 #include "knvr_paths.h"
 #include "knvr_sqlite.h"
 #include "kilix_object_detect.h"
@@ -904,6 +905,14 @@ bool knvr_detector_set(knvr_detector *detector, const char *assignment,
     if (KEY_IS("labels")) {
         if (strlen(value) >= sizeof(detector->labels)) {
             return refuse(reason, "that label list is too long");
+        }
+        for (const char *label = value; *label;) {
+            size_t bytes = strcspn(label, ",");
+            if (bytes >= KNVR_CLASS_NAME_MAX) {
+                return refuse(reason, "that class name is too long");
+            }
+            label += bytes;
+            if (*label) label++;
         }
         for (const char *c = value; *c != '\0'; c++) {
             /* Tabs and newlines would break the listing formats. */

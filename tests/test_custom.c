@@ -162,6 +162,33 @@ static bool test_command_resolution(void)
     return true;
 }
 
+static bool test_class_names(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_detector detector;
+    knvr_finding rows[2];
+    kod_box boxes[2] = {{.score = 1}, {.score = 1, .class_id = 1}};
+    size_t count = 0;
+    CHECK(fresh(&config, &store));
+    knvr_detector_init(&detector, "cam1", "fixture");
+    detector.mode = KNVR_DETECTOR_SWEEP;
+    CHECK(knvr_detector_set(&detector,
+        "labels=abcdefghijklmnopqrstuvwxyz01234X,abcdefghijklmnopqrstuvwxyz01234Y", NULL));
+    CHECK(knvr_custom_record(store, &detector, boxes, 2, 100, 32, 32, NULL, NULL) == 2);
+    CHECK(knvr_store_findings(store, "cam1", "fixture", rows, 2, &count));
+    CHECK(count == 2 && strcmp(rows[0].label, rows[1].label) != 0);
+    CHECK(setenv("KILIX_DETECTOR_FIXTURE", "python3 tools/kilix-coral-detect", 1) == 0);
+    knvr_custom_probe_labels("fixture", detector.labels, sizeof(detector.labels));
+    char last[32];
+    knvr_detector_label(&detector, 79, last, sizeof(last));
+    CHECK(strcmp(last, "toothbrush") == 0);
+    CHECK(unsetenv("KILIX_DETECTOR_FIXTURE") == 0);
+    knvr_store_close(store);
+    knvr_config_close(config);
+    return true;
+}
+
 static bool test_findings_store(void)
 {
     knvr_config *config = NULL;
@@ -659,6 +686,7 @@ int main(void)
         {"detector override collision", test_detector_name_collision},
         {"settings refuse", test_settings_refuse},
         {"command resolution", test_command_resolution},
+        {"class names", test_class_names},
         {"findings store", test_findings_store},
         {"live frame to finding", test_live_frame_to_finding},
         {"provider recovers", test_provider_recovers},

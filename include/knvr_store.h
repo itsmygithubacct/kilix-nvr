@@ -352,11 +352,14 @@ bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
  * What a custom detector saw.  Not an event: a sweep finds things hours
  * later in footage no event covers.  docs/custom-detectors.md.
  */
+/* Training accepts 40 Unicode characters, up to four UTF-8 bytes each. */
+#define KNVR_CLASS_NAME_MAX 161
+
 typedef struct knvr_finding {
     char camera[KNVR_STORE_NAME_MAX];
     char detector[KNVR_STORE_LABEL_MAX];
     int64_t at;
-    char label[KNVR_STORE_LABEL_MAX];
+    char label[KNVR_CLASS_NAME_MAX];
     float score;
     int x, y, w, h;        /* frame pixels */
     int frame_w, frame_h;  /* the frame those pixels are of; 0 when stored

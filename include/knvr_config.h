@@ -209,6 +209,7 @@ typedef enum knvr_detector_mode {
     KNVR_DETECTOR_SWEEP       /* retained segments, after the fact */
 } knvr_detector_mode;
 
+#define KNVR_DETECTOR_LABELS_MAX 4096
 #define KNVR_DETECTOR_NAME_MAX 32
 #define KNVR_DETECTOR_MAX 64   /* attachments across all cameras */
 
@@ -218,7 +219,7 @@ typedef struct knvr_detector {
     knvr_detector_mode mode;
     double min_score;
     int interval;            /* seconds; live and sweep */
-    char labels[192];        /* comma list naming class 0, 1, ...; empty
+    char labels[KNVR_DETECTOR_LABELS_MAX];        /* comma list naming class 0, 1, ...; empty
                               * asks the detector (`--labels`) */
     int repeat;              /* seconds before the same label is stored
                               * again; 0 stores every one */
