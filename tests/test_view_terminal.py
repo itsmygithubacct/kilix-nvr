@@ -189,3 +189,9 @@ while True:
                 for fd in (reader,keyboard,display,output):
                     try: os.close(fd)
                     except OSError: pass
+    elif mode=="resize":
+        with terminal(["review"],env) as (master,slave,proc):
+            assert (b'800',b'460') in frames(master,.8)
+            size(slave,96,30)
+            proc.send_signal(signal.SIGWINCH)
+            assert (b'960',b'580') in frames(master,.8)

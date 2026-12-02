@@ -248,6 +248,22 @@ int knvr_review(knvr_store *store)
         struct pollfd descriptor = {STDIN_FILENO, POLLIN, 0};
         kittykb_event key;
 
+        int new_width, new_height;
+        if (kittyts_check_resize(&session, &new_width, &new_height)) {
+            sr_canvas_free(&frame);
+            free(rgba);
+            rgba = NULL;
+            if (!sr_canvas_init(&frame, new_width, new_height) ||
+                (rgba = malloc((size_t)new_width * (size_t)new_height * 4u)) == NULL) {
+                status = 1;
+                break;
+            }
+            width = new_width;
+            height = new_height;
+            size_t rows = (size_t)((height - 33) / ROW_HEIGHT);
+            if (rows && picked >= top + rows) top = picked - rows + 1;
+            dirty = true;
+        }
         if (dirty) {
             const knvr_event *event = count > 0u ? &events[picked] : NULL;
 
@@ -314,7 +330,7 @@ int knvr_review(knvr_store *store)
                 /* Keep the selection on screen without scrolling for the
                  * sake of it. */
                 const size_t rows =
-                    (size_t)((height - 32) / ROW_HEIGHT);
+                    (size_t)((height - 33) / ROW_HEIGHT);
 
                 if (picked < top) {
                     top = picked;

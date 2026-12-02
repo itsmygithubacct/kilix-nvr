@@ -83,6 +83,18 @@ static void check_attached_history(knvr_store *store)
     feed_stop(&at);
 }
 
+static void check_compact_strip(void)
+{
+    sr_canvas frame;
+    float samples[] = {1};
+    knvr_strip strip = {.samples=samples, .count=1, .colour=0xfe1200,
+                        .threshold=-1, .cursor=-1};
+    assert(sr_canvas_init(&frame, 160, 20));
+    knvr_strip_draw(&frame,&strip,0,0,160,20);
+    assert(frame.px[10*160+2] != 0);
+    sr_canvas_free(&frame);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -117,6 +129,7 @@ int main(void)
     check_replacement(state.store);
     check_file_end(state.store);
     check_attached_history(state.store);
+    check_compact_strip();
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");
