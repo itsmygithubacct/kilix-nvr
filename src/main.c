@@ -43,7 +43,7 @@ static int usage(FILE *stream)
         stream,
         "usage: kilix-nvr <command> [options]\n"
         "\n"
-        "  add <name>              onboard a camera; every capability off\n"
+        "  add <name>              onboard a camera; all off but audio\n"
         "  set <name> <k=v>...     change what it does\n"
         "  cameras                 what exists and what each one is doing\n"
         "  check <name> [--seconds N]\n"
@@ -356,10 +356,10 @@ static int selftest(void)
          !knvr_config_add(config, "../escape"));
 
     TEST("it reads back", knvr_config_get(config, "selftest-cam", &camera));
-    TEST("with everything off",
+    TEST("with everything off but audio",
          camera.record == KNVR_RECORD_OFF &&
              camera.detect == KNVR_DETECT_OFF && !camera.motion &&
-             !camera.audio && !camera.sound_events &&
+             camera.audio && !camera.sound_events &&
              camera.retain_days == 0);
 
     TEST("capabilities parse",

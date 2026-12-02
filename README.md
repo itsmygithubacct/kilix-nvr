@@ -94,7 +94,7 @@ when you add the camera, and you can change any of them afterwards:
 | motion detection | on / off | off |
 | object detection | `off` / `always` / `on-view` | off |
 | object classes | any COCO labels | person + animals |
-| audio record | on / off | off |
+| audio record | on / off | **on** (kept with the video once recording) |
 | audio detection | on / off | off |
 | zone map | a kilix-mask file | — |
 | decode size | W×H | camera's substream |

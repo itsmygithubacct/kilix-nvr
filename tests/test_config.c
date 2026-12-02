@@ -40,7 +40,9 @@ test_a_new_camera_does_nothing(void)
     CHECK(camera.record == KNVR_RECORD_OFF);
     CHECK(camera.detect == KNVR_DETECT_OFF);
     CHECK(!camera.motion);
-    CHECK(!camera.audio);
+    /* Audio is on so it is kept with the video once recording starts;
+     * with record off nothing is captured yet. */
+    CHECK(camera.audio);
     CHECK(!camera.sound_events);
     CHECK(camera.retain_days == 0);
     CHECK(camera.mask[0] == '\0');
