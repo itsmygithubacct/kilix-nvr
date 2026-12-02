@@ -130,6 +130,8 @@ class DisplayTests(unittest.TestCase):
                 "KITTYFB_SKIP_PROBE": "1",
                 "KITTYFB_TRANSPORT": "inline",
             }
+            # The PTY is the terminal: an enclosing tmux would wrap frames.
+            env.pop("TMUX", None)
             fcntl.ioctl(
                 slave, termios.TIOCSWINSZ, struct.pack("HHHH", 120, 384, 3840, 2160)
             )

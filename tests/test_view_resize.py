@@ -46,6 +46,8 @@ while True:
                    "KILIX_NVR_HOME": str(root / "nvr"), "KILIX_RTSP_FFMPEG": str(fake),
                    "KILIX_SOUND_CLASSIFIER": "/bin/false", "VIEW_STARTS": str(root / "starts"),
                    "KITTYFB_SKIP_PROBE": "1", "KITTYFB_TRANSPORT": "inline"}
+            # The PTY is the terminal: an enclosing tmux would wrap frames.
+            env.pop("TMUX", None)
             subprocess.run([BINARY, "add", camera], env=env, check=True, capture_output=True)
             # The requested camera sorts beyond the bounded grid list. A
             # named view must still select it directly, then resize normally.

@@ -124,6 +124,8 @@ while True:
          "KILIX_RTSP_HOME":str(config.parent),"KILIX_NVR_HOME":str(root/"nvr"),
          "KILIX_RTSP_FFMPEG":str(fake),"KILIX_SOUND_CLASSIFIER":"/bin/false",
          "STARTS":str(starts),"PLAY_OFFSETS":str(root/"offsets"),"KITTYFB_SKIP_PROBE":"1","KITTYFB_TRANSPORT":"inline"}
+    # The PTY is the terminal: an enclosing tmux would wrap every frame.
+    env.pop("TMUX",None)
     def run(*args):
         return subprocess.run([binary,*args],env=env,check=True,capture_output=True)
     run("add",cam)
