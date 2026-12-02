@@ -692,6 +692,15 @@ class Wall:
         self.timelapse_job = None
 
     def update(self, key, seconds, fn, *args):
+        if isinstance(key, tuple) and key[0] == "row boxes":
+            old = getattr(self, "playback_box_key", None)
+            if old != key:
+                job = self.jobs.pop(old, None)
+                if job:
+                    job.cancel()
+                for cache in (self.results, self.next, self.errors):
+                    cache.pop(old, None)
+                self.playback_box_key = key
         future = self.jobs.get(key)
         if future and future.done():
             try:

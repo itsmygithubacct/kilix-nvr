@@ -121,6 +121,19 @@ class DisplayTests(unittest.TestCase):
             wall.draw(1000, 800, font)
             self.assertEqual(wall.selected, row)
 
+    def test_bound_recording_box_queries(self):
+        wall = display.Wall(Mock())
+        try:
+            for i in [*range(50), 0]:
+                key = ("row boxes", "cam1", i)
+                wall.update(key, 60, lambda: [i])
+                wall.jobs[key].result()
+                self.assertEqual(wall.update(key, 60, lambda: []), [i])
+            for cache in (wall.jobs, wall.next, wall.results, wall.errors):
+                self.assertLessEqual(len(cache), 1)
+        finally:
+            wall.pool.shutdown()
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
