@@ -104,8 +104,11 @@ class FloatingPictures:
         line = self.font.size + 8 if card["caption"] else 0
         return image.width + 8, image.height + 8 + line
 
-    def step(self, dt):
-        frame = Image.new("RGB", (self.w, self.h), BACKGROUND)
+    def step(self, dt, frame=None):
+        if frame is None:
+            frame = Image.new("RGB", (self.w, self.h), BACKGROUND)
+        else:
+            frame.paste(BACKGROUND, (0, 0, self.w, self.h))
         draw = ImageDraw.Draw(frame)
         for card in self.cards.values():
             if card["image"] is None:

@@ -1248,7 +1248,7 @@ class Wall:
         second = math.floor(at)
         return [r[2:8] for r in rows or [] if r[0] == camera and second - 1 <= r[1] <= second]
 
-    def canvas(self, w, h):
+    def canvas(self, w, h, clear=True):
         """The frame to draw on, cleared, kept from frame to frame. Its
         pixels are `self.pixels`, which the terminal is given directly."""
         from PIL import Image
@@ -1262,7 +1262,8 @@ class Wall:
                 image, buffer = Image.new("RGBA", (w, h)), None
             self.canvas_image = image
             self.pixels = None if buffer is None else (C.c_ubyte * len(buffer)).from_buffer(buffer)
-        self.canvas_image.paste(BACKGROUND, (0, 0, w, h))
+        if clear:
+            self.canvas_image.paste(BACKGROUND, (0, 0, w, h))
         return self.canvas_image
 
     def variant(self, font, size):
@@ -2196,18 +2197,19 @@ class Wall:
         if self.saver is None or (self.saver.w, self.saver.h) != (w, h):
             self.saver = screensaver.FloatingPictures((w, h), font)
         pictures = []
-        for kind, item in screensaver.choose(self.findings, self.subjects,
+        eligible = (f for f in self.findings if (self.finding_info.get(f) or (0, "", ""))[1] != "disagree")
+        for kind, item in screensaver.choose(eligible, self.subjects,
                                              self.saver_settings["thumbnails"]):
             image = self.cached_thumbnail(item, finding=kind == "finding")
             when = dt.datetime.fromtimestamp(item[1]).strftime("%b %d %H:%M")
             pictures.append((item, image, f"{item[2]} · {item[0]} · {when}"))
         self.saver.set_pictures(pictures)
         now = time.monotonic()
-        frame = self.saver.step(min(0.5, max(0.0, now - self.saver_clock)))
+        frame = self.saver.step(min(0.5, max(0.0, now - self.saver_clock)), self.canvas(w, h, clear=False))
         self.saver_clock = now
         self.targets, self.media_targets, self.camera_tiles = [], [], []
         self.context_targets = []
-        return frame.convert("RGBA")
+        return frame
 
     def message(self, message):
         self.feedback = message

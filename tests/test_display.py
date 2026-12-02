@@ -356,6 +356,20 @@ class DisplayTests(unittest.TestCase):
         wall.tick()
         self.assertEqual(wall.findings[0][1], 20)
 
+    def test_reuse_saver_pixels_and_filter_rejections(self):
+        wall = display.Wall(Mock())
+        key = ("cam1", 10, "cat", "pets")
+        wall.findings = [key]
+        wall.finding_info[key] = (1, "disagree", "")
+        wall.cached_thumbnail = Mock(return_value=None)
+        wall.saver_on = True
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+        first = wall.draw(3840, 2160, font)
+        second = wall.draw(3840, 2160, font)
+        self.assertIs(first, second)
+        self.assertIs(first, wall.canvas_image)
+        self.assertNotIn(key, wall.saver.cards)
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
