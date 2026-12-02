@@ -229,5 +229,18 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM pragma_table_info('finding') "
                                          "WHERE name='frame_h'").fetchone(), (1,))
 
+
+    def test_zone(self):
+        ids = []
+        for i, zone in enumerate(("front_gate", "frontXgate")):
+            event = self.event(self.now + i, self.now + i + 1)
+            ids.append(event)
+            with self.db:
+                self.db.execute("INSERT INTO object(event,track,camera,label,first_seen,last_seen,zone)"
+                                " VALUES(?,1,'cam1','dog',1,2,?)", (event, zone))
+        for zone, expected in zip(("front_gate", "frontXgate"), ids):
+            rows = self.run_cli("events", "--zone", zone).stdout.splitlines()[1:]
+            self.assertEqual([int(row.split()[0]) for row in rows], [expected])
+
 if __name__ == "__main__":
     unittest.main()

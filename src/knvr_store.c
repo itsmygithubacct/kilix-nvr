@@ -798,11 +798,10 @@ bool knvr_store_events_counted(
             "best_score, best_label FROM event WHERE "
             "(?1 = 0 OR started >= ?1) AND (?2 = 0 OR started <= ?2) AND "
             "(?3 = '' OR camera = ?3) AND best_score >= ?4 AND "
-            /* An object's zone column is a list, so membership is a
-             * bounded LIKE rather than equality. */
+            /* Include both delimiters for literal list membership. */
             "(?6 = '' OR EXISTS (SELECT 1 FROM object WHERE "
             "object.event = event.id AND "
-            "(',' || object.zone || ',') LIKE ('%,' || ?6 || ',%'))) "
+            "instr(',' || object.zone || ',', ',' || ?6 || ',') > 0)) "
             "ORDER BY started DESC LIMIT ?5;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot query events");
