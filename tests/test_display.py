@@ -206,6 +206,24 @@ class DisplayTests(unittest.TestCase):
                 gc.collect()
                 self.assertFalse(path.exists())
 
+    def test_discard_obsolete_timelapse(self):
+        from concurrent.futures import Future
+        wall = display.Wall(Mock())
+        job = Future()
+        job.set_running_or_notify_cancel()
+        wall.pool.submit = Mock(return_value=job)
+        wall.open_timelapse("cam1")
+        wall.open_clip(("cam1", 101, "motion"), 0)
+        job.set_result(("movie.mp4", 80))
+        wall.finish_timelapse()
+        self.assertIsNone(wall.selected)
+        wall.player.play = Mock()
+        wall.saver_on = True
+        wall.select((100, 110, "Recording", "sample.mkv", "Kilix"))
+        self.assertFalse(wall.saver_on)
+        wall.go_live()
+        self.assertIsNone(wall.player.row)
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(

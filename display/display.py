@@ -530,17 +530,18 @@ class Player:
                     if proc.poll() is None and generation != self.generation:
                         proc.terminate()
                     rc = proc.wait()
-                if (generation == self.generation and self.loop and rc == 0
-                        and self.frame is not None and self.row == row):
-                    self.start(row, self.loop_from)
-                    return
-                if generation == self.generation:
-                    self.ended = rc == 0 and self.frame is not None
-                    self.status = (
-                        "End of recording"
-                        if rc == 0 and self.frame
-                        else "Footage unavailable"
-                    )
+                with self.lock:
+                    if (generation == self.generation and self.loop and rc == 0
+                            and self.frame is not None and self.row == row):
+                        self.start(row, self.loop_from)
+                        return
+                    if generation == self.generation:
+                        self.ended = rc == 0 and self.frame is not None
+                        self.status = (
+                            "End of recording"
+                            if rc == 0 and self.frame
+                            else "Footage unavailable"
+                        )
             except (OSError, subprocess.SubprocessError):
                 if generation == self.generation:
                     self.status = "Footage unavailable"
@@ -950,6 +951,7 @@ class Wall:
             self.align_recording(item)
 
     def select(self, row):
+        self.cancel_timelapse()
         self.live = False
         self.selected = row
         seek = max(0, self.anchor - row[0]) if row[0] <= self.anchor < row[1] else 0
@@ -957,6 +959,8 @@ class Wall:
             # A looping detection shows its whole clip, or for a long
             # recording segment the stretch from a little before the moment.
             seek = 0 if row[1] - row[0] <= LOOP_WHOLE_CLIP else max(0, seek - LOOP_LEAD_IN)
+        if self.saver_on:
+            self.wake()
         self.player.play(row, seek)
 
     def open_clip(self, event, visible_row):
@@ -983,12 +987,14 @@ class Wall:
         self.live = True
 
     def go_live(self):
+        self.cancel_timelapse()
         self.player.stop()
         self.selected = None
         self.playing_event = None
         self.live = True
 
     def open(self, cam, stamp, keep_motion_list=False):
+        self.cancel_timelapse()
         self.live = False
         self.player.stop()
         self.player.loop = False
@@ -1379,7 +1385,8 @@ class Wall:
         if kind == 3 and value in (ord("q"), 27):
             if self.camera:
                 self.player.stop()
-                self.camera = None
+                self.camera = self.selected = None
+                self.cancel_timelapse()
                 self.live = False
                 if self.motion_camera:
                     self.motion_camera = self.motion_anchor = None
@@ -2057,6 +2064,11 @@ class Wall:
         return im
 
 
+    def cancel_timelapse(self):
+        if self.timelapse_job is not None:
+            self.timelapse_job[1].cancel()
+            self.timelapse_job = None
+
     def open_timelapse(self, camera):
         """Play a camera's timelapse in the camera pane, looping; it is
         rendered where the pictures are, then fetched like a clip."""
@@ -2101,7 +2113,7 @@ class Wall:
     def check_saver(self):
         now = time.monotonic()
         if self.saver_on:
-            if self.saver_marks_now() != self.saver_marks:
+            if self.saver_blocked() or self.saver_marks_now() != self.saver_marks:
                 self.wake()
             return
         if not self.saver_settings["enabled"] or self.saver_blocked():
