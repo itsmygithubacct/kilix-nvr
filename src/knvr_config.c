@@ -97,7 +97,12 @@ static const char SCHEMA[] =
     "  labels TEXT NOT NULL DEFAULT '',"
     "  repeat INTEGER NOT NULL DEFAULT 30,"
     "  PRIMARY KEY (camera, name)"
-    ");";
+    ");"
+    "CREATE TRIGGER IF NOT EXISTS detector_override_collision "
+    "BEFORE INSERT ON detector WHEN EXISTS (SELECT 1 FROM detector "
+    "WHERE name <> NEW.name AND replace(name,'-','_') = "
+    "replace(NEW.name,'-','_')) BEGIN "
+    "SELECT RAISE(ABORT,'ambiguous detector override name'); END;";
 
 /* Added after the first release, so it has to reach databases that
  * already describe five cameras. */
@@ -972,6 +977,10 @@ static bool detector_write(knvr_config *config, const knvr_detector *detector,
     (void)sqlite3_bind_int(statement, 7, detector->repeat);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
+    if (status == SQLITE_CONSTRAINT &&
+        sqlite3_extended_errcode(config->db) == SQLITE_CONSTRAINT_TRIGGER) {
+        return fail_sqlite(config, "cannot add detector");
+    }
     if (status == SQLITE_CONSTRAINT) {
         return fail(config, "that camera already has that detector; use "
                             "`detector set`");

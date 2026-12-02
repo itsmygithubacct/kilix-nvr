@@ -94,6 +94,21 @@ static bool test_attachments_round_trip(void)
     return true;
 }
 
+static bool test_detector_name_collision(void)
+{
+    knvr_config *config = NULL;
+    knvr_detector detector;
+    CHECK(fresh(&config, NULL));
+    CHECK(knvr_config_add(config, "cam1"));
+    knvr_detector_init(&detector, "cam1", "side-door");
+    CHECK(knvr_config_detector_add(config, &detector));
+    knvr_detector_init(&detector, "cam1", "side_door");
+    CHECK(!knvr_config_detector_add(config, &detector));
+    CHECK(strstr(knvr_config_error(config), "override") != NULL);
+    knvr_config_close(config);
+    return true;
+}
+
 static bool test_settings_refuse(void)
 {
     knvr_detector detector;
@@ -641,6 +656,7 @@ int main(void)
     static const test_case tests[] = {
         {"private Frigate announcement", test_private_announcement},
         {"attachments round trip", test_attachments_round_trip},
+        {"detector override collision", test_detector_name_collision},
         {"settings refuse", test_settings_refuse},
         {"command resolution", test_command_resolution},
         {"findings store", test_findings_store},
