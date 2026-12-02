@@ -171,6 +171,9 @@ typedef struct camera_run {
     /* Held for the lifetime of the watch: knvr_watch_options keeps the
      * pointers rather than copying them. */
     char url[KRTSP_URL_MAX];
+    bool archive_pending;
+    int archive_delay;
+    int64_t archive_retry_ms;
     char record_url[KRTSP_URL_MAX];
     char record_dir[KNVR_PATH_MAX];
     char mask_path[KNVR_PATH_MAX];
@@ -347,6 +350,38 @@ static void camera_stop(camera_run *run)
     (void)memset(run, 0, sizeof(*run));
 }
 
+static int64_t monotonic_ms(void);
+
+static void archive_step(camera_run *run)
+{
+    char segments[KNVR_PATH_MAX];
+    int length;
+
+    if (!run->archive_pending || monotonic_ms() < run->archive_retry_ms) {
+        return;
+    }
+    if (knvr_paths_subdir(segments, sizeof(segments), "segments")) {
+        length = snprintf(run->record_dir, sizeof(run->record_dir), "%s/%s",
+                          segments, run->name);
+        if (length > 0 && (size_t)length < sizeof(run->record_dir) &&
+            knvr_paths_mkdirs(run->record_dir)) {
+            run->options.record_dir = run->record_dir;
+            if (knvr_watch_start_archive(run->watch, run->record_url, &run->options)) {
+                run->archive_pending = false;
+                return;
+            }
+        }
+    }
+    if (run->archive_delay == 0) {
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot start archive; retrying\n", run->name);
+        run->archive_delay = 1;
+    } else if (run->archive_delay < 60) {
+        run->archive_delay *= 2;
+        if (run->archive_delay > 60) run->archive_delay = 60;
+    }
+    run->archive_retry_ms = monotonic_ms() + run->archive_delay * 1000;
+}
+
 static bool camera_start(camera_run *run, const knvr_camera *policy,
                          const knvr_run_options *options)
 {
@@ -377,31 +412,6 @@ static bool camera_start(camera_run *run, const knvr_camera *policy,
                               "ffmpeg.log")) {
         run->options.log_path = run->log_path;
     }
-    /* `clips` captures continuously as well: pre-roll cannot be invented
-     * after the fact, so the ten seconds before an event exist only if
-     * something was already recording.  What differs is retention - the
-     * segments go early and the clips keep the camera's days. */
-    if (policy->record == KNVR_RECORD_CONTINUOUS ||
-        policy->record == KNVR_RECORD_CLIPS) {
-        char segments[KNVR_PATH_MAX];
-
-        /* The main stream for the archive, the substream for motion:
-         * full-quality footage without decoding it. */
-        if (resolve_url(run->name, false, run->record_url,
-                        sizeof(run->record_url))) {
-            run->options.record_url = run->record_url;
-        }
-        if (knvr_paths_subdir(segments, sizeof(segments), "segments") &&
-            snprintf(run->record_dir, sizeof(run->record_dir), "%s/%s",
-                     segments, run->name) > 0) {
-            (void)mkdir(run->record_dir, 0700);
-            run->options.record_dir = run->record_dir;
-            /* Matroska, measured: pcm_alaw survives -c copy untouched,
-             * which mp4 cannot promise. */
-            run->options.segment_seconds = 60;
-            run->options.record_audio = policy->audio;
-        }
-    }
     if (policy->mask[0] != '\0') {
         char masks[KNVR_PATH_MAX];
 
@@ -419,6 +429,15 @@ static bool camera_start(camera_run *run, const knvr_camera *policy,
         run->watch = NULL;
         camera_release(run);
         return false;
+    }
+    if (policy->record == KNVR_RECORD_CONTINUOUS || policy->record == KNVR_RECORD_CLIPS) {
+        if (!resolve_url(run->name, false, run->record_url, sizeof(run->record_url))) {
+            (void)snprintf(run->record_url, sizeof(run->record_url), "%s", run->url);
+        }
+        run->options.segment_seconds = 60;
+        run->options.record_audio = policy->audio;
+        run->archive_pending = true;
+        archive_step(run);
     }
     run->offered = malloc((size_t)knvr_watch_width(run->watch) *
                           (size_t)knvr_watch_height(run->watch) * 4u);
@@ -1023,6 +1042,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
     size_t count = 0u;
     const int64_t now = (int64_t)time(NULL);
 
+    archive_step(run);
     listen(run, store, options->verbose);
     clips_step(run, store, options->verbose);
     if (run->watch == NULL) {

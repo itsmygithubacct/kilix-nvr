@@ -203,30 +203,35 @@ bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
 
     if (options->record_dir != NULL && options->record_dir[0] != '\0' &&
         options->record_url != NULL && options->record_url[0] != '\0') {
-        krtsp_source_options archive;
-
-        /* RECORD without DECODE: the segmenter copies the camera's own
-         * bitstream, so this second process costs I/O and no CPU.  It is
-         * what keeps the archive full quality while motion differences
-         * the substream. */
-        krtsp_source_options_init(&archive);
-        archive.roles = KRTSP_ROLE_RECORD;
-        archive.width = options->width;
-        archive.height = options->height;
-        archive.record_dir = options->record_dir;
-        archive.segment_seconds = options->segment_seconds;
-        archive.record_audio = options->record_audio;
-        archive.log_path = options->log_path;
-        if (!krtsp_source_start(&watch->recorder, options->record_url,
-                                &archive)) {
-            /* Losing the archive must not lose the detection: the camera
-             * carries on and the caller is told. */
-            (void)fail(watch, "the archive stream could not be started");
-            watch->recorder = NULL;
-        }
+        (void)knvr_watch_start_archive(watch, options->record_url, options);
     }
     if (error && size) { error[0] = '\0'; }
     *out = watch;
+    return true;
+}
+
+bool knvr_watch_start_archive(knvr_watch *watch, const char *url,
+                              const knvr_watch_options *options)
+{
+    krtsp_source_options archive;
+
+    if (watch == NULL || options == NULL || url == NULL) {
+        return false;
+    }
+    if (watch->recorder != NULL) {
+        return true;
+    }
+    krtsp_source_options_init(&archive);
+    archive.roles = KRTSP_ROLE_RECORD;
+    archive.width = options->width;
+    archive.height = options->height;
+    archive.record_dir = options->record_dir;
+    archive.segment_seconds = options->segment_seconds;
+    archive.record_audio = options->record_audio;
+    archive.log_path = options->log_path;
+    if (!krtsp_source_start(&watch->recorder, url, &archive)) {
+        return fail(watch, "the archive stream could not be started");
+    }
     return true;
 }
 

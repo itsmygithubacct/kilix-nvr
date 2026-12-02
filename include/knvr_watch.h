@@ -117,6 +117,9 @@ bool knvr_watch_start(
 bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
                                  const knvr_watch_options *options,
                                  char *error, size_t size);
+/* Start a separate archive without interrupting decoding. Safe to retry. */
+bool knvr_watch_start_archive(knvr_watch *watch, const char *url,
+                              const knvr_watch_options *options);
 void knvr_watch_stop(knvr_watch *watch);
 
 /* The last failure as a short phrase, or NULL.  Never contains a URL. */

@@ -1,7 +1,9 @@
 """Exercise the recorder with synthetic frames and private state."""
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import time
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,10 @@ if '-version' in sys.argv:
     sys.exit()
 if '-i' not in sys.argv:
     sys.exit()
+if '-segment_time' in sys.argv:
+    import os
+    os.execlp('ffmpeg', 'ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'lavfi',
+              '-i', 'color=s=32x32:r=5', '-t', '1', '-c:v', 'mpeg4', '-y', sys.argv[-1])
 dark = bytes(640 * 360 * 4)
 bright = bytearray(dark)
 for y in range(90, 200):
@@ -60,6 +66,35 @@ for i in range(200):
             self.assertEqual(image.readline(), b"640 360\n")
             self.assertEqual(image.readline(), b"255\n")
             self.assertEqual(len(image.read()), 640 * 360 * 3)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_archive_recovers_while_decode_continues(self):
+        destination = self.nvr / "segments"
+        destination.touch()
+        with subprocess.Popen([BINARY, "run", "--no-publish"], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+            try:
+                db_path = self.nvr / "state/events.db"
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline:
+                    if db_path.exists():
+                        with sqlite3.connect(db_path) as db:
+                            if db.execute("SELECT count(*) FROM pulse").fetchone()[0]:
+                                break
+                    time.sleep(.1)
+                else:
+                    self.fail("decoder did not produce a pulse")
+                destination.unlink()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    for path in destination.glob("cam1/*.mkv"):
+                        if subprocess.run(["ffprobe", "-v", "quiet", str(path)]).returncode == 0:
+                            return
+                    time.sleep(.1)
+                self.fail("archive did not recover")
+            finally:
+                run.terminate()
+                run.communicate(timeout=5)
 
 
 if __name__ == "__main__":
