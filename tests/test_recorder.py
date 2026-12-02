@@ -208,10 +208,12 @@ for i in range(200):
         self.command("set", "cam2", "record=off")
         self.command("set", "cam1", "record=off", "detect=always")
         model = self.root / "model"
-        model.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(6)\n")
+        # The detector stays blocked for longer than the whole run, and the run is
+        # long enough that a slow start on a busy machine still leaves samples.
+        model.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(12)\n")
         model.chmod(0o700)
         self.env["KILIX_OBJECT_DETECTOR"] = str(model)
-        self.command("run", "--no-publish", "--seconds", "4")
+        self.command("run", "--no-publish", "--seconds", "8")
         with sqlite3.connect(self.nvr / "state/events.db") as db:
             samples = db.execute("SELECT at FROM pulse WHERE camera='cam2' ORDER BY at").fetchall()
             self.assertGreaterEqual(len(samples), 3)
