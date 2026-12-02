@@ -373,5 +373,33 @@ class Retention(unittest.TestCase):
         self.assertEqual([p.wait(timeout=15) for p in processes], [0]*10)
         self.assertEqual(set(tl.config()["cameras"]), {f"cam{i}" for i in range(1, 12)})
 
+
+    def test_lookup_cost(self):
+        class Segments(list):
+            visits = 0
+
+            def __getitem__(self, key):
+                self.visits += len(self) if isinstance(key, slice) else 1
+                return super().__getitem__(key)
+
+        start = dt.datetime(2020, 1, 1)
+        segments = Segments((start + dt.timedelta(minutes=i), Path(f"{i}.mkv"))
+                            for i in range(8192))
+        tl = timelapse.Timelapse(self.home)
+        for i in range(8000, 8100):
+            when = start + dt.timedelta(minutes=i, seconds=12)
+            self.assertEqual(tl.covering(segments, when), (Path(f"{i}.mkv"), 12))
+        self.assertLess(segments.visits, 2000)
+        from unittest.mock import patch
+        slots = [start + dt.timedelta(minutes=i, seconds=12) for i in range(8000, 8100)]
+        segments.visits = 0
+        with patch.object(tl, "cameras", return_value=["cam1"]), \
+                patch.object(tl, "segments", return_value=segments) as inventory, \
+                patch.object(tl, "due", return_value=slots):
+            taken = tl.capture(now=slots[-1], extract=lambda *args: True)
+        inventory.assert_called_once_with("cam1")
+        self.assertEqual(len(taken), len(slots))
+        self.assertLess(segments.visits, 2000)
+
 if __name__ == "__main__":
     unittest.main()

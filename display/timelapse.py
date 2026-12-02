@@ -9,6 +9,9 @@ under <home>/timelapse/<camera>/ and no retention sweep touches them.
 """
 
 import argparse
+from bisect import bisect_right
+from functools import lru_cache
+from operator import itemgetter
 import datetime as dt
 import fcntl
 import json
@@ -165,17 +168,20 @@ class Timelapse:
             pass
         return 0.0
 
-    def covering(self, segments, when):
-        """(segment, offset seconds) holding `when`, from finished segments only."""
-        for (start, path), (after, _) in zip(segments, segments[1:]):
-            if start <= when < after and (when - start).total_seconds() < MAX_SEGMENT_SECONDS:
-                return path, (when - start).total_seconds()
-        if segments:
-            start, path = segments[-1]
-            offset = (when - start).total_seconds()
-            if 0 <= offset < MAX_SEGMENT_SECONDS and offset < self.final_duration(path):
-                return path, offset
-        return None
+    def covering(self, segments, when, final_duration=None):
+        """Locate a slot in the sorted segment starts; inspect a final file on demand."""
+        index = bisect_right(segments, when, key=itemgetter(0)) - 1
+        if index < 0:
+            return None
+        start, path = segments[index]
+        offset = (when - start).total_seconds()
+        if offset >= MAX_SEGMENT_SECONDS:
+            return None
+        if index + 1 == len(segments):
+            duration = final_duration or self.final_duration
+            if not offset < duration(path):
+                return None
+        return path, offset
 
     def due(self, camera, now):
         slots = []
@@ -196,13 +202,14 @@ class Timelapse:
         extract = extract or extract_frame
         taken = []
         errors = []
+        final_duration = lru_cache(maxsize=1)(self.final_duration)
         for camera in self.cameras():
             slots = self.due(camera, now)
             if not slots:
                 continue
             segments = self.segments(camera)
             for when in slots:
-                hit = self.covering(segments, when)
+                hit = self.covering(segments, when, final_duration)
                 if not hit:
                     continue
                 out = self.picture(camera, when)
