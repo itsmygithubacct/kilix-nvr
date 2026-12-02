@@ -63,6 +63,128 @@ static void check_file_end(knvr_store *store)
 }
 
 
+/* A variable-rate recording: seven frames, unevenly spaced. */
+static const int64_t vfr_us[] = {0, 37000, 112000, 500000, 1533000, 2501000, 3200000};
+enum { VFR_FRAMES = 7 };
+
+/* Run the decoder (in real time) while the playback clock stands at
+ * `now`, until the frame at `want` is on screen. */
+static bool vfr_shows(view *state, int64_t now, int64_t want)
+{
+    for (int i = 0; i < 500; i++) {
+        replay_advance(&state->back, now);
+        if (state->back.media_us == want && state->back.land_us < 0 &&
+            state->back.seen > 0) {
+            return true;
+        }
+        usleep(10000);
+    }
+    fprintf(stderr, "vfr: wanted %lld, showing %lld\n", (long long)want,
+            (long long)state->back.media_us);
+    return false;
+}
+
+/* Hold the clock at `now` for a while: the picture must not move. */
+static bool vfr_holds(view *state, int64_t now, int64_t still)
+{
+    for (int i = 0; i < 15; i++) {
+        replay_advance(&state->back, now);
+        if (state->back.media_us != still) {
+            fprintf(stderr, "vfr: moved to %lld before its time\n",
+                    (long long)state->back.media_us);
+            return false;
+        }
+        usleep(10000);
+    }
+    return true;
+}
+
+static void vfr_paced(view *state, const knvr_event *event, bool fast)
+{
+    const int64_t origin = 1000000000000;   /* any clock reading */
+    const int rate = fast ? 4 : 1;
+
+    state->back.fast = fast;
+    replay_open(state, event);
+    assert(state->back.timed);
+    assert(vfr_shows(state, origin, 0));
+    for (int k = 1; k < VFR_FRAMES; k++) {
+        const int64_t due = origin + vfr_us[k] / rate;
+
+        assert(vfr_holds(state, due - 1000, vfr_us[k - 1]));
+        assert(vfr_shows(state, due, vfr_us[k]));
+    }
+    replay_stop(&state->back);
+    state->back.fast = false;
+}
+
+static void check_vfr_replay(knvr_store *store)
+{
+    view state = {.store = store};
+    const int64_t start = 1704114000;            /* 2024-01-01 13:00:00 UTC */
+    const char *path = "segments/cam1/2024-01-01_13.00.00.mkv";
+    knvr_event event = {.started = start, .camera = "cam1"};
+    knvr_detection mark = {.at = start + 1, .x = 40, .y = 40, .w = 80, .h = 80,
+                           .score = .9};
+    struct utimbuf stamp = {start, start + 4};
+    int64_t id;
+
+    assert(system("ffmpeg -nostdin -loglevel error -f lavfi "
+                  "-i testsrc2=size=160x90:rate=10 -frames:v 7 -vf "
+                  "\"settb=1/1000,setpts='eq(N,1)*37+eq(N,2)*112+eq(N,3)*500+"
+                  "eq(N,4)*1533+eq(N,5)*2501+eq(N,6)*3200'\" "
+                  "-fps_mode passthrough -c:v ffv1 -threads 1 -y "
+                  "segments/cam1/2024-01-01_13.00.00.mkv") == 0);
+    assert(utime(path, &stamp) == 0);
+    assert(knvr_store_event_open(store, "cam1", KNVR_TRIGGER_MOTION, start, &id));
+    mark.event = id;
+    strcpy(mark.label, "person");
+    assert(knvr_store_add_detection(store, &mark));
+    state.back.muted = true;
+
+    /* Paused, the right arrow visits every frame in order, each at its
+     * own time, with the boxes for its second. */
+    replay_open(&state, &event);
+    assert(state.back.timed);
+    state.back.paused = true;
+    assert(vfr_shows(&state, 0, 0));
+    for (int k = 1; k < VFR_FRAMES; k++) {
+        assert(vfr_holds(&state, 0, vfr_us[k - 1]));
+        replay_frame_step(&state, 1);
+        assert(vfr_shows(&state, 0, vfr_us[k]));
+        assert(state.back.at == start + vfr_us[k] / 1000000);
+        assert(state.back.seen == (uint64_t)k + 1u);
+        if (vfr_us[k] / 1000000 == 1) {
+            assert(state.back.mark_count == 1u);
+        }
+    }
+    /* And the left arrow goes back one frame at a time. */
+    for (int k = VFR_FRAMES - 2; k >= 2; k--) {
+        replay_frame_step(&state, -1);
+        assert(vfr_shows(&state, 0, vfr_us[k]));
+        assert(state.back.paused);
+    }
+    replay_stop(&state.back);
+
+    /* Normal and fast play put each frame up when the clock reaches its
+     * timestamp at one and four times real time - not at a guessed frame
+     * rate, and not at whatever speed the decoder runs. */
+    vfr_paced(&state, &event, false);
+    vfr_paced(&state, &event, true);
+
+    /* A seek goes exactly where it was asked, with no pre-roll: the
+     * first frame at or after one second in. */
+    replay_open(&state, &event);
+    assert(vfr_shows(&state, 0, 0));
+    replay_seek(&state, start + 1);
+    assert(state.back.at == start + 1);
+    assert(vfr_shows(&state, 0, vfr_us[4]));
+    assert(state.back.at == start + 1);
+    replay_stop(&state.back);
+    assert(unlink(path) == 0);
+}
+
+
 static void check_attached_history(knvr_store *store)
 {
     feed at = {0};
@@ -257,6 +379,7 @@ int main(void)
     replay_stop(&state.back);
     check_replacement(state.store);
     check_file_end(state.store);
+    check_vfr_replay(state.store);
     check_attached_history(state.store);
     check_compact_strip();
     check_sidebar();

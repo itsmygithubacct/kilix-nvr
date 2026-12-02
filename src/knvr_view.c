@@ -119,11 +119,39 @@ typedef struct replay {
     char segment[KNVR_PATH_MAX];
     krtsp_source *source;
     uint8_t *frame;
-    uint64_t seen;
+    uint64_t seen;           /* frames shown since the event was opened */
     int64_t started;         /* wall time of the segment's first frame */
     int64_t at;              /* wall time of the frame on screen */
     int64_t event_at;        /* the moment being replayed */
-    int offset;              /* seconds into the segment */
+    int offset;              /* seconds into the segment the decoder began */
+    /*
+     * Time comes from the recording, not from counting frames.  With an
+     * ffmpeg that reports frame timestamps the decoder hands over every
+     * frame with its presentation time and waits to be asked for the
+     * next, so this side paces: a frame goes on screen when the playback
+     * clock reaches its timestamp, at one or four times real time, and
+     * pausing is simply not asking.  Without timestamps (ffmpeg before
+     * 6.1) the old arrangement stands: ffmpeg paces itself and the
+     * position is estimated from elapsed time.
+     */
+    bool timed;
+    int64_t media_us;        /* the frame on screen, from the file's start */
+    uint64_t sequence;       /* newest frame taken from the decoder */
+    uint8_t *pending;        /* decoded and taken, not yet due */
+    bool has_pending;
+    int64_t pending_us;
+    bool anchored;           /* playback clock: media time at clock time */
+    int64_t anchor_media_us;
+    int64_t anchor_clock_us;
+    int64_t opened_us;       /* clock time the decoder was started */
+    bool stepping;           /* paused: show the next frame once */
+    /* Stepping back: show the last frame before land_us.  The decoder is
+     * restarted land_window seconds earlier and run forward to it; a
+     * window with no frame in it is widened. */
+    int64_t land_us;
+    int land_window;
+    bool landed_any;
+    bool retained;           /* the file is the event's own retained clip */
     bool fast;
     bool paused;
     bool ended;
@@ -698,7 +726,8 @@ static void audio_start(replay *back)
          * information. */
         return;
     }
-    (void)snprintf(offset, sizeof(offset), "%lld", (long long)(back->at - back->started));
+    (void)snprintf(offset, sizeof(offset), "%lld",
+                   (long long)(back->media_us / 1000000));
     back->player = fork();
     if (back->player < 0) {
         back->player = 0;
@@ -724,61 +753,81 @@ static void replay_stop(replay *back)
     audio_stop(back);
     krtsp_source_stop(back->source);
     free(back->frame);
+    free(back->pending);
     back->source = NULL;
     back->frame = NULL;
+    back->pending = NULL;
+    back->has_pending = false;
     back->active = false;
     back->ended = false;
 }
 
-static void replay_open(struct view *state, const knvr_event *event)
+static int64_t replay_clock_us(void)
 {
-    replay *back = &state->back;
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0;
+    }
+    return (int64_t)now.tv_sec * 1000000 + (int64_t)now.tv_nsec / 1000;
+}
+
+static int replay_rate(const replay *back)
+{
+    return back->fast ? 4 : 1;
+}
+
+/* Where the playback clock says the recording is. */
+static int64_t replay_media_now(const replay *back, int64_t now_us)
+{
+    return back->anchor_media_us +
+           (now_us - back->anchor_clock_us) * replay_rate(back);
+}
+
+/* Hold the clock at the frame on screen: after a pause, a speed change
+ * or a step, playing continues from the picture rather than from
+ * wherever the clock had got to. */
+static void replay_anchor(replay *back, int64_t now_us)
+{
+    back->anchored = true;
+    back->anchor_media_us = back->media_us;
+    back->anchor_clock_us = now_us;
+}
+
+/*
+ * Start the decoder on the open file, `offset` whole seconds in.
+ *
+ * The picture on screen is kept, so stepping back replaces it with the
+ * frame landed on rather than with "opening the recording".
+ */
+static bool replay_decode_from(replay *back, int offset)
+{
     krtsp_source_options options;
     char log_path[KNVR_PATH_MAX];
-    int64_t starts = 0;
-    struct tm parts;
-    time_t midnight;
+    const char *ffmpeg = getenv("KILIX_RTSP_FFMPEG");
+    const size_t size = (size_t)DECODE_W * (size_t)DECODE_H * 4u;
 
-    replay_stop(back);
-    if (event == NULL) {
-        return;
-    }
-    (void)snprintf(back->camera, sizeof(back->camera), "%.*s",
-                   (int)sizeof(back->camera) - 1, event->camera);
-    back->event_at = event->started;
-    back->at = event->started;
-    if (retained_clip(state->store, event->id, back->segment, sizeof(back->segment))) {
-        starts = event->started - 10;
-    } else if (!segment_at(event->camera, event->started, back->segment,
-                    sizeof(back->segment), &starts)) {
-        /* Said rather than silently doing nothing: "there is no footage"
-         * is the answer, and a camera on stills has none by design.  The
-         * day still draws - the pulse is kept whether or not anything was
-         * recorded, and skimming an empty night is most of the point. */
-        back->segment[0] = '\0';
-        back->active = true;
-        back->ended = true;
-        starts = event->started;
-    }
-    back->started = starts;
-    /* Ten seconds of pre-roll, which costs nothing: the footage before
-     * the trigger was already being written. */
-    back->offset = (int)(event->started - starts) - 10;
-    if (back->offset < 0) {
-        back->offset = 0;
-    }
-    back->at = starts + back->offset;
+    audio_stop(back);
+    krtsp_source_stop(back->source);
+    back->source = NULL;
+    back->has_pending = false;
+    back->sequence = 0u;
+    back->anchored = false;
+    back->stepping = false;
+    back->ended = false;
+    back->offset = offset < 0 ? 0 : offset;
+    back->timed = krtsp_ffmpeg_supports_frame_timestamps(ffmpeg);
 
-    if (back->segment[0] == '\0') {
-        /* No footage, but the day and the marks still load below. */
-        goto day;
-    }
     krtsp_source_options_init(&options);
     options.pixfmt = KRTSP_PIXFMT_BGRA;
     options.width = DECODE_W;
     options.height = DECODE_H;
     options.letterbox = true;
-    options.realtime = !back->fast;
+    /* Timed playback is paced here, so ffmpeg decodes as fast as it is
+     * asked; untimed playback is paced by ffmpeg reading in real time. */
+    options.realtime = !back->timed && !back->fast;
+    options.timestamps = back->timed;
+    options.sequential = back->timed;
     options.low_latency = false;
     /* A local recording ends at EOF. Never apply camera reconnect policy. */
     options.max_consecutive_failures = 1;
@@ -787,24 +836,230 @@ static void replay_open(struct view *state, const knvr_event *event)
     if (knvr_paths_state_file(log_path, sizeof(log_path), "ffmpeg.log")) {
         options.log_path = log_path;
     }
-    back->frame = malloc((size_t)DECODE_W * (size_t)DECODE_H * 4u);
-    if (back->frame == NULL ||
+    if (back->frame == NULL) {
+        back->frame = malloc(size);
+    }
+    if (back->pending == NULL) {
+        back->pending = malloc(size);
+    }
+    if (back->frame == NULL || back->pending == NULL ||
         !krtsp_source_start(&back->source, back->segment, &options)) {
-        replay_stop(back);
+        return false;
+    }
+    back->opened_us = replay_clock_us();
+    return true;
+}
+
+/* The boxes the recorder wrote for the second on screen.  Drawn from the
+ * store rather than re-detected: this is what it decided at the time, and
+ * a different answer now would be a different archive. */
+static void replay_marks(replay *back)
+{
+    kod_box shown[KOD_BOX_MAX];
+    size_t count = 0u;
+
+    if (back->at != back->marks_at) {
+        back->marks_at = back->at;
+        (void)knvr_store_detections_between(back->store, back->camera,
+            back->at - 1, back->at + 1, back->marks, 64, &back->mark_count);
+    }
+    for (size_t i = 0u; i < back->mark_count && count < KOD_BOX_MAX; i++) {
+        const knvr_detection *mark = &back->marks[i];
+
+        if (mark->at < back->at - 1 || mark->at > back->at + 1) {
+            continue;
+        }
+        shown[count].class_id = kod_class_from_name(mark->label);
+        shown[count].score = (float)mark->score;
+        shown[count].at.x = mark->x;
+        shown[count].at.y = mark->y;
+        shown[count].at.w = mark->w;
+        shown[count].at.h = mark->h;
+        shown[count].region = -1;
+        count++;
+    }
+    kod_draw_boxes(back->frame, DECODE_W, DECODE_H, shown, count);
+}
+
+/* Take the decoder's next frame, if it has one, into `pending`.  Taking it
+ * is what lets a timed decoder go on to the one after. */
+static bool replay_take(replay *back)
+{
+    krtsp_frame_info info;
+    const uint8_t *pixels;
+
+    if (back->has_pending) {
+        return true;
+    }
+    if (back->source == NULL) {
+        return false;
+    }
+    pixels = krtsp_source_borrow_frame(back->source, &info, NULL);
+    if (pixels == NULL) {
+        return false;
+    }
+    if (info.sequence != back->sequence) {
+        back->sequence = info.sequence;
+        (void)memcpy(back->pending, pixels,
+                     (size_t)DECODE_W * (size_t)DECODE_H * 4u);
+        back->has_pending = true;
+        back->pending_us = info.has_pts ? info.pts_us : -1;
+    }
+    krtsp_source_release(back->source);
+    return back->has_pending;
+}
+
+/* Put the pending frame on screen at its own time. */
+static void replay_present(replay *back, int64_t now_us)
+{
+    uint8_t *swap = back->frame;
+
+    back->frame = back->pending;
+    back->pending = swap;
+    back->has_pending = false;
+    if (back->timed && back->pending_us >= 0) {
+        back->media_us = back->pending_us;
+    } else {
+        /* No timestamp: the best available is the decoder's own pace
+         * since it started, which -re makes real time at x1. */
+        back->media_us = (int64_t)back->offset * 1000000 +
+                         (now_us - back->opened_us) * replay_rate(back);
+    }
+    back->at = back->started + back->media_us / 1000000;
+    back->seen++;
+}
+
+/* Every frame the decoder will produce has been taken. */
+static bool replay_drained(replay *back)
+{
+    krtsp_source_stats stats;
+    /* Status first: once it reports failure the reader has finished, so
+     * the frame count read after it is final. */
+    const bool over = krtsp_source_status(back->source) == KRTSP_FAILED;
+
+    krtsp_source_get_stats(back->source, &stats);
+    return over && !back->has_pending && stats.frames == back->sequence;
+}
+
+static void replay_land(replay *back, int64_t now_us)
+{
+    /* The frames run through on the way are not new pictures; only the
+     * one landed on counts. */
+    const uint64_t seen = back->seen;
+
+    while (replay_take(back)) {
+        if (back->pending_us < 0 || back->pending_us >= back->land_us) {
+            break;
+        }
+        replay_present(back, now_us);
+        back->seen = seen;
+        back->landed_any = true;
+    }
+    if (!back->has_pending && !replay_drained(back)) {
+        return;                     /* the decoder is still working */
+    }
+    if (!back->landed_any && back->offset > 0) {
+        /* Nothing in the window before the target: look further back. */
+        back->land_window *= 2;
+        if (!replay_decode_from(back,
+                (int)(back->land_us / 1000000) - back->land_window)) {
+            back->land_us = -1;
+            back->ended = true;
+        }
         return;
     }
-    back->seen = 0u;
-    back->active = true;
-    back->paused = false;
-    audio_start(back);
-day:
+    if (!back->landed_any && back->has_pending) {
+        /* Already at the first frame: there is nothing before it. */
+        replay_present(back, now_us);
+    }
+    back->seen = seen + 1u;
+    back->land_us = -1;
+    replay_anchor(back, now_us);
+    if (back->seen > 0u) {
+        replay_marks(back);
+    }
+}
+
+/*
+ * One pass of playback at clock time `now_us` (CLOCK_MONOTONIC
+ * microseconds; a parameter so the pacing can be checked exactly).
+ */
+static void replay_advance(replay *back, int64_t now_us)
+{
+    bool shown = false;
+
+    if (!back->active || back->source == NULL) {
+        return;
+    }
+    if (back->land_us >= 0) {
+        replay_land(back, now_us);
+        return;
+    }
+    if (!back->timed && back->paused) {
+        /* Untimed: ffmpeg keeps reading; resuming reopens at the picture. */
+        return;
+    }
+    while (replay_take(back)) {
+        bool due;
+
+        if (!back->timed || back->pending_us < 0) {
+            due = !back->paused;
+        } else if (!back->anchored) {
+            /* The first frame after opening, seeking or stepping back is
+             * shown at once, paused or not, and starts the clock. */
+            due = true;
+        } else if (back->paused) {
+            due = back->stepping;
+            back->stepping = false;
+        } else {
+            due = replay_media_now(back, now_us) >= back->pending_us;
+        }
+        if (!due) {
+            break;
+        }
+        replay_present(back, now_us);
+        shown = true;
+        if (!back->anchored || back->paused ||
+            replay_media_now(back, now_us) - back->media_us > 1000000) {
+            /* Started, stepped, or fallen more than a second behind - a
+             * decoder that cannot keep up, or a stall - in which case
+             * catching up in a burst would be worse than slipping. */
+            replay_anchor(back, now_us);
+        }
+        if (back->paused || !back->timed) {
+            break;
+        }
+    }
+    if (shown) {
+        replay_marks(back);
+    } else if (replay_drained(back)) {
+        /* A recording that has stopped producing frames has ended - which
+         * for a file is the ordinary way it finishes, not a fault. */
+        back->ended = true;
+    }
+}
+
+static void replay_step(replay *back)
+{
+    replay_advance(back, replay_clock_us());
+}
+
+/* Load the day the replay is in, for the scrubber, and the marks for the
+ * moment on screen. */
+static void replay_day(struct view *state, const char *camera,
+                       int64_t when, bool reload)
+{
+    replay *back = &state->back;
+    struct tm parts;
+    time_t midnight;
+
     back->store = state->store;
     back->marks_at = back->at;
     (void)knvr_store_detections_between(back->store, back->camera, back->at - 1,
                                          back->at + 1, back->marks, 64,
                                          &back->mark_count);
     /* The day the event is in, for the scrubber. */
-    midnight = (time_t)event->started;
+    midnight = (time_t)when;
     if (localtime_r(&midnight, &parts) != NULL) {
         parts.tm_hour = 0;
         parts.tm_min = 0;
@@ -815,20 +1070,20 @@ day:
         parts.tm_isdst = -1;
         back->day_to = (int64_t)mktime(&parts);
     } else {
-        back->day_from = event->started - 43200;
+        back->day_from = when - 43200;
         back->day_to = back->day_from + 86400;
     }
     {
         knvr_pulse day[720];
 
         if (back->loaded_day == back->day_from &&
-            strcmp(back->day_camera, event->camera) == 0 && event->id == 0) {
+            strcmp(back->day_camera, camera) == 0 && !reload) {
             return;
         }
-        if (knvr_store_pulse_series(state->store, event->camera,
+        if (knvr_store_pulse_series(state->store, camera,
                                     back->day_from, back->day_to, day,
                                     720u)) {
-            snprintf(back->day_camera, sizeof(back->day_camera), "%s", event->camera);
+            snprintf(back->day_camera, sizeof(back->day_camera), "%s", camera);
             back->loaded_day = back->day_from;
             for (size_t i = 0u; i < 720u; i++) {
                 back->day[i] = day[i].motion;
@@ -839,91 +1094,165 @@ day:
 }
 
 /*
- * Go to a moment in the day being replayed.
- *
- * Reopening rather than anything cleverer: speed and position are both
- * "where ffmpeg was told to start", so both are a restart, and a restart
- * of a keyframe seek is milliseconds.
+ * Open `file`, which starts at wall time `starts`, with the picture at
+ * `when`.  An empty file is the no-footage state.
+ */
+static void replay_load(struct view *state, const char *camera,
+                        const char *file, int64_t starts, int64_t when,
+                        bool reload_day)
+{
+    replay *back = &state->back;
+
+    replay_stop(back);
+    (void)snprintf(back->camera, sizeof(back->camera), "%.*s",
+                   (int)sizeof(back->camera) - 1, camera);
+    (void)snprintf(back->segment, sizeof(back->segment), "%s", file);
+    back->started = starts;
+    back->at = when;
+    back->media_us = (when - starts) * 1000000;
+    back->seen = 0u;
+    back->land_us = -1;
+    back->active = true;
+    if (back->segment[0] == '\0') {
+        /* Said rather than silently doing nothing: "there is no footage"
+         * is the answer, and a camera on stills has none by design.  The
+         * day still draws - the pulse is kept whether or not anything was
+         * recorded, and skimming an empty night is most of the point. */
+        back->ended = true;
+    } else if (!replay_decode_from(back, (int)(when - starts))) {
+        replay_stop(back);
+        return;
+    } else {
+        audio_start(back);
+    }
+    replay_day(state, camera, when, reload_day);
+}
+
+static void replay_open(struct view *state, const knvr_event *event)
+{
+    replay *back = &state->back;
+    char file[KNVR_PATH_MAX];
+    int64_t starts = 0;
+    int64_t when;
+
+    if (event == NULL) {
+        replay_stop(back);
+        return;
+    }
+    back->event_at = event->started;
+    back->retained = retained_clip(state->store, event->id, file, sizeof(file));
+    if (back->retained) {
+        starts = event->started - 10;
+    } else if (!segment_at(event->camera, event->started, file,
+                           sizeof(file), &starts)) {
+        file[0] = '\0';
+        starts = event->started;
+    }
+    /* Ten seconds of pre-roll on entering an event, which costs nothing:
+     * the footage before the trigger was already being written.  Only
+     * here - a seek or a resume goes exactly where it was asked to. */
+    when = event->started - 10;
+    if (when < starts) {
+        when = starts;
+    }
+    back->paused = false;
+    replay_load(state, event->camera, file, starts, when, true);
+}
+
+/*
+ * Go to a moment in the day being replayed, exactly: no pre-roll, and
+ * paused stays paused (showing the new moment).
  */
 static void replay_seek(struct view *state, int64_t when)
 {
     replay *back = &state->back;
-    knvr_event moment;
+    char file[KNVR_PATH_MAX];
+    char camera[KNVR_NAME_MAX];
+    int64_t starts = 0;
 
     if (!back->active || back->camera[0] == '\0') {
         return;
     }
     if (when < back->day_from) { when = back->day_from; }
     if (when > back->day_to) { when = back->day_to; }
-    (void)memset(&moment, 0, sizeof(moment));
-    (void)snprintf(moment.camera, sizeof(moment.camera), "%.*s",
-                   (int)sizeof(moment.camera) - 1, back->camera);
-    moment.started = when;
-    replay_open(state, &moment);
+    (void)snprintf(camera, sizeof(camera), "%s", back->camera);
+    if (segment_at(camera, when, file, sizeof(file), &starts)) {
+        back->retained = false;
+    } else if (back->retained && when >= back->started) {
+        /* A retained clip outlives the segments it was cut from, so
+         * moving within it must not depend on them. */
+        (void)snprintf(file, sizeof(file), "%s", back->segment);
+        starts = back->started;
+    } else {
+        file[0] = '\0';
+        starts = when;
+    }
+    replay_load(state, camera, file, starts, when, false);
 }
 
-static void replay_step(replay *back)
+/* Paused: one frame forward, or back to the frame before this one. */
+static void replay_frame_step(struct view *state, int direction)
 {
-    krtsp_source_stats stats;
-    const uint8_t *pixels;
-    int age_ms = 0;
+    replay *back = &state->back;
 
-    if (!back->active || back->source == NULL || back->paused) {
+    if (!back->active || back->segment[0] == '\0' || back->seen == 0u ||
+        back->land_us >= 0) {
         return;
     }
-    krtsp_source_get_stats(back->source, &stats);
-    if (stats.frames == back->seen) {
-        /* A recording that has stopped producing frames has ended - which
-         * for a file is the ordinary way it finishes, not a fault. */
-        if (krtsp_source_status(back->source) == KRTSP_FAILED) {
-            back->ended = true;
-        }
+    if (!back->timed) {
+        /* No frame times: a second is the finest step there is. */
+        replay_seek(state, back->at + (direction > 0 ? 1 : -1));
         return;
     }
-    pixels = krtsp_source_borrow(back->source, &age_ms);
-    if (pixels == NULL) {
+    if (direction > 0) {
+        back->stepping = true;
         return;
     }
-    back->seen = stats.frames;
-    (void)memcpy(back->frame, pixels,
-                 (size_t)DECODE_W * (size_t)DECODE_H * 4u);
-    krtsp_source_release(back->source);
-    /* Wall time from the frame count and the source rate is guesswork; the
-     * honest clock here is the segment's own start plus how long we have
-     * been playing it. */
-    back->at = back->started + back->offset +
-               (int64_t)(back->seen / (back->fast ? 60u : 20u));
-
-    {
-        /* The boxes the recorder wrote for this second.  Drawn from the
-         * store rather than re-detected: this is what it decided at the
-         * time, and a different answer now would be a different archive. */
-        kod_box shown[KOD_BOX_MAX];
-        size_t count = 0u;
-
-        if (back->at != back->marks_at) {
-            back->marks_at = back->at;
-            (void)knvr_store_detections_between(back->store, back->camera,
-                back->at - 1, back->at + 1, back->marks, 64, &back->mark_count);
-        }
-        for (size_t i = 0u; i < back->mark_count && count < KOD_BOX_MAX;
-             i++) {
-            const knvr_detection *mark = &back->marks[i];
-
-            if (mark->at < back->at - 1 || mark->at > back->at + 1) {
-                continue;
-            }
-            shown[count].class_id = kod_class_from_name(mark->label);
-            shown[count].score = (float)mark->score;
-            shown[count].at.x = mark->x;
-            shown[count].at.y = mark->y;
-            shown[count].at.w = mark->w;
-            shown[count].at.h = mark->h;
-            shown[count].region = -1;
-            count++;
-        }
-        kod_draw_boxes(back->frame, DECODE_W, DECODE_H, shown, count);
+    if (back->media_us <= 0) {
+        return;
     }
+    back->land_us = back->media_us;
+    back->land_window = 2;
+    back->landed_any = false;
+    if (!replay_decode_from(back,
+            (int)(back->land_us / 1000000) - back->land_window)) {
+        back->land_us = -1;
+        back->ended = true;
+    }
+}
+
+static void replay_set_paused(struct view *state, bool paused)
+{
+    replay *back = &state->back;
+
+    back->paused = paused;
+    if (paused) {
+        audio_stop(back);
+    } else if (!back->timed) {
+        /* Untimed, ffmpeg went on reading: reopen at the picture. */
+        replay_seek(state, back->at);
+    } else {
+        /* Resuming picks up where the picture is, sound included. */
+        replay_anchor(back, replay_clock_us());
+        audio_start(back);
+    }
+}
+
+static void replay_set_fast(struct view *state, bool fast)
+{
+    replay *back = &state->back;
+
+    back->fast = fast;
+    if (!back->active || back->segment[0] == '\0') {
+        return;
+    }
+    if (!back->timed) {
+        /* Untimed, speed is how fast ffmpeg is told to read. */
+        replay_seek(state, back->at);
+        return;
+    }
+    replay_anchor(back, replay_clock_us());
+    audio_start(back);
 }
 
 /* -------------------------------- drawing -------------------------------- */
@@ -1181,9 +1510,9 @@ static void compose_replay(sr_canvas *canvas, view *state)
     sr_text(canvas,
             (float)(width - 8 -
                     sr_text_width_in(SR_FONT_FIXED_8X16,
-                                     "space  f fast  m mute  arrows seek  l live  q quit",
+                                     "space  f fast  m mute  arrows seek/step  l live  q quit",
                                      1)),
-            7.0f, "space  f fast  m mute  arrows seek  l live  q quit", DIM, 1.0f, 1);
+            7.0f, "space  f fast  m mute  arrows seek/step  l live  q quit", DIM, 1.0f, 1);
 
     if (back->frame != NULL && back->seen > 0) {
         sr_canvas picture;
@@ -1638,15 +1967,21 @@ int knvr_view(
             if (key.action == KITTYKB_ACTION_RELEASE) {
                 continue;
             }
-            /* In a recording the arrows move through time; live, they move
+            /* In a recording the arrows move through time - ten seconds
+             * while playing, one frame while paused; live, they move
              * between cameras.  Same keys, and in each mode the only thing
              * they could sensibly mean. */
             if (state.back.active &&
                 (key.key == KITTYKB_KEY_LEFT ||
                  key.key == KITTYKB_KEY_RIGHT)) {
-                replay_seek(&state,
-                            state.back.at +
-                                (key.key == KITTYKB_KEY_RIGHT ? 10 : -10));
+                if (state.back.paused) {
+                    replay_frame_step(&state,
+                                      key.key == KITTYKB_KEY_RIGHT ? 1 : -1);
+                } else {
+                    replay_seek(&state,
+                                state.back.at +
+                                    (key.key == KITTYKB_KEY_RIGHT ? 10 : -10));
+                }
                 last_draw = 0;
                 continue;
             }
@@ -1692,28 +2027,9 @@ int knvr_view(
             } else if (key.key == 'l') {
                 replay_stop(&state.back);
             } else if (key.key == ' ') {
-                state.back.paused = !state.back.paused;
-                if (state.back.paused) {
-                    audio_stop(&state.back);
-                } else {
-                    /* Resuming picks the sound up where the picture is,
-                     * not where it was paused. */
-                    replay_seek(&state, state.back.at);
-                }
+                replay_set_paused(&state, !state.back.paused);
             } else if (key.key == 'f') {
-                state.back.fast = !state.back.fast;
-                if (state.back.active && state.back.segment[0] != '\0') {
-                    /* Speed is how fast ffmpeg is told to read, so it
-                     * takes a restart at the moment on screen. */
-                    knvr_event resume;
-
-                    (void)memset(&resume, 0, sizeof(resume));
-                    (void)snprintf(resume.camera, sizeof(resume.camera),
-                                   "%.*s", (int)sizeof(resume.camera) - 1,
-                                   state.back.camera);
-                    resume.started = state.back.at;
-                    replay_open(&state, &resume);
-                }
+                replay_set_fast(&state, !state.back.fast);
             } else if (key.key == KITTYKB_KEY_DOWN) {
                 if (state.event_picked + 1u < state.event_count) {
                     state.event_picked++;
