@@ -136,5 +136,26 @@ class Retention(unittest.TestCase):
                      root / "state/events.db", root / "state/cameras.db"):
             self.assertEqual(path.stat().st_mode & 0o077, 0, path)
 
+
+    def test_camera_retention(self):
+        for n in range(2, 66):
+            self.run_cli("add", f"cam{n:02d}")
+        self.run_cli("set", "cam65", "snapshot_days=0")
+        old = self.now - 45 * DAY
+        last = self.event(old, old + 10, "cam65")
+        last_file = self.media(last, 10)
+        removed = self.media(self.event(old, old + 10), 10)
+        picture = self.home / "retained.png"
+        picture.write_bytes(b"picture")
+        with self.db:
+            self.db.execute("INSERT INTO snapshot(event,camera,at,path) VALUES(?,?,?,?)",
+                            (last, "cam65", old, str(picture)))
+        self.run_cli("remove", "cam1")
+        self.run_cli("add", "cam00")
+        self.run_cli("prune")
+        self.assertFalse(last_file.exists())
+        self.assertFalse(removed.exists())
+        self.assertTrue(picture.exists())
+
 if __name__ == "__main__":
     unittest.main()

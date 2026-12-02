@@ -417,19 +417,21 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
 bool knvr_clip_prune_segments(knvr_config *config, int64_t now, bool dry_run,
                               knvr_prune_result *result)
 {
-    knvr_camera cameras[KNVR_CAMERA_MAX];
+    knvr_camera *cameras = NULL;
     size_t count = 0u;
 
     if (config == NULL) {
         return false;
     }
-    if (!knvr_config_list(config, cameras, KNVR_CAMERA_MAX, &count)) {
+    if (!knvr_config_retention_cameras(config, &cameras, &count)) {
         return false;
     }
-    for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+    for (size_t i = 0u; i < count; i++) {
         if (!sweep_camera(&cameras[i], now, dry_run, result)) {
+            free(cameras);
             return false;
         }
     }
+    free(cameras);
     return true;
 }

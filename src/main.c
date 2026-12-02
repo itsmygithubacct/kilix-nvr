@@ -963,7 +963,7 @@ static int command_events(int argc, char **argv)
 static int command_prune(knvr_config *config, int argc, char **argv)
 {
     knvr_store *store = NULL;
-    knvr_camera cameras[KNVR_CAMERA_MAX];
+    knvr_camera *cameras = NULL;
     knvr_prune_result result;
     size_t count = 0u;
     size_t events_removed = 0u;
@@ -1001,17 +1001,18 @@ static int command_prune(knvr_config *config, int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (!knvr_config_list(config, cameras, KNVR_CAMERA_MAX, &count)) {
+    if (!knvr_config_retention_cameras(config, &cameras, &count)) {
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
     }
     if (!knvr_store_open(&store, NULL)) {
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        free(cameras);
         return 1;
     }
     /* Per-camera age first, the global cap behind it.  A size cap alone
      * silently shortens the retention of whichever camera is busiest. */
-    for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+    for (size_t i = 0u; i < count; i++) {
         knvr_retention rule;
 
         if (cameras[i].retain_days <= 0) {
@@ -1029,7 +1030,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     }
     /* Custom-detector findings keep the camera's days, like its events. */
     if (!dry_run) {
-        for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+        for (size_t i = 0u; i < count; i++) {
             const knvr_camera *c = &cameras[i];
             /* Sweep progress lasts as long as the segments it covers: a
              * clips camera keeps them for video_days. */
@@ -1045,7 +1046,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         }
     }
     /* Snapshots on their own clock: they outlive the clips on purpose. */
-    for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+    for (size_t i = 0u; i < count; i++) {
         if (knvr_store_prune_snapshots(store, cameras[i].name,
                                        cameras[i].snapshot_days,
                                        (int64_t)time(NULL), dry_run,
@@ -1057,16 +1058,23 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     /* A removed camera has no policy left to say how long its pictures
      * live, so they get the default rather than forever. */
     {
-        static char owners[KNVR_CAMERA_MAX * 2][64];
+        char (*owners)[64] = NULL;
+        size_t capacity = KNVR_CAMERA_MAX;
         size_t owner_count = 0u;
 
-        if (knvr_store_snapshot_cameras(store, owners,
-                                        sizeof(owners) / sizeof(owners[0]),
-                                        &owner_count)) {
+        for (;;) {
+            char (*grown)[64] = realloc(owners, capacity * sizeof(*owners));
+            if (!grown) break;
+            owners = grown;
+            if (!knvr_store_snapshot_cameras(store, owners, capacity, &owner_count)) break;
+            if (owner_count == capacity) {
+                capacity *= 2;
+                continue;
+            }
             for (size_t o = 0u; o < owner_count; o++) {
                 bool configured = false;
 
-                for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+                for (size_t i = 0u; i < count; i++) {
                     configured = configured ||
                                  strcmp(cameras[i].name, owners[o]) == 0;
                 }
@@ -1079,7 +1087,9 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                     bytes_freed += result.bytes_freed;
                 }
             }
+            break;
         }
+        free(owners);
     }
     if (cap_bytes > 0u &&
         knvr_store_prune_size(store, cap_bytes, dry_run, &result)) {
@@ -1109,6 +1119,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                  snapshots_removed == 1u ? "" : "s", segments_removed,
                  segments_removed == 1u ? "" : "s",
                  (double)bytes_freed / (1024.0 * 1024.0));
+    free(cameras);
     knvr_store_close(store);
     return 0;
 }

@@ -153,6 +153,10 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera);
  * and reports the number available through `count`, so a caller can tell a
  * full buffer from an exact fit.
  */
+/* Caller frees the complete active and retired recording-policy inventory. */
+bool knvr_config_retention_cameras(const knvr_config *config, knvr_camera **out,
+                                   size_t *count);
+
 bool knvr_config_list(
     const knvr_config *config, knvr_camera *out, size_t capacity,
     size_t *count);

@@ -80,6 +80,14 @@ static const char SCHEMA[] =
     "  threshold REAL NOT NULL DEFAULT 0.7,"
     "  video_days INTEGER NOT NULL DEFAULT 0"
     ");"
+    "CREATE TABLE IF NOT EXISTS retired_policy ("
+    " name TEXT PRIMARY KEY, record INTEGER, retain_days INTEGER,"
+    " snapshot_days INTEGER, video_days INTEGER);"
+    "CREATE TRIGGER IF NOT EXISTS retire_camera AFTER DELETE ON camera BEGIN "
+    "INSERT OR REPLACE INTO retired_policy VALUES "
+    "(OLD.name, OLD.record, OLD.retain_days, OLD.snapshot_days, OLD.video_days); END;"
+    "CREATE TRIGGER IF NOT EXISTS readd_camera AFTER INSERT ON camera BEGIN "
+    "DELETE FROM retired_policy WHERE name=NEW.name; END;"
     "CREATE TABLE IF NOT EXISTS detector ("
     "  camera TEXT NOT NULL,"
     "  name TEXT NOT NULL,"
@@ -402,6 +410,42 @@ bool knvr_config_list(
         *count = total;
     }
     return true;
+}
+
+bool knvr_config_retention_cameras(const knvr_config *config, knvr_camera **out,
+                                   size_t *count)
+{
+    sqlite3_stmt *rows = NULL;
+    const char *sql =
+        "SELECT name,record,retain_days,snapshot_days,video_days FROM camera "
+        "UNION ALL SELECT name,record,retain_days,snapshot_days,video_days FROM retired_policy";
+    *out = NULL;
+    *count = 0;
+    if (!config || sqlite3_prepare_v2(config->db, sql, -1, &rows, NULL) != SQLITE_OK)
+        return false;
+    size_t capacity = 0;
+    int rc;
+    while ((rc = sqlite3_step(rows)) == SQLITE_ROW) {
+        if (*count == capacity) {
+            capacity = capacity ? capacity * 2 : 16;
+            knvr_camera *grown = realloc(*out, capacity * sizeof(**out));
+            if (!grown) break;
+            *out = grown;
+        }
+        knvr_camera *camera = &(*out)[(*count)++];
+        memset(camera, 0, sizeof(*camera));
+        snprintf(camera->name, sizeof(camera->name), "%s", sqlite3_column_text(rows, 0));
+        camera->record = (knvr_record_mode)sqlite3_column_int(rows, 1);
+        camera->retain_days = sqlite3_column_int(rows, 2);
+        camera->snapshot_days = sqlite3_column_int(rows, 3);
+        camera->video_days = sqlite3_column_int(rows, 4);
+    }
+    sqlite3_finalize(rows);
+    if (rc == SQLITE_DONE) return true;
+    free(*out);
+    *out = NULL;
+    *count = 0;
+    return false;
 }
 
 /* ------------------------------- settings ------------------------------- */
