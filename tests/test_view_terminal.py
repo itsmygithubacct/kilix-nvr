@@ -204,3 +204,9 @@ while True:
             frames(master,.6)
             offsets=list(map(int,(root/"offsets").read_text().splitlines()))
             assert len(offsets)==2 and offsets[1]>offsets[0]
+    elif mode=="paused":
+        with terminal([*args,"--replay"],env) as (master,slave,proc):
+            wait_for_frame(master)
+            os.write(master,b" ")
+            frames(master,.3)
+            assert len(frames(master,1)) <= 2

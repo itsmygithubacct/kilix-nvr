@@ -123,6 +123,21 @@ static void check_sidebar(void)
     knvr_store_close(state.store);
 }
 
+static void check_opening_frame(void)
+{
+    sr_canvas frame;
+    view state={0};
+    assert(sr_canvas_init(&frame,800,460));
+    state.back.frame=malloc((size_t)DECODE_W*DECODE_H*4);
+    assert(state.back.frame);
+    memset(state.back.frame,0xff,(size_t)DECODE_W*DECODE_H*4);
+    strcpy(state.back.segment,"clip.mkv");
+    compose_replay(&frame,&state);
+    assert((frame.px[100*800+100] & 0xffffffu) == PANEL);
+    free(state.back.frame);
+    sr_canvas_free(&frame);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -159,6 +174,7 @@ int main(void)
     check_attached_history(state.store);
     check_compact_strip();
     check_sidebar();
+    check_opening_frame();
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");

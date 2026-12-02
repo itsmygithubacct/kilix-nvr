@@ -1126,7 +1126,7 @@ static void compose_replay(sr_canvas *canvas, view *state)
                                      1)),
             7.0f, "space  f fast  m mute  arrows seek  l live  q quit", DIM, 1.0f, 1);
 
-    if (back->frame != NULL) {
+    if (back->frame != NULL && back->seen > 0) {
         sr_canvas picture;
         const float sx = (float)stage_w / (float)DECODE_W;
         const float sy = (float)picture_h / (float)DECODE_H;
@@ -1457,8 +1457,10 @@ int knvr_view(
             }
         }
         if (state.back.active) {
+            uint64_t before = state.back.seen;
+            bool ended = state.back.ended;
             replay_step(&state.back);
-            fresh = true;
+            fresh = before != state.back.seen || ended != state.back.ended;
         } else {
             for (size_t i = 0u; i < state.count; i++) {
                 if (feed_step(&state.feeds[i], store)) {
