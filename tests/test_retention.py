@@ -171,7 +171,7 @@ class Retention(unittest.TestCase):
             for at in (old, fresh):
                 self.db.execute("INSERT INTO pulse(camera,at) VALUES('cam1',?)", (at,))
             for at in (self.now - 3 * 3600, fresh):
-                self.db.execute("INSERT INTO swept VALUES('cam1','test',?)", (name(at),))
+                self.db.execute("INSERT INTO swept(camera,detector,segment) VALUES('cam1','test',?)", (name(at),))
         self.run_cli("prune")
         self.assertEqual(self.db.execute("SELECT at FROM pulse").fetchall(), [(fresh,)])
         self.assertEqual(self.db.execute("SELECT segment FROM swept").fetchall(), [(name(fresh),)])

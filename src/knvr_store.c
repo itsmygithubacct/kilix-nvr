@@ -204,7 +204,12 @@ static bool migrate_media(sqlite3 *db)
 
 static bool migrate(sqlite3 *db)
 {
-    return migrate_media(db) && knvr_sqlite_add_column(db, "detection", "track",
+    return migrate_media(db) &&
+           knvr_sqlite_add_column(db, "swept", "next_frame",
+                                 "INTEGER NOT NULL DEFAULT -1") &&
+           knvr_sqlite_add_column(db, "swept", "visited",
+                                  "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "detection", "track",
                                   "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "detection", "zone",
                                   "TEXT NOT NULL DEFAULT ''") &&
@@ -1679,33 +1684,49 @@ bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
 bool knvr_store_swept(const knvr_store *store, const char *camera,
                       const char *detector, const char *segment, bool *done)
 {
-    knvr_store *mutable_store = (knvr_store *)store;
-    sqlite3_stmt *statement = NULL;
+    int64_t next, visited;
+    if (done == NULL) { return false; }
+    *done = false;
+    if (!knvr_store_sweep_cursor((knvr_store *)store, camera, detector, segment,
+                                 &next, &visited)) { return false; }
+    *done = next < 0;
+    return true;
+}
 
-    if (done != NULL) {
-        *done = false;
-    }
-    if (store == NULL || camera == NULL || detector == NULL ||
-        segment == NULL || done == NULL) {
+bool knvr_store_sweep_cursor(knvr_store *store, const char *camera,
+                             const char *detector, const char *segment,
+                             int64_t *next, int64_t *visited)
+{
+    sqlite3_stmt *statement = NULL;
+    if (!store || !camera || !detector || !segment || !next || !visited) {
         return false;
     }
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT 1 FROM swept WHERE camera = ?1 AND "
-                           "detector = ?2 AND segment = ?3;",
+    if (sqlite3_prepare_v2(store->db, "SELECT next_frame,visited FROM swept "
+                           "WHERE camera=?1 AND detector=?2 AND segment=?3;",
                            -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(mutable_store, "cannot read sweep progress");
+        return fail_sqlite(store, "cannot read sweep cursor");
     }
-    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
-    *done = sqlite3_step(statement) == SQLITE_ROW;
-    if (sqlite3_finalize(statement) != SQLITE_OK)
-        return fail_sqlite(mutable_store, "cannot finish reading swept");
-    return true;
+    sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(statement);
+    *next = rc == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : 0;
+    *visited = rc == SQLITE_ROW ? sqlite3_column_int64(statement, 1) : 0;
+    if (sqlite3_finalize(statement) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot finish reading sweep cursor");
+    }
+    return rc == SQLITE_DONE || rc == SQLITE_ROW || fail_sqlite(store, "cannot read sweep cursor");
 }
 
 bool knvr_store_mark_swept(knvr_store *store, const char *camera,
                            const char *detector, const char *segment)
+{
+    return knvr_store_set_sweep_cursor(store, camera, detector, segment, -1);
+}
+
+bool knvr_store_set_sweep_cursor(knvr_store *store, const char *camera,
+                                 const char *detector, const char *segment,
+                                 int64_t next)
 {
     sqlite3_stmt *statement = NULL;
     int status;
@@ -1715,14 +1736,17 @@ bool knvr_store_mark_swept(knvr_store *store, const char *camera,
         return false;
     }
     if (sqlite3_prepare_v2(store->db,
-                           "INSERT OR IGNORE INTO swept (camera, detector, "
-                           "segment) VALUES (?1, ?2, ?3);",
+                           "INSERT INTO swept (camera,detector,segment,next_frame,visited) "
+                           "VALUES (?1,?2,?3,?4,strftime('%s','now')) "
+                           "ON CONFLICT(camera,detector,segment) DO UPDATE SET "
+                           "next_frame=excluded.next_frame,visited=excluded.visited;",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot record sweep progress");
     }
     (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(statement, 4, next);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     return status == SQLITE_DONE || fail_sqlite(store, "cannot record sweep progress");

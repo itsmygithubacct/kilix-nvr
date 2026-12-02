@@ -1,0 +1,78 @@
+"""Archive sweep CLI regression checks, with private state and local fixtures."""
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class SweepTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.tool("ffprobe", "print('32x32')")
+        self.tool("ffmpeg", "import sys\nsys.stdout.buffer.write(bytes(32*32*4))")
+        self.env = dict(os.environ, PATH=str(self.bin) + ":" + os.environ["PATH"],
+                        KILIX_NVR_HOME=temp.name, KILIX_DETECTOR_FAKE=str(ROOT / "tests/fake_detect.py"))
+        self.cli("add", "cam1")
+        self.cli("detector", "add", "cam1", "fake", "mode=sweep", "labels=parcel",
+                 "interval=1", "repeat=0")
+        self.cli("findings")
+        self.db = sqlite3.connect(self.home / "state/events.db")
+        self.addCleanup(self.db.close)
+        self.segments = self.home / "segments/cam1"
+        self.segments.mkdir(parents=True)
+
+    def cli(self, *args, check=True):
+        return subprocess.run([ROOT / "build/kilix-nvr", *args], env=self.env,
+                              check=check, capture_output=True, text=True, timeout=20)
+
+    def tool(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/usr/bin/env python3\n" + body + "\n")
+        path.chmod(0o755)
+
+    def segment(self, name):
+        path = self.segments / name
+        path.write_bytes(b"fixture")
+        os.utime(path, (time.time()-180,)*2)
+        return path
+
+    def test_large_archive(self):
+        for i in range(4097):
+            self.segment(f"{i:05d}.mkv")
+        entries = os.listdir(self.segments)
+        self.db.executemany("INSERT INTO swept (camera,detector,segment) VALUES ('cam1','fake',?)",
+                            ((name,) for name in entries[:4096]))
+        self.db.commit()
+        self.assertIn("swept 1 segment", self.cli("sweep").stdout)
+
+    def test_long_segment_yields_and_others_get_a_turn(self):
+        self.segment("2026-01-01_00.00.00.mkv")
+        self.segment("2026-01-01_00.01.00.mkv")
+        self.tool("ffmpeg", """import sys, time
+path = sys.argv[sys.argv.index('-i') + 1]
+skip = int(sys.argv[sys.argv.index('-ss') + 1]) if '-ss' in sys.argv else 0
+for i in range(skip, 8 if path.endswith('00.00.00.mkv') else 1):
+    sys.stdout.buffer.write(bytes(32*32*4))
+    sys.stdout.buffer.flush()
+    time.sleep(.4)
+""")
+        start = time.monotonic()
+        self.cli("sweep","--budget","1")
+        self.assertLess(time.monotonic() - start, 2.6)
+        self.cli("sweep","--budget","1")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM finding WHERE at >= strftime('%s','2026-01-01 00:01:00','utc')").fetchone()[0], 1)
+        self.cli("sweep")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM finding").fetchone()[0], 9)
+
+
+if __name__ == "__main__":
+    unittest.main()
