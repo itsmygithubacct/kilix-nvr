@@ -48,6 +48,7 @@ static int usage(FILE *stream)
         "  camera --help           list scriptable camera-management commands\n"
         "  timelapse [status|set|capture|play|export|install-timer]\n"
         "                          a still per camera each day (default 15:00), played back\n"
+        "  web [user NAME|install-service]  open the authenticated browser interface\n"
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
         "  train [project]         label frames and train, review and install custom\n"
         "                          detector models (docs/custom-detectors.md)\n"
@@ -578,7 +579,7 @@ int main(int argc, char **argv)
         krtsp_config_free(sources);
         return 0;
     }
-    if (strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
+    if (strcmp(command, "web") == 0 || strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
         strcmp(command, "train") == 0 || strcmp(command, "timelapse") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
@@ -590,6 +591,7 @@ int main(int argc, char **argv)
         *slash = 0;
         const char *module = strcmp(command, "camera") == 0  ? "manage.py"
                              : strcmp(command, "train") == 0 ? "train_ui.py"
+                             : strcmp(command, "web") == 0 ? "web.py"
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
                                                              : "display.py";
         const char *locations[] = {"display", "../libexec/kilix-nvr"};

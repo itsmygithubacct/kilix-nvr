@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kilix Recorder</title><link rel="stylesheet" href="/web.css"><script defer src="/web.js"></script>
+</head><body>
+<header><strong>Kilix <span>Recorder</span></strong><nav hidden>
+<button data-tab="live">Live</button><button data-tab="review">Review</button>
+<button data-tab="recordings">Recordings</button></nav><button id="logout" hidden>Sign out</button></header>
+<main>
+<form id="login" hidden><h1>Sign in</h1>
+<label>Username<input name="name" required autocomplete="username" autofocus></label>
+<label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+<button>Sign in</button></form>
+<p id="status" role="status"></p>
+<section id="workspace" hidden>
+<h1 id="title"></h1>
+<form id="filters">
+<label>Camera<select id="camera"></select></label>
+<label id="dateField">Date<input id="date" type="date"></label>
+<label class="reviewFilter">Type<select id="kind"><option value="">All activity</option>
+<option value="alert">Alerts</option><option value="detection">Detections</option>
+<option value="finding">Custom findings</option></select></label>
+<label class="reviewFilter">Label<input id="label"></label>
+<label class="reviewFilter">Zone<input id="zone"></label>
+<button id="apply">Apply</button></form>
+<div id="content"></div><button id="more" hidden>Load more</button>
+</section></main></body></html>

@@ -98,7 +98,7 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
-	training.py train_ui.py timelapse.py screensaver.py
+	training.py train_ui.py timelapse.py screensaver.py web.py web_archive.py web_live.py web.html web.js web.css
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
 TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))
@@ -109,7 +109,7 @@ $(MASK_EDITOR): $(MASK)/Makefile $(wildcard $(MASK)/src/* $(MASK)/include/*)
 	$(MAKE) -C $(MASK) BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor) $(abspath $(BUILD_DIR)/mask-editor/kilix-mask)
 	$(INSTALL) -D -m 755 $(BUILD_DIR)/mask-editor/kilix-mask $@
 
-$(DISPLAY_DIR)/%.py: display/%.py
+$(DISPLAY_DIR)/%: display/%
 	mkdir -p $(@D)
 	cp $< $@
 
@@ -169,6 +169,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	python3 tests/test_display.py "$(COMMAND)"; \
 	python3 tests/test_archive.py; \
+	python3 tests/test_web.py "$(COMMAND)"; \
 	python3 tests/test_coral.py; \
 	python3 tests/test_training.py "$(COMMAND)"; \
 	python3 tests/test_timelapse.py "$(COMMAND)"; \
