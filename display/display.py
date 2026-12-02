@@ -784,8 +784,13 @@ class Wall:
         if src.api:
             parts.append(self.update("Frigate events", 12, src.objects) or NOTHING)
             parts.append(self.update("Archived objects", 900, src.objects, True) or NOTHING)
+        visible = {name for _, name in self.camera_tiles}
+        if self.camera:
+            visible = {self.camera} if self.live else set()
+        if self.saver_on or self.maximized not in (None, "camera"):
+            visible.clear()
         for name in self.names:
-            if not self.saver_on and (not self.camera or (self.live and name == self.camera)):
+            if name in visible:
                 frigate = name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
                 self.update(
                     ("frame", name), 0.5 if self.live else 1, src.snapshot, name, frigate,

@@ -274,6 +274,23 @@ class DisplayTests(unittest.TestCase):
                 stopped.set()
                 player.stop()
 
+    def test_poll_only_visible_camera_tiles(self):
+        wall = display.Wall(Mock(api=""))
+        wall.camera_tiles = [((0, 0, 20, 20), "cam1")]
+        keys = []
+        def fetch(key, *args):
+            keys.append(key)
+            if key == "Kilix cameras":
+                return ["cam1", "cam2"]
+        wall.update = fetch
+        wall.tick()
+        self.assertIn(("frame", "cam1"), keys)
+        self.assertNotIn(("frame", "cam2"), keys)
+        keys.clear()
+        wall.maximized = "recordings"
+        wall.tick()
+        self.assertFalse(any(isinstance(k, tuple) and k[0] == "frame" for k in keys))
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
@@ -1326,6 +1343,8 @@ class DisplayTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(frame.getpixel((545, 60))[:3], (255, 0, 0))
             box, name = wall.camera_tiles[0]
+            wait_for(lambda: ("frame", name) in wall.results)
+            wall.draw(800, 460, font)
             wall.input(4, box[0] + 2, box[1] + 2, 0)
             self.assertEqual(wall.context[2], name)
             wall.draw(800, 460, font)
