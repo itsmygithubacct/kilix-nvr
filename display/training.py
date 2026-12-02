@@ -1409,9 +1409,9 @@ class Job:
                 or dataset_dir.resolve().parent != project.resolve() / "datasets"):
             raise Problem("Dataset directory lies outside the project or is missing.")
         words = shlex.split(self.settings.get("trainer") or "kilix-train-yolox")
-        if words == ["kilix-train-yolox"] and not shutil.which(words[0]) and trainer_script():
-            words = [sys.executable, str(trainer_script())]
         host = self.settings.get("train_host") or ""
+        if not host and words == ["kilix-train-yolox"] and not shutil.which(words[0]) and trainer_script():
+            words = [sys.executable, str(trainer_script())]
         if host:
             remote = self.settings.get("remote_dir") or "~/.cache/kilix-nvr-train"
             # Expand a leading home shorthand on the trainer. The operator's
@@ -1520,6 +1520,7 @@ class Job:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
         if done.returncode != 0:
             raise Problem(f"{argv[0]} failed: {done.stderr.strip()[-300:]}")
+        return done.stdout
 
         return done.stdout
 

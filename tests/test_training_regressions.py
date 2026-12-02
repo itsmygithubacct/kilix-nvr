@@ -315,5 +315,22 @@ class Regression(unittest.TestCase):
         self.assertFalse(list((p.root / "datasets").glob("d002*")))
         self.assertEqual(p.freeze()[0], "d002")
 
+    def test_remote_default_root(self):
+        p = self.project()
+        for day in range(2):
+            i, _ = p.add_frame(picture(day), captured=day * 86400)
+            p.add_box(i, "dog", (1, 1, 8, 8))
+        version, _ = p.freeze()
+        env = dict(PATH=str(ROOT / "tests/fakebin") + os.pathsep + os.environ["PATH"],
+                   FAKE_SSH_LOG=str(self.base / "transport.log"))
+        settings = dict(training.DEFAULT_SETTINGS, train_host="example.invalid",
+                        trainer=f"{sys.executable} {ROOT / 'tests/fake_trainer.py'}")
+        from contextlib import chdir
+        with patch.dict(os.environ, env), chdir(self.base):
+            job = p.start_job("train", settings, dataset=version, epochs=1)
+            job.thread.join(20)
+        self.assertEqual(job.status["state"], "done")
+        self.assertTrue((self.base / ".cache/kilix-nvr-train/pets/models/m001/checkpoint.pth").exists())
+
 if __name__ == "__main__":
     unittest.main()
