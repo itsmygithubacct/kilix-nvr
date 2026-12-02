@@ -156,8 +156,8 @@ $(BUILD_DIR)/clip-queue-fixture: src/main.c tests/clip_queue_fixture.c $(STATIC_
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ \
 		$(foreach f,$(CLIP_FIXTURE_WRAPS),-Xlinker --wrap=$(f)) $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
-test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer $(BUILD_DIR)/test-provider_path
-	@set -e; for binary in $(TESTS); do \
+test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer $(BUILD_DIR)/test-provider_path $(BUILD_DIR)/test-cpp-api
+	@set -e; for binary in $(TESTS) $(BUILD_DIR)/test-cpp-api; do \
 		printf '\n== %s ==\n' "$$binary"; \
 		"$$binary"; \
 	done; \
@@ -247,3 +247,6 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 -include $(OBJECTS:.o=.d) $(VENDOR_OBJECTS:.o=.d)
+
+$(BUILD_DIR)/test-cpp-api: tests/test_cpp_api.cc $(STATIC_LIB) $(VENDOR_OBJECTS)
+	$(CXX) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(LDFLAGS) -Wl,--wrap=krtsp_source_start $^ $(LDLIBS) $(VENDOR_LDLIBS) -o $@

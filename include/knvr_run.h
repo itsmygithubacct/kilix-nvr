@@ -54,6 +54,10 @@ typedef struct knvr_run_options {
     bool publish;
 } knvr_run_options;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void knvr_run_options_init(knvr_run_options *options);
 
 /*
@@ -63,5 +67,9 @@ void knvr_run_options_init(knvr_run_options *options);
 bool knvr_run_ring_name(const char *camera, char *out, size_t size);
 
 int knvr_run(knvr_config *config, const knvr_run_options *options);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* KNVR_RUN_H */

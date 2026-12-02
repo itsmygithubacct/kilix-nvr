@@ -132,13 +132,13 @@ int knvr_watch_height(const knvr_watch *watch);
  * Take the newest frame and run motion over it.
  *
  * Returns false until a new source sequence arrives, including during
- * startup and between decoded frames.  On success `rgba` points at the frame for
+ * startup and between decoded frames. On success `bgra` points at packed BGRA pixels for
  * the caller to draw or present - borrowed until the next call, never
  * freed by the caller - and `boxes` receives the motion regions in frame
  * coordinates.
  */
 bool knvr_watch_step(
-    knvr_watch *watch, const uint8_t **rgba, knvr_box *boxes,
+    knvr_watch *watch, const uint8_t **bgra, knvr_box *boxes,
     size_t capacity, size_t *count);
 
 void knvr_watch_get_stats(const knvr_watch *watch, knvr_watch_stats *out);
@@ -151,7 +151,7 @@ void knvr_watch_get_stats(const knvr_watch *watch, knvr_watch_stats *out);
  * between the two is a debug overlay that lies about one of them.
  */
 void knvr_watch_draw_boxes(
-    uint8_t *rgba, int width, int height, const knvr_box *boxes,
+    uint8_t *bgra, int width, int height, const knvr_box *boxes,
     size_t count);
 
 #ifdef __cplusplus

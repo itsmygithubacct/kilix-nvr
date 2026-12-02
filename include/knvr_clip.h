@@ -34,6 +34,10 @@
 bool knvr_clip_segment_started(const char *name, time_t *out);
 
 /* The segment file containing a moment, or false when nothing covers it. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 bool knvr_clip_segment_covering(
     const char *camera, int64_t at, char *out, size_t size);
 
@@ -100,5 +104,9 @@ int64_t knvr_clip_segment_retention(const knvr_camera *camera);
 bool knvr_clip_prune_segments(
     knvr_config *config, int64_t now, bool dry_run,
     knvr_prune_result *result);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* KNVR_CLIP_H */

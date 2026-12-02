@@ -261,7 +261,7 @@ int knvr_watch_height(const knvr_watch *watch)
 }
 
 bool knvr_watch_step(
-    knvr_watch *watch, const uint8_t **rgba, knvr_box *boxes,
+    knvr_watch *watch, const uint8_t **bgra, knvr_box *boxes,
     size_t capacity, size_t *count)
 {
     kmd_box found[KNVR_MOTION_BOX_MAX];
@@ -294,8 +294,8 @@ bool knvr_watch_step(
     watch->stats.frames++;
     watch->stats.last_age_ms = age_ms;
     watch->stats.motion_fraction = 0.0f;
-    if (rgba != NULL) {
-        *rgba = frame;
+    if (bgra != NULL) {
+        *bgra = frame;
     }
 
     if (watch->detector == NULL) {
@@ -353,10 +353,10 @@ void knvr_watch_get_stats(const knvr_watch *watch, knvr_watch_stats *out)
  * soft-raster: this runs on the BGRA frame the source produced, before
  * anything has decided whether there is a terminal to draw on at all. */
 void knvr_watch_draw_boxes(
-    uint8_t *rgba, int width, int height, const knvr_box *boxes,
+    uint8_t *bgra, int width, int height, const knvr_box *boxes,
     size_t count)
 {
-    if (rgba == NULL || boxes == NULL || width <= 0 || height <= 0) {
+    if (bgra == NULL || boxes == NULL || width <= 0 || height <= 0) {
         return;
     }
     for (size_t i = 0u; i < count; i++) {
@@ -375,7 +375,7 @@ void knvr_watch_draw_boxes(
                 if (x < 0 || y < 0 || y >= height) {
                     continue;
                 }
-                pixel = rgba + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+                pixel = bgra + ((size_t)y * (size_t)width + (size_t)x) * 4u;
                 pixel[0] = 0x40; pixel[1] = 0xFF; pixel[2] = 0x40;
             }
         }
@@ -387,7 +387,7 @@ void knvr_watch_draw_boxes(
                 if (y < 0 || x < 0 || x >= width) {
                     continue;
                 }
-                pixel = rgba + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+                pixel = bgra + ((size_t)y * (size_t)width + (size_t)x) * 4u;
                 pixel[0] = 0x40; pixel[1] = 0xFF; pixel[2] = 0x40;
             }
         }
