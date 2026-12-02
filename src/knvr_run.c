@@ -131,6 +131,7 @@ typedef struct camera_run {
     krtsp_frame *ring;
 
     int64_t event_id;
+    int64_t event_started;
     /* Which tracks were alive at the last update, so the ones that are no
      * longer can be released from the zone table.  Its slots are finite,
      * and a recorder that never frees one runs for a week and then loses
@@ -163,7 +164,7 @@ typedef struct camera_run {
     pid_t clipper;
     int64_t clip_event;
     char clip_path[KNVR_PATH_MAX];
-    int64_t clip_queue[CLIP_QUEUE_MAX];
+    knvr_event clip_queue[CLIP_QUEUE_MAX];
     size_t clip_queued;
     uint32_t clips_cut;
     uint32_t clips_dropped;
@@ -944,6 +945,7 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
         if (run->event_id == 0 &&
             knvr_store_event_open(store, run->name, KNVR_TRIGGER_SOUND, at,
                                   &run->event_id)) {
+            run->event_started = at;
             run->last_motion = (time_t)at;
             run->still_saved = false;
             run->snapshot_score = 0.0;
@@ -972,66 +974,48 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
  * slot for the next one in the same pass, so a queue of two events does
  * not take two spare iterations to drain.
  */
-static void clips_step(camera_run *run, knvr_store *store, bool verbose)
+static void clip_failed(camera_run *run, int64_t id, const char *reason)
 {
-    knvr_query query;
-    knvr_event events[16];
-    size_t count = 0u;
+    run->clips_dropped++;
+    (void)fprintf(stderr, "kilix-nvr: %s: clip for event %lld failed: %s\n",
+                  run->name, (long long)id, reason);
+}
 
+static void enqueue_clip(camera_run *run, int64_t ended)
+{
+    if (run->policy.record != KNVR_RECORD_CLIPS) return;
+    if (run->clip_queued == CLIP_QUEUE_MAX) {
+        clip_failed(run, run->event_id, "queue full");
+        return;
+    }
+    knvr_event *event = &run->clip_queue[run->clip_queued++];
+    event->id = run->event_id;
+    event->started = run->event_started;
+    event->ended = ended;
+    (void)snprintf(event->camera, sizeof(event->camera), "%s", run->name);
+}
+
+static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool draining)
+{
     if (run->clipper > 0) {
         bool ok = false;
-
-        if (!knvr_clip_finish(store, run->clipper, run->clip_event,
-                              run->clip_path, &ok)) {
-            return;
-        }
+        if (!knvr_clip_finish(store, run->clipper, run->clip_event, run->clip_path, &ok)) return;
         run->clipper = 0;
         if (ok) {
             run->clips_cut++;
-            if (verbose) {
-                (void)printf("  %s: clip %s\n", run->name, run->clip_path);
-            }
+            if (verbose) (void)printf("  %s: clip %s\n", run->name, run->clip_path);
+        } else {
+            clip_failed(run, run->clip_event, "cut did not complete");
         }
     }
-    if (run->clip_queued == 0u) {
-        return;
-    }
-    /*
-     * The event is re-read rather than remembered, because its end time
-     * is written when it closes and the clip's length comes from that.
-     * Asking the store is one query per event, against the answer it
-     * already holds.
-     */
-    knvr_query_init(&query);
-    query.limit = 16;
-    (void)snprintf(query.camera, sizeof(query.camera), "%.*s",
-                   (int)sizeof(query.camera) - 1, run->name);
-    if (knvr_store_events(store, &query, events, 16u, &count)) {
-        for (size_t i = 0u; i < count && i < 16u; i++) {
-            if (events[i].id != run->clip_queue[0]) {
-                continue;
-            }
-            /* Held back until the segment holding it has rotated: cutting
-             * from a file ffmpeg still has open gives a clip whose last
-             * seconds - the ones anybody watches - are whatever happened
-             * to be flushed. */
-            if (!knvr_clip_ready(&events[i], (int64_t)time(NULL),
-                                 CLIP_PATIENCE_SECONDS)) {
-                return;
-            }
-            run->clipper = knvr_clip_start(&events[i], run->clip_path,
-                                           sizeof(run->clip_path));
-            run->clip_event = events[i].id;
-            break;
-        }
-    }
-    /* Dropped from the queue either way: an event whose footage is gone
-     * is not going to acquire some, and retrying it every iteration would
-     * block everything behind it for ever. */
-    for (size_t i = 1u; i < run->clip_queued; i++) {
-        run->clip_queue[i - 1u] = run->clip_queue[i];
-    }
+    if (run->clip_queued == 0u) return;
+    const knvr_event *event = &run->clip_queue[0];
+    if (!draining && !knvr_clip_ready(event, (int64_t)time(NULL), CLIP_PATIENCE_SECONDS)) return;
+    run->clipper = knvr_clip_start(event, run->clip_path, sizeof(run->clip_path));
+    run->clip_event = event->id;
+    if (run->clipper <= 0) clip_failed(run, event->id, "cannot start cut");
     run->clip_queued--;
+    memmove(run->clip_queue, run->clip_queue + 1, run->clip_queued * sizeof(*event));
 }
 
 static void camera_step(camera_run *run, kod_detector *detector,
@@ -1046,7 +1030,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
 
     archive_step(run);
     listen(run, store, options->verbose);
-    clips_step(run, store, options->verbose);
+    clips_step(run, store, options->verbose, false);
     if (run->watch == NULL) {
         return;
     }
@@ -1136,6 +1120,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
         if (run->event_id == 0) {
             if (knvr_store_event_open(store, run->name, KNVR_TRIGGER_MOTION,
                                       now, &run->event_id)) {
+                run->event_started = now;
                 run->still_saved = false;
                 run->snapshot_score = 0.0;
                 if (options->verbose) {
@@ -1207,13 +1192,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
         /* Queued now, cut later: the segment holding it has to be on disk
          * before there is anything to copy, and it is - the segmenter is
          * a separate ffmpeg that has been writing all along. */
-        if (run->policy.record == KNVR_RECORD_CLIPS) {
-            if (run->clip_queued < CLIP_QUEUE_MAX) {
-                run->clip_queue[run->clip_queued++] = run->event_id;
-            } else {
-                run->clips_dropped++;
-            }
-        }
+        enqueue_clip(run, now);
         run->event_id = 0;
     }
 }
@@ -1247,6 +1226,7 @@ static void finding_event(void *context, knvr_finding *finding)
                                        &run->event_id)) {
                 return;
             }
+            run->event_started = finding->at;
             run->still_saved = false;
             run->snapshot_score = 0.0;
             if (where->verbose) {
@@ -1495,8 +1475,9 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
 
         if (runs[i].watch == NULL) continue;
         if (runs[i].event_id != 0) {
-            (void)knvr_store_event_close(store, runs[i].event_id,
-                                         (int64_t)time(NULL));
+            const int64_t ended = (int64_t)time(NULL);
+            (void)knvr_store_event_close(store, runs[i].event_id, ended);
+            enqueue_clip(&runs[i], ended);
         }
         knvr_watch_get_stats(runs[i].watch, &stats);
         (void)printf("%s: %llu frames, %llu with motion, %lld object%s%s",
@@ -1508,6 +1489,14 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         if (runs[i].suppressed > 0u) {
             (void)printf(", %llu suppressed by preclusive zones\n",
                          (unsigned long long)runs[i].suppressed);
+        }
+        /* Stop the segmenter before cutting the final, unrotated segment. */
+        knvr_watch_stop(runs[i].watch);
+        runs[i].watch = NULL;
+        while (runs[i].clipper > 0 || runs[i].clip_queued > 0) {
+            clips_step(&runs[i], store, options->verbose, true);
+            if (runs[i].clipper > 0)
+                (void)nanosleep(&(struct timespec){0, 20000000}, NULL);
         }
         camera_stop(&runs[i]);
     }

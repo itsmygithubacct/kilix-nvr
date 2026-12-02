@@ -151,7 +151,12 @@ $(BUILD_DIR)/test-%: tests/test_%.c $(STATIC_LIB) $(VENDOR_OBJECTS) | $(BUILD_DI
 
 # The command's own --selftest runs here too: it is the only check available
 # on a machine that has the program installed but not this source tree.
-test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer
+CLIP_FIXTURE_WRAPS := time nanosleep knvr_watch_step knvr_clip_ready knvr_clip_start knvr_clip_finish
+$(BUILD_DIR)/clip-queue-fixture: src/main.c tests/clip_queue_fixture.c $(STATIC_LIB) $(VENDOR_OBJECTS)
+	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ \
+		$(foreach f,$(CLIP_FIXTURE_WRAPS),-Xlinker --wrap=$(f)) $(LDLIBS) $(VENDOR_LDLIBS) -o $@
+
+test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer
 	@set -e; for binary in $(TESTS); do \
 		printf '\n== %s ==\n' "$$binary"; \
 		"$$binary"; \

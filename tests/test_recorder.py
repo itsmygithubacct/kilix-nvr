@@ -128,6 +128,19 @@ for i in range(200):
         self.assertIn(" published", result.stdout)
         self.assertIn("cam1: 1 frames, 0 with motion", result.stdout)
 
+    def test_all_cuts_are_accounted_for_on_shutdown(self):
+        self.command("set", "cam1", "record=clips")
+        run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
+                              "--no-publish", "--seconds", "67"], env=self.env,
+                             text=True, capture_output=True, check=True, timeout=10)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            events = {row[0] for row in db.execute("SELECT id FROM event")}
+            clipped = {row[0] for row in db.execute("SELECT event FROM media WHERE kind='clip'")}
+        self.assertGreater(len(events), 8)
+        self.assertTrue(clipped)
+        for event in events - clipped:
+            self.assertIn(f"clip for event {event} failed", run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
