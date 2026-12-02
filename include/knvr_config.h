@@ -224,7 +224,7 @@ typedef struct knvr_detector {
 #define KNVR_DEFAULT_DETECTOR_REPEAT 30
 
 /* The defaults an attachment gets before any key=value is applied. */
-void knvr_detector_init(knvr_detector *detector, const char *camera,
+bool knvr_detector_init(knvr_detector *detector, const char *camera,
                         const char *name);
 bool knvr_detector_name_is_safe(const char *name);
 const char *knvr_detector_mode_name(knvr_detector_mode mode);

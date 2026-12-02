@@ -757,13 +757,13 @@ bool knvr_camera_is_blind(const knvr_camera *camera, bool viewer_attached)
 
 #define DEFAULT_DETECTOR_INTERVAL 2
 
-void knvr_detector_init(knvr_detector *detector, const char *camera,
+bool knvr_detector_init(knvr_detector *detector, const char *camera,
                         const char *name)
 {
-    if (detector == NULL) {
-        return;
-    }
+    if (detector == NULL) return false;
     (void)memset(detector, 0, sizeof(*detector));
+    if (camera == NULL || strlen(camera) >= sizeof(detector->camera) ||
+        name == NULL || strlen(name) >= sizeof(detector->name)) return false;
     (void)snprintf(detector->camera, sizeof(detector->camera), "%s",
                    camera != NULL ? camera : "");
     (void)snprintf(detector->name, sizeof(detector->name), "%s",
@@ -772,6 +772,7 @@ void knvr_detector_init(knvr_detector *detector, const char *camera,
     detector->min_score = KNVR_DEFAULT_MIN_SCORE;
     detector->interval = DEFAULT_DETECTOR_INTERVAL;
     detector->repeat = KNVR_DEFAULT_DETECTOR_REPEAT;
+    return true;
 }
 
 /* Lower case, digits, '-' and '_': the name becomes an environment

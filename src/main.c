@@ -38,6 +38,18 @@
 #include <sys/wait.h>
 #include <time.h>
 
+static bool decimal_argument(const char *text, int64_t min, int64_t max,
+                             int64_t *out)
+{
+    char *end;
+    if (*text < '0' || *text > '9') return false;
+    errno = 0;
+    long long value = strtoll(text, &end, 10);
+    if (errno == ERANGE || *end != '\0' || value < min || value > max) return false;
+    *out = value;
+    return true;
+}
+
 static int usage(FILE *stream)
 {
     (void)fprintf(
@@ -832,7 +844,9 @@ static int command_watch(knvr_config *config, int argc, char **argv)
     options.seconds = 10;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            options.seconds = atoi(argv[++i]);
+            int64_t duration;
+            if (!decimal_argument(argv[++i], 1, 86400, &duration)) return usage(stderr);
+            options.seconds = (int)duration;
         } else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc) {
             options.render = argv[++i];
         } else {
@@ -862,7 +876,9 @@ static int command_run(knvr_config *config, int argc, char **argv)
     knvr_run_options_init(&options);
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            options.seconds = atoi(argv[++i]);
+            int64_t duration;
+            if (!decimal_argument(argv[++i], 0, 86400, &duration)) return usage(stderr);
+            options.seconds = (int)duration;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             options.verbose = true;
         } else if (strcmp(argv[i], "--no-publish") == 0) {
@@ -1868,7 +1884,7 @@ static int command_snapshots(int argc, char **argv)
         if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
             limit = (size_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--event") == 0 && i + 1 < argc) {
-            event = strtoll(argv[++i], NULL, 10);
+            if (!decimal_argument(argv[++i], 1, INT64_MAX, &event)) return usage(stderr);
             one = true;
         } else {
             camera = argv[i];
@@ -1991,7 +2007,10 @@ static int command_detector(knvr_config *config, int argc, char **argv)
         bool ok;
 
         if (adding) {
-            knvr_detector_init(&detector, argv[1], argv[2]);
+            if (!knvr_detector_init(&detector, argv[1], argv[2])) {
+                (void)fprintf(stderr, "kilix-nvr: camera or detector name too long\n");
+                return 2;
+            }
         } else if (!knvr_config_detector_get(config, argv[1], argv[2],
                                              &detector)) {
             (void)fprintf(stderr,

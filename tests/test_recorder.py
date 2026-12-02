@@ -340,6 +340,24 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.command("clip", "1")
         self.assertIn("no footage covering event 1", failure.exception.stderr)
 
+    def test_attachment_and_numeric_arguments_are_not_truncated(self):
+        camera = "a" * 63
+        self.command("add", camera)
+        for args in (("detector", "add", camera + "x", "model"),
+                     ("detector", "add", "cam1", "x"*32),
+                     ("watch", "cam1", "--seconds", "1junk"),
+                     ("run", "cam1", "--seconds", "1junk"),
+                     ("watch", "cam1", "--seconds", "9"*30),
+                     ("run", "absent", "--seconds", "9"*30),
+                     ("snapshot", "1junk"), ("snapshot", "0"),
+                     ("snapshot", "9"*30)):
+            with self.subTest(args=args):
+                result = subprocess.run([BINARY, *args], env=self.env,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse((self.nvr / "state/events.db").exists())
+        self.assertEqual(self.command("detector", "list", "--tsv").stdout, "")
+
 
 if __name__ == "__main__":
     unittest.main()
