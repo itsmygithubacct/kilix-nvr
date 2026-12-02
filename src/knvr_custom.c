@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <dirent.h>
 #include <limits.h>
+#include <math.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <errno.h>
@@ -818,42 +819,54 @@ static size_t sweep_regions(const sweep_geometry *geometry, kod_rect *out,
 }
 
 static pid_t spawn_decoder(const char *path, int interval, int64_t skip_seconds,
-                           const sweep_geometry *geometry, int *read_end)
+                           const sweep_geometry *geometry, int *read_end, FILE **stamps)
 {
-    int fds[2];
-    char filter[200], offset[32];
+    int fds[2], metadata[2];
+    char filter[512], scale[160], offset[32];
     snprintf(offset, sizeof(offset), "%lld", (long long)skip_seconds);
     pid_t child;
 
     if (geometry->letterbox) {
-        (void)snprintf(filter, sizeof(filter),
-                       "fps=1/%d,scale=%d:%d:force_original_aspect_ratio="
-                       "decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2",
-                       interval, geometry->width, geometry->height,
-                       geometry->width, geometry->height);
+        snprintf(scale, sizeof(scale), "scale=%d:%d:force_original_aspect_ratio="
+                 "decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2", geometry->width,
+                 geometry->height, geometry->width, geometry->height);
     } else {
-        (void)snprintf(filter, sizeof(filter), "fps=1/%d,scale=%d:%d",
-                       interval, geometry->width, geometry->height);
+        snprintf(scale, sizeof(scale), "scale=%d:%d", geometry->width, geometry->height);
     }
-    if (pipe(fds) != 0) {
+    if (pipe(metadata) != 0) { return -1; }
+    *stamps = fdopen(metadata[0], "r");
+    if (!*stamps || pipe(fds) != 0) {
+        if (*stamps) { fclose(*stamps); } else { close(metadata[0]); }
+        close(metadata[1]);
         return -1;
     }
+    /* Export the selected input PTS before scaling, in lockstep with each
+     * raw frame. A VFR gap can put the actual observation several slots late. */
+    snprintf(filter, sizeof(filter),
+             "select='isnan(prev_selected_t)+gt(floor(t/%d),floor(prev_selected_t/%d))',"
+             "metadata=mode=add:key=kilix_sample:value=1,"
+             "metadata=mode=print:key=kilix_sample:file=/dev/fd/%d:direct=1,%s",
+             interval, interval, metadata[1], scale);
     child = fork();
     if (child < 0) {
+        fclose(*stamps);
+        close(metadata[1]);
         (void)close(fds[0]);
         (void)close(fds[1]);
         return -1;
     }
     if (child == 0) {
+        close(metadata[0]);
         (void)dup2(fds[1], STDOUT_FILENO);
         (void)close(fds[0]);
         (void)close(fds[1]);
         (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
                      "-nostdin", "-ss", offset, "-i", path, "-an", "-vf", filter,
-                     "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
+                     "-fps_mode", "passthrough", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1",
                      (char *)NULL);
         _exit(127);
     }
+    close(metadata[1]);
     (void)close(fds[1]);
     *read_end = fds[0];
     return child;
@@ -882,7 +895,7 @@ static bool read_frame(int fd, uint8_t *frame, size_t size, bool *ended)
 typedef struct sweep_job {
     size_t policy;
     char file[64];
-    int64_t start, next, visited;
+    int64_t start, next, visited, phase;
 } sweep_job;
 
 typedef struct sweep_queue {
@@ -907,6 +920,8 @@ static bool collect_jobs(knvr_store *store, const char *root,
     snprintf(directory, sizeof(directory), "%s/%.*s", root, KNVR_NAME_MAX - 1, policy->camera);
     DIR *dir = opendir(directory);
     if (dir == NULL) { return errno == ENOENT; }
+    const size_t first = queue->count;
+    int64_t origin = INT64_MAX;
     bool ok = true;
     while ((entry = readdir(dir)) != NULL) {
         const size_t n = strlen(entry->d_name);
@@ -936,9 +951,17 @@ static bool collect_jobs(knvr_store *store, const char *root,
         }
         memcpy(job.file, entry->d_name, n + 1);
         job.start = segment_start(job.file, &info);
+        if (job.start < origin) { origin = job.start; }
         queue->jobs[queue->count++] = job;
     }
     closedir(dir);
+    if (ok && first < queue->count) {
+        ok = knvr_store_sweep_origin(store, policy->camera, policy->name, &origin);
+        for (size_t i = first; ok && i < queue->count; ++i) {
+            int64_t phase = (origin - queue->jobs[i].start) % policy->interval;
+            queue->jobs[i].phase = phase < 0 ? phase + policy->interval : phase;
+        }
+    }
     return ok;
 }
 
@@ -972,23 +995,37 @@ static enum sweep_state inspect_segment(int socket_fd, const char *path,
     uint8_t *frame = malloc(size);
     if (!frame || size == 0) { free(frame); return RETRY; }
     int fd = -1, status = 0;
-    pid_t child = spawn_decoder(path, interval, job->next * interval, &geometry, &fd);
+    FILE *stamps = NULL;
+    const int64_t offset = job->phase + job->next * interval;
+    pid_t child = spawn_decoder(path, interval, offset, &geometry, &fd, &stamps);
     if (child < 0) { free(frame); return RETRY; }
     bool ended = false, failed = false;
     reply->width = geometry.width;
     reply->height = geometry.height;
     reply->state = FRAME;
-    for (int64_t i = job->next; read_frame(fd, frame, size, &ended); ++i) {
+    char line[160];
+    while (fgets(line, sizeof(line), stamps)) {
+        double seconds = 0;
+        char *pts = strstr(line, "pts_time:");
+        if (!pts || sscanf(pts, "pts_time:%lf", &seconds) != 1 ||
+            !isfinite(seconds) || seconds < 0 || seconds > INT_MAX ||
+            !fgets(line, sizeof(line), stamps) || strcmp(line, "kilix_sample=1\n") ||
+            !read_frame(fd, frame, size, &ended)) {
+            failed = true;
+            break;
+        }
         if (!kod_detect_regions(detector, frame, geometry.width, geometry.height,
                                 regions, regions_count, reply->boxes, KOD_BOX_MAX,
                                 &reply->count)) {
             failed = true;
             break;
         }
-        reply->index = i;
-        reply->at = job->start + i * interval;
+        reply->index = job->next + (int64_t)seconds / interval;
+        reply->at = job->start + offset + (int64_t)seconds;
         reply_to_parent(socket_fd, reply);
     }
+    ended = feof(stamps) && !failed;
+    fclose(stamps);
     free(frame);
     close(fd);
     if (failed) { kill(child, SIGTERM); }

@@ -409,6 +409,9 @@ bool knvr_store_add_sweep_frame(knvr_store *store, const char *camera,
                                 int64_t next, const knvr_finding *findings,
                                 size_t count, int repeat, size_t *stored);
 
+bool knvr_store_sweep_origin(knvr_store *store, const char *camera,
+                             const char *detector, int64_t *origin);
+
 /* A negative next frame denotes a completed segment. */
 bool knvr_store_sweep_cursor(knvr_store *store, const char *camera,
                              const char *detector, const char *segment,

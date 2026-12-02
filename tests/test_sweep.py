@@ -1,6 +1,7 @@
 """Archive sweep CLI regression checks, with private state and local fixtures."""
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -35,6 +36,20 @@ class SweepTests(unittest.TestCase):
                               check=check, capture_output=True, text=True, timeout=20)
 
     def tool(self, name, body):
+        if name == "ffmpeg":
+            body = """import os,re,sys
+match = re.search(r"file=/dev/fd/(\\d+)",sys.argv[sys.argv.index("-vf")+1])
+stamp = os.fdopen(int(match[1]),"w") if match else None
+sample = 0
+def write_frame(data):
+    global sample
+    if stamp:
+        stamp.write(f"frame:{sample} pts:{sample} pts_time:{sample}\\nkilix_sample=1\\n")
+        stamp.flush()
+    sample += 1
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+""" + body.replace("sys.stdout.buffer.write(", "write_frame(")
         path = self.bin / name
         path.write_text("#!/usr/bin/env python3\n" + body + "\n")
         path.chmod(0o755)
@@ -56,6 +71,25 @@ class SweepTests(unittest.TestCase):
         self.assertIn("1 finding", self.cli("sweep").stdout)
         self.assertIn("0 frames", self.cli("sweep").stdout)
         self.assertEqual(self.db.execute("SELECT count(*) FROM finding").fetchone()[0], 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg")
+    def test_observations_use_source_pts(self):
+        (self.bin / "ffmpeg").unlink()
+        (self.bin / "ffprobe").unlink()
+        clip = self.segment("2026-01-01_00.00.00.mkv")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=s=32x32:r=1:d=5", "-vf", "select='eq(n,0)+eq(n,1)+eq(n,4)'",
+                        "-fps_mode", "vfr", "-c:v", "ffv1", clip], check=True)
+        os.utime(clip, (time.time()-180,)*2)
+        self.cli("detector","set","cam1","fake","interval=300")
+        self.assertIn("1 frame", self.cli("sweep").stdout)
+        self.db.execute("DELETE FROM swept")
+        self.db.execute("DELETE FROM finding")
+        self.db.commit()
+        self.cli("detector","set","cam1","fake","interval=2")
+        self.cli("sweep")
+        times = [at for at, in self.db.execute("SELECT at FROM finding ORDER BY at")]
+        self.assertEqual([t - times[0] for t in times], [0, 4])
 
     def test_large_archive(self):
         for i in range(4097):

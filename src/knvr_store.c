@@ -205,6 +205,9 @@ static bool migrate_media(sqlite3 *db)
 static bool migrate(sqlite3 *db)
 {
     return migrate_media(db) &&
+           sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS sweep_clock (camera TEXT, "
+                        "detector TEXT, origin INTEGER NOT NULL, PRIMARY KEY(camera,detector))",
+                        NULL, NULL, NULL) == SQLITE_OK &&
            knvr_sqlite_add_column(db, "swept", "next_frame",
                                  "INTEGER NOT NULL DEFAULT -1") &&
            knvr_sqlite_add_column(db, "swept", "visited",
@@ -1779,4 +1782,27 @@ bool knvr_store_add_sweep_frame(knvr_store *store, const char *camera,
     }
     (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
     return false;
+}
+
+bool knvr_store_sweep_origin(knvr_store *store, const char *camera,
+                             const char *detector, int64_t *origin)
+{
+    if (!store || !camera || !detector || !origin) { return false; }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, "INSERT OR IGNORE INTO sweep_clock VALUES (?1,?2,?3)",
+                           -1, &stmt, NULL) != SQLITE_OK) { return false; }
+    sqlite3_bind_text(stmt, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, detector, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, *origin);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE ||
+        sqlite3_prepare_v2(store->db, "SELECT origin FROM sweep_clock WHERE camera=?1 AND detector=?2",
+                           -1, &stmt, NULL) != SQLITE_OK) { return false; }
+    sqlite3_bind_text(stmt, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, detector, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) { *origin = sqlite3_column_int64(stmt, 0); }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW;
 }
