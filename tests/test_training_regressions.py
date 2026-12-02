@@ -193,6 +193,7 @@ class Regression(unittest.TestCase):
                        input=b"".join(bytes([n]) * 1024 for n in range(50)), check=True)
         subprocess.run([exe, "events"], check=True, capture_output=True)
         with sqlite3.connect(nvr / "state/events.db") as db:
+            self.addCleanup(db.close)
             db.execute("INSERT INTO event(id,camera,started,ended) VALUES (1,'cam1',?,?)",
                        (start+30, start+35))
             for i, mode in [(1, "motion"), (2, "motion"), (3, "manual")]:
@@ -486,6 +487,37 @@ class Regression(unittest.TestCase):
         for callback in callbacks:
             callback()
         self.assertEqual(str(app.error.call_args.args[0]), "fixture unavailable")
+
+    def test_image_and_idle_job_reads_are_bounded(self):
+        p = self.project()
+        for i in range(64):
+            p.add_frame(picture(i))
+        rows = []
+        def count(cursor, row):
+            rows.append(row)
+            return row
+        p.db.row_factory = count
+        self.assertEqual(p.image(32)["id"], 32)
+        self.assertEqual(len(rows), 1)
+        for i in range(120):
+            folder = p.root / "jobs" / f"job-{i:03}"
+            folder.mkdir()
+            (folder / "status.json").write_text(json.dumps(dict(
+                id=folder.name, kind="evaluate", model="m001", state="done", progress=1)))
+        app = train_ui.App.__new__(train_ui.App)
+        app.project, app.jobs_tree, app.refresh_models = p, Mock(), Mock()
+        app.jobs_tree.selection.return_value = app.jobs_tree.get_children.return_value = ()
+        reads = []
+        original = Path.read_text
+        def read(path):
+            reads.append(path)
+            return original(path)
+        with patch.object(Path, "read_text", read):
+            app.refresh_jobs()
+            self.assertLessEqual(len(reads), 50)
+            reads.clear()
+            app.refresh_jobs()
+            self.assertFalse(reads)
 
 if __name__ == "__main__":
     unittest.main()

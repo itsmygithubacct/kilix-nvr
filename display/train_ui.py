@@ -830,7 +830,8 @@ class App:
         tree = self.jobs_tree
         selected = tree.selection()
         tree.delete(*tree.get_children())
-        for status in self.project.job_history()[:50]:
+        recent = self.project.job_history(limit=50)
+        for status in recent:
             live = self.project.jobs.get(status["id"])
             if status["state"] == "running" and not live:
                 status["state"] = "stopped"   # from a GUI that has since closed
@@ -840,7 +841,7 @@ class App:
         for iid in selected:
             if tree.exists(iid):
                 tree.selection_add(iid)
-        finished = {s["id"] for s in self.project.job_history() if s["state"] == "done"}
+        finished = {s["id"] for s in recent if s["state"] == "done"}
         if finished - getattr(self, "seen_done", set()):
             self.seen_done = finished
             self.refresh_models()

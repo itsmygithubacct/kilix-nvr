@@ -46,6 +46,8 @@ HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
 CLASS = re.compile(r"[^\s,]{1,40}")
 VALIDATION_SHARE = 0.2
+IMAGE_FIELDS = ("id", "file", "width", "height", "camera", "captured", "source", "hint",
+                "negative", "done")
 JOB_KINDS = ("train", "evaluate", "export", "review")
 # What kilix-coral-export adds to a model that the recorder needs.
 CORAL_FILES = ("model_edgetpu.tflite", "coral.json")
@@ -267,6 +269,9 @@ class Project:
             self.db.executemany("INSERT OR IGNORE INTO class(name) VALUES (?)",
                                 ((label,) for label in classes))
         self.jobs = {}
+        self._job_index_time = None
+        self._job_dirs = []
+        self._finished_status = {}
 
     def close(self):
         self.db.close()
@@ -360,19 +365,19 @@ class Project:
             where.append("negative=1")
         elif state == "review":
             where.append("EXISTS (SELECT 1 FROM proposal p WHERE p.image=image.id AND p.state='pending')")
-        query = "SELECT id, file, width, height, camera, captured, source, hint, negative, done FROM image"
+        query = "SELECT " + ", ".join(IMAGE_FIELDS) + " FROM image"
         if where:
             query += " WHERE " + " AND ".join(where)
-        keys = ("id", "file", "width", "height", "camera", "captured", "source", "hint",
-                "negative", "done")
         with self.lock:
-            return [dict(zip(keys, r)) for r in self.db.execute(query + " ORDER BY captured, id", args)]
+            return [dict(zip(IMAGE_FIELDS, r)) for r in self.db.execute(query + " ORDER BY captured, id", args)]
 
     def image(self, image_id):
-        rows = [r for r in self.images() if r["id"] == image_id]
-        if not rows:
+        with self.lock:
+            row = self.db.execute("SELECT " + ", ".join(IMAGE_FIELDS) + " FROM image WHERE id=?",
+                                  (image_id,)).fetchone()
+        if row is None:
             raise Problem("That frame is gone.")
-        return rows[0]
+        return dict(zip(IMAGE_FIELDS, row))
 
     def image_path(self, image_id):
         return self.root / "images" / self.image(image_id)["file"]
@@ -1027,13 +1032,27 @@ class Project:
         job.start()
         return job
 
-    def job_history(self):
+    def job_history(self, limit=None):
+        folder = self.root / "jobs"
+        stamp = folder.stat().st_mtime_ns
+        if self._job_index_time != stamp:
+            self._job_dirs = sorted((d for d in folder.iterdir() if d.is_dir()), reverse=True)
+            self._job_index_time = stamp
+            self._finished_status = {d: self._finished_status[d] for d in self._job_dirs
+                                     if d in self._finished_status}
         rows = []
-        for path in sorted((self.root / "jobs").glob("*/status.json"), reverse=True):
-            try:
-                rows.append(json.loads(path.read_text()))
-            except ValueError:
-                continue
+        for directory in self._job_dirs:
+            if limit is not None and len(rows) >= limit:
+                break
+            status = self._finished_status.get(directory)
+            if status is None:
+                try:
+                    status = json.loads((directory / "status.json").read_text())
+                except (FileNotFoundError, ValueError):
+                    continue
+                if status["state"] in ("done", "failed", "cancelled"):
+                    self._finished_status[directory] = status
+            rows.append(status.copy())
         return rows
 
     # ------------------------------------------------------------- install
