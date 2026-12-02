@@ -283,12 +283,28 @@ static bool test_drawing_clips(void)
     return true;
 }
 
+static bool test_approach_preserves_identity(void)
+{
+    knvr_tracker *tracker = NULL;
+    const knvr_detection_box small = box(0, 80, 85, 20, 20, 0.9f);
+    const knvr_detection_box large = box(0, 75, 65, 60, 60, 0.9f);
+    CHECK(make(&tracker, 2));
+    CHECK(knvr_tracker_update(tracker, &small, 1, 1000));
+    int64_t id = knvr_tracker_assigned(tracker, 0);
+    CHECK(knvr_tracker_update(tracker, &large, 1, 2000));
+    CHECK(knvr_tracker_assigned(tracker, 0) == id);
+    CHECK(knvr_tracker_at(tracker, 0)->confirmed);
+    knvr_tracker_free(tracker);
+    return true;
+}
+
 int main(void)
 {
     const struct {
         const char *name;
         bool (*function)(void);
     } tests[] = {
+        {"approach preserves identity", test_approach_preserves_identity},
         {"one object keeps its id", test_one_object_keeps_its_id},
         {"two objects stay apart", test_two_objects_stay_apart},
         {"class is not crossed", test_class_is_not_crossed},
