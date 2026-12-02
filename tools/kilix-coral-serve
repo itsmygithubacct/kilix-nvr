@@ -187,6 +187,8 @@ class Server:
         self.lock = threading.Lock()  # one invoke at a time: one device
         self.models = {}               # path -> (handle, interpreter, inputs, outputs)
         self.by_handle = {}
+        self.references = {}           # handle -> connections holding the generation
+        self.next_handle = 1
         self.clients = 0
         self.last_seen = time.monotonic()
         self.delegate = None
@@ -206,15 +208,20 @@ class Server:
             raise Unavailable(self.device_error)
         return self.delegate
 
-    def open(self, path):
+    def open(self, path, held):
         path = str(Path(path).resolve())
         with self.lock:
-            stamp = os.stat(path).st_mtime_ns
-            known = self.models.get(path)
-            if known and known[4] == stamp:
-                return known
-            from tflite_runtime.interpreter import Interpreter
-            interpreter = Interpreter(model_path=path, experimental_delegates=[self.device()])
+            with open(path, "rb") as model:
+                info = os.fstat(model.fileno())
+                stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+                known = self.models.get(path)
+                if known and known[4] == stamp:
+                    if known[0] not in held:
+                        held.add(known[0])
+                        self.references[known[0]] += 1
+                    return known
+                from tflite_runtime.interpreter import Interpreter
+                interpreter = Interpreter(model_content=model.read(), experimental_delegates=[self.device()])
             interpreter.allocate_tensors()
 
             def describe(d):
@@ -225,10 +232,13 @@ class Server:
 
             inputs = [describe(d) for d in interpreter.get_input_details()]
             outputs = [describe(d) for d in interpreter.get_output_details()]
-            handle = known[0] if known else len(self.by_handle) + 1
+            handle = self.next_handle
+            self.next_handle += 1
             entry = (handle, interpreter, inputs, outputs, stamp)
             self.models[path] = entry
             self.by_handle[handle] = entry
+            self.references[handle] = 1
+            held.add(handle)
             self.log(f"loaded {path} as {handle}")
             return entry
 
@@ -248,6 +258,7 @@ class Server:
             return [interpreter.get_tensor(o["index"]).tobytes() for o in outputs]
 
     def serve_client(self, conn):
+        held = set()
         with self.lock:
             self.clients += 1
         try:
@@ -258,21 +269,27 @@ class Server:
                 header = json.loads(message)
                 try:
                     if header.get("op") == "open":
-                        handle, _, inputs, outputs, _ = self.open(header["model"])
+                        handle, _, inputs, outputs, _ = self.open(header["model"], held)
                         send(conn, json.dumps({"handle": handle, "inputs": inputs,
                                                "outputs": outputs}).encode())
                     elif header.get("op") == "invoke":
                         data = receive(conn)
                         if data is None:
                             return
-                        outputs = self.invoke(int(header["handle"]), data)
+                        handle = int(header["handle"])
+                        if handle not in held:
+                            raise Unavailable("handle not open on this connection")
+                        outputs = self.invoke(handle, data)
                         send(conn, json.dumps({"ok": True, "count": len(outputs)}).encode())
                         for blob in outputs:
                             send(conn, blob)
                     elif header.get("op") == "status":
+                        with self.lock:
+                            models = sorted(self.models)
+                            clients = self.clients
                         send(conn, json.dumps({
                             "device": "open" if self.delegate else (self.device_error or "not opened"),
-                            "models": sorted(self.models), "clients": self.clients}).encode())
+                            "models": models, "clients": clients}).encode())
                     else:
                         send(conn, json.dumps({"error": "unknown op"}).encode())
                 except (Unavailable, OSError, ValueError, KeyError, RuntimeError) as exc:
@@ -282,6 +299,13 @@ class Server:
         finally:
             conn.close()
             with self.lock:
+                for handle in held:
+                    self.references[handle] -= 1
+                    if not self.references[handle]:
+                        del self.by_handle[handle]
+                        del self.references[handle]
+                self.models = {path: entry for path, entry in self.models.items()
+                               if entry[0] in self.by_handle}
                 self.clients -= 1
                 self.last_seen = time.monotonic()
 

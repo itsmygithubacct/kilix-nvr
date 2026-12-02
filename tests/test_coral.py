@@ -44,9 +44,9 @@ def yolox():
 FAKE_TFLITE = """
 import numpy as np, os
 class Interpreter:
-    def __init__(self, model_path, experimental_delegates=None, num_threads=None):
-        self.data = open(model_path, "rb").read()
-        if self.data != b"model":
+    def __init__(self, model_content, experimental_delegates=None, num_threads=None):
+        self.data = model_content
+        if self.data not in (b"model", b"model2"):
             raise ValueError("not a model")
         self.value = None
     def allocate_tensors(self):
@@ -62,7 +62,7 @@ class Interpreter:
     def invoke(self):
         pass
     def get_tensor(self, index):
-        return self.value + index
+        return self.value + index + (10 if self.data == b"model2" else 0)
 def load_delegate(path, options):
     if os.environ.get("FAKE_NO_TPU"):
         raise ValueError("Failed to load delegate from libedgetpu.so.1")
@@ -228,6 +228,36 @@ class SharedTpuTests(unittest.TestCase):
         self.assertEqual(stat_mode(self.tmp / "run" / "sock"), 0o600)
         first.close()
         second.close()
+
+    def test_model_generations_are_pinned_to_open_clients(self):
+        path = self.tmp / "model.tflite"
+        first = self.serve.Client()
+        second = self.serve.Client()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        old = first.open(path)["handle"]
+        replacement = path.with_suffix(".new")
+        replacement.write_bytes(b"model2")
+        replacement.replace(path)
+        new = second.open(path)["handle"]
+        self.assertNotEqual(old, new)
+        self.assertEqual(first.invoke(old, bytes(12))[0], bytes([1])*12)
+        self.assertEqual(second.invoke(new, bytes(12))[0], bytes([11])*12)
+        first.close()
+        for index in range(4):
+            other = self.tmp / f"other{index}.tflite"
+            other.write_bytes(b"model")
+            transient = self.serve.Client()
+            transient.open(other)
+            transient.close()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            status, _ = second.call({"op":"status"})
+            if status["clients"] == 1:
+                break
+            time.sleep(.01)
+        self.assertEqual(status["models"], [str(path)])
+        self.assertEqual(second.invoke(new, bytes(12))[0], bytes([11])*12)
 
     def test_wrong_input_size_is_an_error_not_a_crash(self):
         client = self.serve.Client()
