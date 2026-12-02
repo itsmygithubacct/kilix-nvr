@@ -1042,10 +1042,10 @@ bool knvr_store_prune_size(
 {
     sqlite3_stmt *statement = NULL;
     uint64_t total = 0u;
+    knvr_prune_result local;
 
-    if (result != NULL) {
-        (void)memset(result, 0, sizeof(*result));
-    }
+    if (result == NULL) result = &local;
+    (void)memset(result, 0, sizeof(*result));
     if (store == NULL) {
         return false;
     }
@@ -1080,11 +1080,11 @@ bool knvr_store_prune_size(
         oldest = sqlite3_column_int64(statement, 0);
         sqlite3_finalize(statement);
 
-        before = result != NULL ? result->bytes_freed : 0u;
+        before = result->bytes_freed;
         if (!remove_event(store, oldest, dry_run, result)) {
             return false;
         }
-        if (result != NULL) {
+        {
             const uint64_t freed = result->bytes_freed - before;
 
             total = freed >= total ? 0u : total - freed;
@@ -1092,7 +1092,7 @@ bool knvr_store_prune_size(
         if (dry_run) {
             /* A dry run cannot shrink anything, so without this it would
              * walk the whole store reporting every event as doomed. */
-            if (result == NULL || result->bytes_freed == before) {
+            if (result->bytes_freed == before) {
                 break;
             }
         }

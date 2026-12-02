@@ -284,7 +284,7 @@ test_age_retention_deletes_the_files(void)
 /* The backstop stops the moment it is under the cap: everything removed
  * past that point is footage nobody asked to lose. */
 static bool
-test_size_cap_stops_at_the_limit(void)
+check_size_cap(bool report)
 {
     knvr_store *store = NULL;
     knvr_prune_result result;
@@ -305,9 +305,11 @@ test_size_cap_stops_at_the_limit(void)
     }
 
     /* 5000 bytes stored, capped at 2500: three must go, not five. */
-    CHECK(knvr_store_prune_size(store, 2500u, false, &result));
-    CHECK(result.events_removed == 3u);
-    CHECK(result.bytes_freed == 3000u);
+    CHECK(knvr_store_prune_size(store, 2500u, false, report ? &result : NULL));
+    if (report) {
+        CHECK(result.events_removed == 3u);
+        CHECK(result.bytes_freed == 3000u);
+    }
 
     CHECK(knvr_store_events(store, NULL, events, 16u, &count));
     CHECK(count == 2u);
@@ -601,6 +603,11 @@ typedef struct test_case {
     const char *name;
     test_function function;
 } test_case;
+
+static bool test_size_cap_stops_at_the_limit(void)
+{
+    return check_size_cap(true) && check_size_cap(false);
+}
 
 int
 main(void)
