@@ -179,9 +179,27 @@ static const char SCHEMA[] =
  * every addition has to be applied to what is there rather than assumed
  * from the CREATE above.
  */
+static bool migrate_media(sqlite3 *db)
+{
+    sqlite3_stmt *index = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE "
+                                "type='index' AND name='media_identity'", -1,
+                           &index, NULL) != SQLITE_OK) return false;
+    int rc = sqlite3_step(index);
+    sqlite3_finalize(index);
+    if (rc == SQLITE_ROW) return true;
+    if (rc != SQLITE_DONE) return false;
+    return sqlite3_exec(db,
+        "BEGIN IMMEDIATE;"
+        "DELETE FROM media WHERE rowid NOT IN "
+        "(SELECT MAX(rowid) FROM media GROUP BY event,kind,path);"
+        "CREATE UNIQUE INDEX IF NOT EXISTS media_identity ON media(event,kind,path);"
+        "COMMIT;", NULL, NULL, NULL) == SQLITE_OK;
+}
+
 static bool migrate(sqlite3 *db)
 {
-    return knvr_sqlite_add_column(db, "detection", "track",
+    return migrate_media(db) && knvr_sqlite_add_column(db, "detection", "track",
                                   "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "detection", "zone",
                                   "TEXT NOT NULL DEFAULT ''") &&
@@ -455,7 +473,8 @@ bool knvr_store_add_media(
     if (sqlite3_prepare_v2(
             store->db,
             "INSERT INTO media (event, kind, path, bytes) "
-            "VALUES (?1, ?2, ?3, ?4);",
+            "VALUES (?1, ?2, ?3, ?4) ON CONFLICT(event,kind,path) "
+            "DO UPDATE SET bytes=excluded.bytes;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot record media");
     }

@@ -89,5 +89,23 @@ class Retention(unittest.TestCase):
         self.assertGreater(frames[0], frames[2])
         self.assertGreater(frames[-1], frames[-3])
 
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_recut_accounting(self):
+        self.segment(self.now)
+        event = self.event(self.now + 2, self.now + 8)
+        path = Path(self.run_cli("clip", event).stdout.strip())
+        self.run_cli("clip", event)
+        def accounting():
+            return self.db.execute("SELECT count(*), sum(bytes) FROM media").fetchone()
+        self.assertEqual(accounting(), (1, path.stat().st_size))
+        with self.db:
+            self.db.execute("DROP INDEX IF EXISTS media_identity")
+            self.db.execute("INSERT INTO media SELECT * FROM media")
+        old = self.media(self.event(self.now - 2, self.now), 1024**2 - path.stat().st_size)
+        self.run_cli("prune", "--cap-mb", 1)
+        self.assertTrue(old.exists())
+        self.assertEqual(accounting(), (2, 1024**2))
+
 if __name__ == "__main__":
     unittest.main()
