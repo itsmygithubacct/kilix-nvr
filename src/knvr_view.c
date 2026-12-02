@@ -464,8 +464,27 @@ static bool feed_step(feed *at, knvr_store *store)
             }
         }
     }
+    if (at->attached != NULL) {
+        if (at->second == 0) {
+            at->second = now;
+        } else if (now != at->second) {
+            knvr_pulse pulse;
+
+            (void)memset(&pulse, 0, sizeof(pulse));
+            if (knvr_store_pulse_series(store, at->name, at->second, now,
+                                        &pulse, 1u)) {
+                knvr_ring_push(&at->motion_ring, pulse.motion);
+                knvr_ring_push(&at->sound_ring, pulse.audio);
+            } else {
+                knvr_ring_push(&at->motion_ring, 0.0f);
+                knvr_ring_push(&at->sound_ring, 0.0f);
+            }
+            at->second = now;
+            read_recent_boxes(at, store, now);
+        }
+    }
     if (pixels == NULL) {
-        if (at->second != 0 && now != at->second) {
+        if (at->attached == NULL && at->second != 0 && now != at->second) {
             (void)knvr_store_pulse(store, at->name, at->second,
                                    at->motion_peak, at->sound_peak);
             knvr_ring_push(&at->motion_ring, at->motion_peak);
@@ -489,23 +508,7 @@ static bool feed_step(feed *at, knvr_store *store)
          * against a local sqlite is nothing; a second motion detector,
          * classifier and object detector per camera is not.
          */
-        if (at->second == 0) {
-            at->second = now;
-        } else if (now != at->second) {
-            knvr_pulse pulse;
-
-            (void)memset(&pulse, 0, sizeof(pulse));
-            if (knvr_store_pulse_series(store, at->name, at->second, now,
-                                        &pulse, 1u)) {
-                knvr_ring_push(&at->motion_ring, pulse.motion);
-                knvr_ring_push(&at->sound_ring, pulse.audio);
-            } else {
-                knvr_ring_push(&at->motion_ring, 0.0f);
-                knvr_ring_push(&at->sound_ring, 0.0f);
-            }
-            at->second = now;
-            read_recent_boxes(at, store, now);
-        }
+        kod_draw_boxes(at->frame, DECODE_W, DECODE_H, at->boxes, at->box_count);
         return true;
     }
     moved_count = kmd_detect(at->motion, pixels, motion,

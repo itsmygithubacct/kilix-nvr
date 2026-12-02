@@ -53,6 +53,36 @@ static void check_file_end(knvr_store *store)
 }
 
 
+static void check_attached_history(knvr_store *store)
+{
+    feed at = {0};
+    strcpy(at.name, "cam1");
+    at.showing_boxes = true;
+    assert(knvr_ring_init(&at.motion_ring, HISTORY));
+    assert(krtsp_frame_init(&at.attached, DECODE_W, DECODE_H));
+    size_t size = krtsp_frame_size(at.attached);
+    at.frame = malloc(size);
+    assert(at.frame);
+    memset(krtsp_frame_back(at.attached), 0, size);
+    krtsp_frame_publish(at.attached, NULL);
+    assert(feed_step(&at, store));
+    at.second = time(NULL) - 1;
+    assert(knvr_store_pulse(store, at.name, at.second, .75f, 0));
+    knvr_detection box = {.at = at.second, .x = 40, .y = 40,
+                          .w = 80, .h = 80, .score = .9};
+    strcpy(box.label, "person");
+    assert(knvr_store_event_open(store, at.name, KNVR_TRIGGER_MOTION, box.at, &box.event));
+    assert(knvr_store_add_detection(store, &box));
+    (void)feed_step(&at, store);
+    assert(at.motion_ring.values[0] == .75f);
+    memset(krtsp_frame_back(at.attached), 0, size);
+    krtsp_frame_publish(at.attached, NULL);
+    assert(feed_step(&at, store));
+    const uint8_t *border = at.frame + 4 * (40 * DECODE_W + 40);
+    assert(border[0] || border[1] || border[2]);
+    feed_stop(&at);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -86,6 +116,7 @@ int main(void)
     replay_stop(&state.back);
     check_replacement(state.store);
     check_file_end(state.store);
+    check_attached_history(state.store);
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");
