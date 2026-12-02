@@ -14,6 +14,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,7 +64,7 @@ static bool segment_started(const char *name, time_t *out)
     return *out != (time_t)-1;
 }
 
-bool knvr_clip_segment_covering(const char *camera, int64_t at, char *out,
+static bool segment_preceding(const char *camera, int64_t at, char *out,
                                 size_t size)
 {
     char directory[KNVR_PATH_MAX];
@@ -118,6 +119,53 @@ bool knvr_clip_segment_covering(const char *camera, int64_t at, char *out,
     return found;
 }
 
+/* Determine the end of the video stream itself. A container can have
+ * trailing audio and can lack a duration in its header. */
+static double video_seconds(const char *path)
+{
+    int pipefd[2];
+    if (pipe(pipefd) < 0) return 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(1);
+        close(pipefd[1]);
+        execlp("ffprobe", "ffprobe", "-v", "error", "-select_streams", "v:0",
+               "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0",
+               path, (char *)NULL);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    FILE *output = fdopen(pipefd[0], "r");
+    double end = 0;
+    if (output) {
+        char line[160];
+        while (fgets(line, sizeof(line), output)) {
+            double pts, length = 0;
+            if (sscanf(line, "%lf,%lf", &pts, &length) >= 1 &&
+                isfinite(pts) && isfinite(length) && pts + length > end)
+                end = pts + length;
+        }
+        fclose(output);
+    } else {
+        close(pipefd[0]);
+    }
+    int status;
+    if (pid <= 0) return 0;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return 0;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? end : 0;
+}
+
+bool knvr_clip_segment_covering(const char *camera, int64_t at, char *out, size_t size)
+{
+    if (!segment_preceding(camera, at, out, size)) return false;
+    const char *name = strrchr(out, '/');
+    time_t start;
+    return name && segment_started(name + 1, &start) &&
+           (double)(at - start) < video_seconds(out);
+}
+
 bool knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
 {
     char segments[KNVR_PATH_MAX];
@@ -168,9 +216,9 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
     char clips[KNVR_PATH_MAX];
 
     if (event == NULL ||
-        (!knvr_clip_segment_covering(event->camera, event->started - PREROLL_SECONDS,
+        (!segment_preceding(event->camera, event->started - PREROLL_SECONDS,
                                      segment, segment_size) &&
-         !knvr_clip_segment_covering(event->camera, event->started, segment,
+         !segment_preceding(event->camera, event->started, segment,
                                      segment_size))) {
         return false;
     }
@@ -192,7 +240,7 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
 
 /* The concat demuxer resolves each source explicitly, including the first
  * segment's keyframe-aligned seek. Its manifest is private to the encoder. */
-static bool clip_manifest(FILE *list, const char *first, long offset, int64_t end)
+static bool clip_manifest(FILE *list, const char *first, long offset, int64_t trigger, int64_t end)
 {
     char directory[KNVR_PATH_MAX];
     const char *slash = strrchr(first, '/');
@@ -203,7 +251,8 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t en
     struct dirent **entries = NULL;
     int count = scandir(directory, &entries, NULL, alphasort);
     if (count < 0) return false;
-    bool started = false;
+    bool started = false, gap = false, wrote = false;
+    double covered = 0;
     for (int i = 0; i < count; i++) {
         const char *name = entries[i]->d_name;
         time_t at;
@@ -212,7 +261,14 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t en
             !strchr(name, '\n') && !strchr(name, '\r')) {
             char path[KNVR_PATH_MAX];
             int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
-            if (n >= 0 && (size_t)n < sizeof(path)) {
+            double stop = (n >= 0 && (size_t)n < sizeof(path))
+                              ? (double)at + video_seconds(path) : (double)at;
+            bool first_file = strcmp(name, slash + 1) == 0;
+            long seek = first_file ? offset : 0;
+            if (stop > (double)at + (double)seek) {
+                if ((double)at > covered && (double)at > (double)trigger) gap = true;
+                if (stop > covered) covered = stop;
+                wrote = true;
                 fputs("file 'file:", list);
                 for (const char *c = path; *c; c++) {
                     if (*c == '\'') fputs("'\\''", list);
@@ -221,12 +277,14 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t en
                 fputs("'\n", list);
                 if (strcmp(name, slash + 1) == 0 && offset > 0)
                     fprintf(list, "inpoint %ld\n", offset);
+                if (stop > (double)end)
+                    fprintf(list, "outpoint %lld\n", (long long)(end - at));
             }
         }
         free(entries[i]);
     }
     free(entries);
-    return started && !ferror(list) && fseek(list, 0, SEEK_SET) == 0;
+    return wrote && !gap && covered >= (double)end && !ferror(list) && fseek(list, 0, SEEK_SET) == 0;
 }
 
 pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
@@ -261,7 +319,7 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
             FILE *list = tmpfile();
             int64_t end = event->ended > event->started ? event->ended :
                           event->started + PREROLL_SECONDS;
-            if (list == NULL || !clip_manifest(list, segment, offset, end) ||
+            if (list == NULL || !clip_manifest(list, segment, offset, event->started, end) ||
                 dup2(fileno(list), STDIN_FILENO) < 0) _exit(1);
             (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
                          "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",

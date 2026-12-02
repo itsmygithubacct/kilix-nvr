@@ -263,5 +263,17 @@ class Retention(unittest.TestCase):
         self.assertTrue(output.stat().st_size)
         self.assertEqual(count, 1)
 
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "needs ffprobe")
+    def test_gap(self):
+        self.segment(self.now, seconds=5)
+        self.segment(self.now + 20, seconds=5)
+        for start, end in ((10, 15), (3, 22), (60, 65)):
+            with self.subTest(start=start):
+                event = self.event(self.now + start, self.now + end)
+                self.assertNotEqual(self.run_cli("clip", event, check=False).returncode, 0)
+                self.assertEqual(self.db.execute("SELECT count(*) FROM media WHERE event=?",
+                                                 (event,)).fetchone(), (0,))
+
 if __name__ == "__main__":
     unittest.main()
