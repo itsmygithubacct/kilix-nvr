@@ -334,21 +334,9 @@ def cameras():
 
 
 def private_input(url):
-    """ffmpeg input arguments that keep a credentialed URL out of argv.
-
-    The process list is readable by every local account, so the URL goes
-    in a 0600 ffconcat manifest in the user's runtime directory instead,
-    the same way the recorder hands URLs to ffmpeg.  Returns the arguments
-    and the manifest path to remove afterwards (None when no secret).
-    """
+    """Return ffmpeg arguments and an anonymous manifest to pass as stdin."""
     if not urlsplit(url).password:
         return ["-rtsp_transport", "tcp", "-i", url], None
-    base = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/kilix-rtsp-{os.getuid()}")
-    folder = base / "kilix-rtsp" if os.environ.get("XDG_RUNTIME_DIR") else base
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = folder.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError(f"{folder} must be private")
     scheme, rest = url.split("://", 1)
     authority, slash, path = rest.partition("/")
     # The last '@' ends the userinfo, so a password may contain '@'.
@@ -356,12 +344,16 @@ def private_input(url):
     host = hostport + slash + path
     user, _, password = userinfo.partition(":")
     safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
-    fd, name = tempfile.mkstemp(dir=folder, suffix=".ffconcat")
-    with os.fdopen(fd, "w") as manifest:
+    manifest = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    try:
         manifest.write("ffconcat version 1.0\nfile '" + safe.replace("'", "'\\''")
                        + "'\noption rtsp_transport tcp\noption timeout 8000000\n")
+        manifest.seek(0)
+    except BaseException:
+        manifest.close()
+        raise
     return ["-f", "concat", "-safe", "0", "-protocol_whitelist",
-            "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto", "-i", name], name
+            "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto", "-i", "/dev/stdin"], manifest
 
 
 def read_archive(action, camera="", stamp=""):
@@ -390,13 +382,13 @@ def read_archive(action, camera="", stamp=""):
                     "image2pipe",
                     "pipe:1",
                 ],
-                timeout=8,
+                stdin=manifest, timeout=8,
                 stderr=subprocess.DEVNULL,
                 check=True,
             )
         finally:
             if manifest:
-                os.unlink(manifest)
+                manifest.close()
         return
     if action == "policies":
         # What the camera menu needs to offer the right motion toggle.

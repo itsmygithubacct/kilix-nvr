@@ -112,5 +112,40 @@ print(json.dumps([os.getcwd() in map(os.path.abspath, sys.path),
                                     for arg in transfer))
 
 
+    def test_interrupted_snapshot_leaves_no_manifest(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, XDG_RUNTIME_DIR=folder)
+            helper = '''import archive, secrets, sys
+url = "rtsp://cam1:" + secrets.token_hex(8) + "@example.invalid/live"
+args, manifest = archive.private_input(url)
+print("ready", flush=True)
+sys.stdin.readline()
+if hasattr(manifest, "read"):
+    print(manifest.readline().strip())
+else:
+    with open(manifest) as file:
+        print(file.readline().strip())
+'''
+            def start():
+                return subprocess.Popen([sys.executable, "-c", helper],
+                    cwd=Path(display.__file__).parent, env=env, text=True,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            with start() as stopped, start() as live:
+                try:
+                    for proc in (stopped, live):
+                        self.assertEqual(proc.stdout.readline().strip(), "ready")
+                    stopped.kill()
+                    stopped.wait(timeout=3)
+                    stdout, _ = live.communicate("\n", timeout=3)
+                    self.assertEqual(stdout.strip(), "ffconcat version 1.0")
+                    self.assertFalse(list(Path(folder).rglob("*.ffconcat")),
+                                     "credential manifest survived the consumer")
+                finally:
+                    for proc in (stopped, live):
+                        if proc.poll() is None:
+                            proc.kill()
+
+
 if __name__ == "__main__":
     unittest.main()

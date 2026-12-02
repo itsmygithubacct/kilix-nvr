@@ -1,5 +1,6 @@
 """Camera URLs reach ffmpeg through a private manifest, never argv."""
 import os
+import secrets
 from pathlib import Path
 import sys
 import tempfile
@@ -10,11 +11,13 @@ os.chmod(runtime, 0o700)
 os.environ["XDG_RUNTIME_DIR"] = runtime
 import archive  # noqa: E402
 
-args, name = archive.private_input("rtsp://op:p@ss'w@203.0.113.9:554/ch1")
-assert not any("p@ss" in a or "203.0.113.9" in a for a in args), args
-body = Path(name).read_text()
-assert "file 'rtsp://op:p%40ss%27w@203.0.113.9:554/ch1'" in body, body
-assert os.stat(name).st_mode & 0o777 == 0o600
-os.unlink(name)
-assert archive.private_input("rtsp://203.0.113.9/ch1")[1] is None
+password = secrets.token_hex(8) + "@'"
+args, manifest = archive.private_input(f"rtsp://cam1:{password}@example.invalid/ch1")
+assert not any(password in arg or "example.invalid" in arg for arg in args)
+body = manifest.read()
+assert "%40%27@example.invalid/ch1'" in body
+assert os.fstat(manifest.fileno()).st_mode & 0o777 == 0o600
+assert os.fstat(manifest.fileno()).st_nlink == 0
+manifest.close()
+assert archive.private_input("rtsp://example.invalid/ch1")[1] is None
 print("ok archive keeps camera passwords off argv")
