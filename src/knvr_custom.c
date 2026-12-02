@@ -257,6 +257,30 @@ static bool engine_open(kod_detector **out, const char *name, int size,
     return kod_open(out, &options);
 }
 
+static bool make_finding(knvr_finding *finding, const knvr_detector *detector,
+                         const kod_box *box, int64_t at, int frame_w, int frame_h)
+{
+    if ((double)box->score < detector->min_score) { return false; }
+    (void)memset(finding, 0, sizeof(*finding));
+    (void)snprintf(finding->camera, sizeof(finding->camera), "%s",
+                   detector->camera);
+    (void)snprintf(finding->detector, sizeof(finding->detector), "%s",
+                   detector->name);
+    knvr_detector_label(detector, box->class_id, finding->label,
+                        sizeof(finding->label));
+    (void)snprintf(finding->mode, sizeof(finding->mode), "%s",
+                   knvr_detector_mode_name(detector->mode));
+    finding->at = at;
+    finding->score = box->score;
+    finding->x = box->at.x;
+    finding->y = box->at.y;
+    finding->w = box->at.w;
+    finding->h = box->at.h;
+    finding->frame_w = frame_w;
+    finding->frame_h = frame_h;
+    return true;
+}
+
 size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
                           const kod_box *boxes, size_t count, int64_t at,
                           int frame_w, int frame_h,
@@ -271,26 +295,9 @@ size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
         knvr_finding finding;
         bool stored = false;
 
-        if ((double)boxes[i].score < detector->min_score) {
+        if (!make_finding(&finding, detector, &boxes[i], at, frame_w, frame_h)) {
             continue;
         }
-        (void)memset(&finding, 0, sizeof(finding));
-        (void)snprintf(finding.camera, sizeof(finding.camera), "%s",
-                       detector->camera);
-        (void)snprintf(finding.detector, sizeof(finding.detector), "%s",
-                       detector->name);
-        knvr_detector_label(detector, boxes[i].class_id, finding.label,
-                            sizeof(finding.label));
-        (void)snprintf(finding.mode, sizeof(finding.mode), "%s",
-                       knvr_detector_mode_name(detector->mode));
-        finding.at = at;
-        finding.score = boxes[i].score;
-        finding.x = boxes[i].at.x;
-        finding.y = boxes[i].at.y;
-        finding.w = boxes[i].at.w;
-        finding.h = boxes[i].at.h;
-        finding.frame_w = frame_w;
-        finding.frame_h = frame_h;
         {
             bool repeats = false;
 
@@ -1049,23 +1056,32 @@ static bool sweep_results(int fd, const sweep_queue *queue, knvr_detector *all,
         switch (reply.state) {
         case START:
             break;
-        case FRAME:
+        case FRAME: {
+            knvr_finding findings[KOD_BOX_MAX];
+            size_t count = 0, stored = 0;
             memcpy(policy->labels, reply.labels, sizeof(policy->labels));
-            stats->findings += knvr_custom_record(store, policy, reply.boxes, reply.count,
-                                                  reply.at, reply.width, reply.height,
-                                                  NULL, NULL);
+            for (size_t i = 0; i < reply.count; ++i) {
+                if (make_finding(&findings[count], policy, &reply.boxes[i], reply.at,
+                                 reply.width, reply.height)) { ++count; }
+            }
+            if (!knvr_store_add_sweep_frame(store, policy->camera, policy->name, job->file,
+                                            reply.index + 1, findings, count, policy->repeat,
+                                            &stored)) { return false; }
+            stats->findings += stored;
             stats->frames++;
-            next = reply.index + 1;
-            break;
+            continue;
+        }
         case BAD_MEDIA:
         case COMPLETE:
-            next = -1;
+            if (!knvr_store_mark_swept(store, policy->camera, policy->name, job->file)) {
+                return false;
+            }
             if (reply.state == COMPLETE) {
                 stats->segments++;
                 if (verbose) { printf("  %s: %s swept %s\n", policy->camera, policy->name, job->file); }
             } else { stats->failed++; }
             ended++;
-            break;
+            continue;
         case RETRY:
             fprintf(stderr, "kilix-nvr: could not sweep %s with %s\n", job->file, policy->name);
             stats->failed++;

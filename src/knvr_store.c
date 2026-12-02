@@ -1395,10 +1395,13 @@ bool knvr_store_finding_repeats(const knvr_store *store,
     /* Both directions: a sweep can land behind what live already saw. */
     (void)sqlite3_bind_int64(statement, 4, finding->at - repeat);
     (void)sqlite3_bind_int64(statement, 5, finding->at + repeat);
-    *repeats = sqlite3_step(statement) == SQLITE_ROW;
-    if (sqlite3_finalize(statement) != SQLITE_OK)
+    const int status = sqlite3_step(statement);
+    *repeats = status == SQLITE_ROW;
+    if (sqlite3_finalize(statement) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot finish reading finding repeats");
-    return true;
+    }
+    return status == SQLITE_ROW || status == SQLITE_DONE ||
+           fail_sqlite(mutable_store, "cannot read findings");
 }
 
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
@@ -1750,4 +1753,30 @@ bool knvr_store_set_sweep_cursor(knvr_store *store, const char *camera,
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     return status == SQLITE_DONE || fail_sqlite(store, "cannot record sweep progress");
+}
+
+bool knvr_store_add_sweep_frame(knvr_store *store, const char *camera,
+                                const char *detector, const char *segment,
+                                int64_t next, const knvr_finding *findings,
+                                size_t count, int repeat, size_t *stored)
+{
+    if (!store || !stored || (!findings && count)) { return false; }
+    *stored = 0;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot start sweep frame");
+    }
+    size_t inserted = 0;
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; ++i) {
+        bool added = false;
+        ok = knvr_store_add_finding(store, &findings[i], repeat, &added);
+        if (added) { ++inserted; }
+    }
+    if (ok && knvr_store_set_sweep_cursor(store, camera, detector, segment, next) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        *stored = inserted;
+        return true;
+    }
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
 }

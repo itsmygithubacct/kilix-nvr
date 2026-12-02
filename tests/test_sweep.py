@@ -45,6 +45,18 @@ class SweepTests(unittest.TestCase):
         os.utime(path, (time.time()-180,)*2)
         return path
 
+    def test_failed_finding_is_retried_exactly_once(self):
+        self.segment("2026-01-01_00.00.00.mkv")
+        self.db.execute("CREATE TRIGGER fail_finding BEFORE INSERT ON finding "
+                        "BEGIN SELECT RAISE(ABORT,'fixture write failure'); END")
+        self.db.commit()
+        self.assertNotEqual(self.cli("sweep", check=False).returncode, 0)
+        self.db.execute("DROP TRIGGER fail_finding")
+        self.db.commit()
+        self.assertIn("1 finding", self.cli("sweep").stdout)
+        self.assertIn("0 frames", self.cli("sweep").stdout)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM finding").fetchone()[0], 1)
+
     def test_large_archive(self):
         for i in range(4097):
             self.segment(f"{i:05d}.mkv")
