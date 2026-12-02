@@ -61,7 +61,8 @@ def sha256(path):
 def yolox_path():
     source = os.environ.get("KILIX_YOLOX_SRC")
     if source:
-        sys.path.insert(0, str(Path(source).expanduser()))
+        source = str(Path(source).expanduser().resolve())
+        sys.path.insert(0, source)
     return source
 
 
@@ -158,13 +159,13 @@ def weights(arch="s"):
 
 
 def train(args):
-    dataset, model = Path(args.dataset), Path(args.model)
+    dataset, model = Path(args.dataset).resolve(), Path(args.model).resolve()
     classes = (dataset / "labels.txt").read_text().split()
     data = workspace(dataset, model)
     fine_tune = bool(args.base)
     arch = args.arch  # for a fine-tune, the caller passes the base's
     exp = write_exp(model, data, len(classes), args.size, args.epochs, fine_tune, arch)
-    start = Path(args.base) if args.base else weights(arch)
+    start = (Path(args.base).expanduser() if args.base else weights(arch)).resolve()
     source = yolox_path()
     tools = Path(source) / "tools" / "train.py" if source else None
     if tools is None or not tools.is_file():
@@ -246,33 +247,43 @@ def evaluate(args):
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
     model, dataset = Path(args.model), Path(args.dataset)
-    classes = (dataset / "labels.txt").read_text().split()
+    model_classes = (model / "labels.txt").read_text().splitlines()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    net = load(model, classes, device)
+    net = load(model, model_classes, device)
     size = model_size(model)
     val_path = dataset / "annotations" / "instances_val.json"
     val = json.loads(val_path.read_text())
+    categories = sorted(val["categories"], key=lambda cat: cat["id"])
+    classes = [cat["name"] for cat in categories]
+    category_by_name = {cat["name"]: cat["id"] for cat in categories}
+    if len(category_by_name) != len(categories) or len(set(model_classes)) != len(model_classes):
+        sys.exit("ambiguous class names in model or validation data")
+    if not category_by_name.keys() & set(model_classes):
+        sys.exit("model and validation data have no classes in common")
     predictions, by_image = [], {}
     for index, entry in enumerate(val["images"]):
         image = np.asarray(Image.open(dataset / "images" / entry["file_name"]).convert("RGB"))[:, :, ::-1]
         data, ratio = preproc(image, size)
         with torch.inference_mode():
             raw = net(torch.from_numpy(data[None]).to(device))
-            out = postprocess(raw, len(classes), 0.001, 0.5, class_agnostic=False)[0]
+            out = postprocess(raw, len(model_classes), 0.001, 0.5, class_agnostic=False)[0]
         found = []
         if out is not None:
             for row in out.cpu().numpy():
                 x1, y1, x2, y2 = (row[:4] / ratio).tolist()
-                found.append({"class": int(row[6]), "score": float(row[4] * row[5]),
+                category = category_by_name.get(model_classes[int(row[6])])
+                if category is None:
+                    continue
+                found.append({"class": category, "score": float(row[4] * row[5]),
                               "box": [x1, y1, x2, y2]})
-                predictions.append({"image_id": entry["id"], "category_id": int(row[6]) + 1,
+                predictions.append({"image_id": entry["id"], "category_id": category,
                                     "bbox": [x1, y1, x2 - x1, y2 - y1], "score": float(row[4] * row[5])})
         by_image[entry["id"]] = found
         say((index + 1) / max(1, len(val["images"])), f"{index + 1}/{len(val['images'])} held-out images")
     report = {"checkpoint_sha256": sha256(model / "checkpoint.pth"),
               "validation_images": len(val["images"]), "size": list(size),
-              "boxes": {n: sum(a["category_id"] == i + 1 for a in val["annotations"])
-                        for i, n in enumerate(classes)},
+              "boxes": {n: sum(a["category_id"] == category_by_name[n] for a in val["annotations"])
+                        for n in classes},
               "per_class": {}, "operating_points": {}}
     if predictions:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -290,10 +301,11 @@ def evaluate(args):
     truths = {}
     for a in val["annotations"]:
         x, y, w, h = a["bbox"]
-        truths.setdefault(a["image_id"], []).append((a["category_id"] - 1, [x, y, x + w, y + h]))
+        truths.setdefault(a["image_id"], []).append((a["category_id"], [x, y, x + w, y + h]))
     for threshold in (0.1, 0.2, 0.3, 0.5, 0.7):
         point = {}
-        for c, name in enumerate(classes):
+        for name in classes:
+            c = category_by_name[name]
             tp = fp = fn = 0
             for image_id, found in by_image.items():
                 remaining = [b for k, b in truths.get(image_id, []) if k == c]

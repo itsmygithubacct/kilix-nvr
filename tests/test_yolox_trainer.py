@@ -24,6 +24,71 @@ def load(name):
 
 
 class TrainerTests(unittest.TestCase):
+    def test_relative_training_paths_reach_upstream(self):
+        trainer = load("kilix-train-yolox")
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            (root/"dataset").mkdir()
+            (root/"dataset/labels.txt").write_text("parcel\n")
+            (root/"base.pth").touch()
+            tools = root/"upstream/tools"
+            tools.mkdir(parents=True)
+            (tools/"train.py").write_text("""from pathlib import Path
+import sys
+assert Path(sys.argv[sys.argv.index('-f')+1]).is_file()
+assert Path(sys.argv[sys.argv.index('-c')+1]).is_file()
+out = Path('runs/train')
+out.mkdir(parents=True)
+(out/'best_ckpt.pth').write_bytes(b'trained')
+""")
+            stack.callback(os.chdir, Path.cwd())
+            os.chdir(root)
+            stack.enter_context(patch.dict(os.environ, {"KILIX_YOLOX_SRC":"upstream"}))
+            stack.enter_context(patch.object(sys,"path", sys.path.copy()))
+            stack.enter_context(patch.dict(sys.modules, {"torch": SimpleNamespace(
+                cuda=SimpleNamespace(is_available=lambda:False))}))
+            args = SimpleNamespace(dataset="dataset", model="model", base="base.pth",
+                                   arch="tiny", size=(32,32), epochs=2, batch=1)
+            trainer.train(args)
+            self.assertEqual((root/"model/checkpoint.pth").read_bytes(), b"trained")
+
+    def test_evaluation_maps_model_channels_to_validation_categories(self):
+        import numpy as np
+        from PIL import Image
+        trainer = load("kilix-train-yolox")
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            model = root/"model"
+            model.mkdir()
+            (model/"labels.txt").write_text("parcel\nanimal\n")
+            (model/"checkpoint.pth").touch()
+            (root/"labels.txt").write_text("animal\nparcel\n")
+            (root/"images").mkdir()
+            Image.new("RGB", (8,8)).save(root/"images/one.png")
+            (root/"annotations").mkdir()
+            truth = {"images":[{"id":1,"file_name":"one.png"}],
+                     "categories":[{"id":3,"name":"animal"},{"id":9,"name":"parcel"}],
+                     "annotations":[{"image_id":1,"category_id":9,"bbox":[1,1,3,3]}]}
+            (root/"annotations/instances_val.json").write_text(json.dumps(truth))
+            prediction = Mock()
+            prediction.cpu.return_value.numpy.return_value = np.array([[1,1,4,4,1,1,0]])
+            coco = Mock()
+            evaluation = Mock(stats=[1.,1.], eval={"precision":np.ones((1,1,2,1,1))})
+            modules = {"torch":SimpleNamespace(cuda=SimpleNamespace(is_available=lambda:False),
+                                               inference_mode=nullcontext, from_numpy=Mock()),
+                       "yolox.data.data_augment":SimpleNamespace(preproc=lambda im,size:(im,1)),
+                       "yolox.utils":SimpleNamespace(postprocess=Mock(return_value=[prediction])),
+                       "pycocotools.coco":SimpleNamespace(COCO=Mock(return_value=coco)),
+                       "pycocotools.cocoeval":SimpleNamespace(COCOeval=Mock(return_value=evaluation))}
+            stack.enter_context(patch.dict(sys.modules, modules))
+            build = stack.enter_context(patch.object(trainer,"load", return_value=Mock()))
+            trainer.evaluate(SimpleNamespace(model=model,dataset=root))
+            self.assertEqual(build.call_args.args[1], ["parcel","animal"])
+            self.assertEqual(coco.loadRes.call_args.args[0][0]["category_id"], 9)
+            report = json.loads((model/"evaluation.json").read_text())
+            self.assertEqual(report["operating_points"]["0.5"]["parcel"]["tp"], 1)
+            self.assertEqual(report["boxes"]["parcel"], 1)
+
     def test_failed_graph_validation_preserves_the_export_picker(self):
         trainer = load("kilix-train-yolox")
         with tempfile.TemporaryDirectory() as folder:
