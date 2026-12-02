@@ -12,6 +12,8 @@
 
 #include "kilix_mask.h"
 
+#include <errno.h>
+#include <sys/stat.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -610,6 +612,11 @@ bool knvr_mask_paint_polygon(const char *path, uint8_t region,
         return false;
     }
     if (!kmask_load(&mask, path)) {
+        struct stat existing;
+        if (lstat(path, &existing) == 0 || errno != ENOENT) {
+            if (reason != NULL) { *reason = "cannot read the existing mask"; }
+            return false;
+        }
         if (!create || width <= 0 || height <= 0 ||
             !kmask_create(&mask, width, height, cell > 0 ? cell : 1)) {
             if (reason != NULL) {

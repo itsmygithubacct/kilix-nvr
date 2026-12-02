@@ -330,6 +330,25 @@ static bool test_nonsense_is_refused(void)
     return true;
 }
 
+static bool test_unreadable_mask_is_preserved(void)
+{
+    const char payload[] = "incomplete mask";
+    const float polygon[] = {0,0, 1,0, 0,1};
+    char after[sizeof(payload)];
+    const char *reason = NULL;
+    FILE *file = fopen(MAP, "wb");
+    CHECK(file != NULL && fwrite(payload, 1, sizeof(payload), file) == sizeof(payload));
+    CHECK(fclose(file) == 0);
+    CHECK(!knvr_mask_paint_polygon(MAP, 1, polygon, 3, true, 32, 32, 1, NULL, &reason));
+    CHECK(reason != NULL);
+    file = fopen(MAP, "rb");
+    CHECK(file && fread(after, 1, sizeof(after), file) == sizeof(after));
+    CHECK(memcmp(payload, after, sizeof(after)) == 0 && fgetc(file) == EOF);
+    fclose(file);
+    remove(MAP);
+    return true;
+}
+
 static bool test_partial_edge_cells(void)
 {
     const float polygon[] = {0,0, 1,0, 1,1, 0,1};
@@ -379,6 +398,7 @@ int main(void)
         bool (*function)(void);
     } tests[] = {
         {"a point lands in its zone", test_a_point_lands_in_its_zone},
+        {"preserve unreadable mask", test_unreadable_mask_is_preserved},
         {"partial edge cells", test_partial_edge_cells},
         {"zone capacity", test_zone_capacity},
         {"geometry is reconciled", test_geometry_is_reconciled},
