@@ -203,7 +203,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 test-install: $(COMMAND)
 	@set -eu; stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
 	$(MAKE) --no-print-directory install DESTDIR="$$stage"; \
-	actual=$$(find "$$stage$(PREFIX)/bin" -maxdepth 1 -type f \
+	actual=$$(find -L "$$stage$(PREFIX)/bin" -maxdepth 1 -type f \
 		-printf '%f\n' | LC_ALL=C sort); \
 	expected=$$(printf '%s\n' kilix-coral-install kilix-listen-classify kilix-look-detect \
 		kilix-nvr kilix-sound-fetch-model | LC_ALL=C sort); \
@@ -220,6 +220,9 @@ test-install: $(COMMAND)
 	test -x "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-export"; \
 	test -x "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-yolox-detect"; \
 	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/train_ui.py"; \
+		"$$stage$(PREFIX)/bin/kilix-sound-fetch-model" --help >/dev/null; \
+		if KILIX_HOME="$$stage/missing" "$$stage$(PREFIX)/bin/kilix-sound-fetch-model" >"$$stage/result" 2>&1; then exit 1; fi; \
+		grep -q "Content verification could not run" "$$stage/result"; \
 	"$$stage$(PREFIX)/bin/kilix-coral-install" --print-pins | grep -q edgetpu_model
 
 sanitize: CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -230,7 +233,6 @@ sanitize: clean
 # The object helper enters the installed YOLOX runtime through Kilix's model
 # and runtime checks. It never invokes the legacy model-fetching backend.
 INSTALL_TOOLS := tools/kilix-listen-classify \
-	$(KSD)/tools/kilix-sound-fetch-model \
 	tools/kilix-look-detect \
 	tools/kilix-coral-install
 
@@ -244,6 +246,9 @@ install: all
 	$(INSTALL) -m 755 $(TRAIN_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
 	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
+	$(INSTALL) -m 644 $(KSD)/tools/kilix_sound_runtime.py $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	$(INSTALL) -m 755 $(KSD)/tools/kilix-sound-fetch-model $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	ln -sf ../libexec/kilix-nvr/kilix-sound-fetch-model $(DESTDIR)$(PREFIX)/bin/kilix-sound-fetch-model
 	$(INSTALL) -m 755 $(INSTALL_TOOLS) $(DESTDIR)$(PREFIX)/bin/
 
 clean:

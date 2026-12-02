@@ -4,7 +4,7 @@ What the recorder needs at build and run time, where inference runs, where its d
 
 ## Dependencies
 
-A C11 compiler, POSIX, pthreads, and `sqlite3` at link time. At runtime: the
+A C11 compiler, POSIX, pthreads, and development headers and libraries for SQLite and zlib (Debian packages `libsqlite3-dev` and `zlib1g-dev`). At runtime: the
 `ffmpeg` binary and a detector command. No ML library is linked, and no
 accelerator runtime — those live behind the detector command, wherever it runs.
 
