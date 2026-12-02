@@ -648,6 +648,7 @@ class Wall:
         self.player = Player(sources)
         self.camera = None
         self.anchor = 0
+        self.local_events = set()
         self.events_offset = 0
         self.motion_camera = None
         self.motion_anchor = None
@@ -859,8 +860,14 @@ class Wall:
             if (ready and self.history and self.selected is None and not self.live
                     and self.timelapse_job is None):
                 # Prefer a clip or segment covering the clicked instant.
+                candidates = self.history
+                if self.playing_event is not None or self.player.loop:
+                    candidates = [r for r in candidates if r[0] <= self.anchor < r[1]]
+                    if not candidates:
+                        self.player.status = "Footage unavailable"
+                        return
                 row = min(
-                    self.history,
+                    candidates,
                     key=lambda r: (
                         max(r[0] - self.anchor, self.anchor - r[1], 0),
                         r[2] != "Motion clip",
@@ -943,8 +950,7 @@ class Wall:
             self.anchor = item[1]
             self.player.stop()
             self.selected = None  # tick resolves detections without a direct clip
-            if self.subject_playback:
-                self.select_object_clip(item)
+            self.select_object_clip(item)
         else:
             self.anchor = item[0]
             self.select(item)
@@ -967,6 +973,7 @@ class Wall:
         self.motion_anchor = (event, visible_row)
         self.open(event[0], event[1], keep_motion_list=True)
         self.playing_event = event
+        self.select_object_clip(event)
 
     def open_subject(self, event):
         self.open(event[0], event[1], keep_motion_list=True)
@@ -978,6 +985,8 @@ class Wall:
     def select_object_clip(self, event):
         if event not in self.local_events:
             clips = self.sources.object_clips
+            if not isinstance(clips, dict):
+                return
             row = clips[False].get(event) or clips[True].get(event)
             if row:
                 self.select(row)
@@ -1142,7 +1151,8 @@ class Wall:
         """The picture a right-click was on, frozen, and its moment."""
         if selection[0] == "snapshot" and selection[1] is not None:
             return selection[1].copy(), time.time()
-        if selection[0] == "row" and self.player.frame is not None and self.camera == camera:
+        if (selection[0] == "row" and selection[1] == self.selected
+                and self.player.frame is not None and self.camera == camera):
             return self.player.frame.copy(), selection[1][0] + self.player.position
         return None, None
 
@@ -2027,7 +2037,8 @@ class Wall:
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
             if selection[0] != "add":
-                if selection[0] in ("snapshot", "row") and self.attached_detectors(camera):
+                if (selection[0] == "snapshot" or (selection[0] == "row" and selection[1] == self.selected
+                        and self.camera == camera)) and self.attached_detectors(camera):
                     options.insert(0, "Add detection ›")
                 options.append("Hide detection boxes" if self.show_boxes else "Show detection boxes")
                 if selection[0] in ("snapshot", "row"):

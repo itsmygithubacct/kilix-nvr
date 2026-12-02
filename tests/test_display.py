@@ -224,6 +224,26 @@ class DisplayTests(unittest.TestCase):
         wall.go_live()
         self.assertIsNone(wall.player.row)
 
+    def test_event_clip_and_selected_label_frame(self):
+        src = display.Sources({})
+        wall = display.Wall(src)
+        item = ("cam1", 5, "cat")
+        clip = (5, 10, "Motion clip", "clip.mp4", "Frigate")
+        src.object_clips[False][item] = clip
+        wall.local_events = set()
+        wall.player.play = Mock()
+        wall.open_clip(item, 0)
+        self.assertEqual(wall.selected, clip)
+        wall.player.frame = Image.new("RGB", (20, 20))
+        other = (100, 105, "Recording", "sample.mkv", "Kilix")
+        self.assertEqual(wall.picture_of("cam1", ("row", other)), (None, None))
+        data = {"Kilix cameras": ["cam1"], ("history", "cam1", "Kilix"): [other]}
+        wall.update = lambda key, *args: data.get(key)
+        wall.open_clip(("cam1", 12, "motion"), 0)
+        wall.tick()
+        self.assertIsNone(wall.selected)
+        self.assertEqual(wall.player.status, "Footage unavailable")
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
@@ -1340,6 +1360,8 @@ class DisplayTests(unittest.TestCase):
                 wait_for(lambda: wall.selected is not None)
                 wall.draw(800, 460, font)
                 self.assertEqual(wall.playing_event[1], stamp)
+            src.object_clips = {False: {(camera, now - 60, "person"):
+                                (now - 60, now - 50, "Motion clip", "event.mp4", "Frigate")}, True: {}}
             click_neighbor(now - 60)
             click_neighbor(now - 30)
             self.assertEqual(clicked_box(), clip)
