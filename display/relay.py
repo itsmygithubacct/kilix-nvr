@@ -75,7 +75,10 @@ def configuration(cfg, streams, public):
         # Aliases pull locally, including main/sub configured with the same URL.
         # MediaMTX assigns special meaning to these literal config keys.
         key = f"~^{path}$" if path in {"all", "all_others"} else path
-        paths[key] = {"source": f"{base}/{canonical[url]}" if url in canonical else url,
+        # A "#option=value" suffix is for RTSP clients that read one; it is
+        # never sent to the camera, and MediaMTX rejects it as a source.
+        paths[key] = {"source": f"{base}/{canonical[url]}" if url in canonical
+                      else url.split("#", 1)[0],
                        "sourceOnDemand": True, "rtspTransport": "tcp"}
         canonical.setdefault(url, path)
     bird = cfg.get("birdseye", False)

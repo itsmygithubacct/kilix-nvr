@@ -14,7 +14,7 @@ import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "display"))
-from relay import composite, stop
+from relay import composite, configuration, stop
 
 
 def port():
@@ -47,6 +47,12 @@ class BirdseyeTest(unittest.TestCase):
         self.assertEqual(pair.getpixel((480, 180)), (0, 0, 255))
         self.assertEqual(at(6).getpixel((630, 350)), (255, 0, 0))
         self.assertIsNone(at(7).getbbox())
+
+
+class ConfigurationTest(unittest.TestCase):
+    def test_source_drops_client_fragment(self):
+        conf, _, _ = configuration({}, [["front", "rtsp://cam.example/live#backchannel=0"]], False)
+        self.assertEqual(conf["paths"]["front"]["source"], "rtsp://cam.example/live")
 
 
 class RelayTest(unittest.TestCase):
