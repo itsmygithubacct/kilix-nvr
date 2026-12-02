@@ -104,11 +104,14 @@ TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))
 MASK_EDITOR := $(DISPLAY_DIR)/kilix-mask
 all: $(COMMAND) $(DISPLAY_OUTPUT) $(TRAIN_OUTPUT) $(MASK_EDITOR)
 
-$(MASK_EDITOR): $(MASK)/Makefile $(wildcard $(MASK)/src/* $(MASK)/include/*)
+.PHONY: check-mask-editor
+$(MASK_EDITOR): check-mask-editor
 	$(MAKE) -C $(MASK) BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor) $(abspath $(BUILD_DIR)/mask-editor/kilix-mask)
-	$(INSTALL) -d $(@D)
-	@set -eu; target="$@"; tmp=$$(mktemp "$$target.XXXXXX"); \
-		trap 'rm -f "$$tmp"' EXIT; $(INSTALL) -m 755 $(BUILD_DIR)/mask-editor/kilix-mask "$$tmp"; mv -f "$$tmp" "$$target"
+	@set -eu; target="$@"; built=$(BUILD_DIR)/mask-editor/kilix-mask; \
+	if test ! -f "$$target" || test "$$built" -nt "$$target"; then \
+		$(INSTALL) -d $(@D); tmp=$$(mktemp "$$target.XXXXXX"); \
+		trap 'rm -f "$$tmp"' EXIT; $(INSTALL) -m 755 "$$built" "$$tmp"; mv -f "$$tmp" "$$target"; \
+	fi
 
 $(DISPLAY_DIR)/%.py: display/%.py
 	mkdir -p $(@D)
