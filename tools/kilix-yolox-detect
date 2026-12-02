@@ -320,6 +320,7 @@ class Detector:
 
     def __init__(self, directory, threads, backend="auto", say=None):
         self.dir, self.threads = directory, threads
+        self.backend = backend
         self.say = say or (lambda text: print(text, file=sys.stderr, flush=True))
         self.model = None
         if backend in ("auto", "coral"):
@@ -343,7 +344,7 @@ class Detector:
         try:
             return self.model.detect(bgr, floor)
         except RuntimeError as exc:
-            if self.model.where == "cpu":
+            if self.model.where == "cpu" or self.backend == "coral":
                 raise
             self.say(f"kilix-yolox-detect: the Edge TPU failed ({exc}); using the cpu")
             self.model = Model(self.dir, self.threads)

@@ -63,6 +63,7 @@ class Shared:
         spec = importlib.util.spec_from_loader(loader.name, loader)
         serve = importlib.util.module_from_spec(spec)
         loader.exec_module(serve)
+        self.unavailable = serve.Unavailable
         self.client = serve.Client(server=str(root / "serve"))
         info = self.client.open(root / "edgetpu_model.tflite")
         self.handle, self.input, self.outputs = info["handle"], info["inputs"][0], info["outputs"]
@@ -82,7 +83,10 @@ class Shared:
 
     def invoke(self):
         import numpy as np
-        blobs = self.client.invoke(self.handle, self.data)
+        try:
+            blobs = self.client.invoke(self.handle, self.data)
+        except self.unavailable as error:
+            raise RuntimeError(str(error)) from error
         self.tensors = [np.frombuffer(b, o["dtype"]).reshape(o["shape"])
                         for b, o in zip(blobs, self.outputs)]
 
@@ -90,14 +94,14 @@ class Shared:
         return self.tensors[index]
 
 
-def open_model(root, interpreter, load_delegate):
+def open_model(root, interpreter, load_delegate, backend):
     device = os.environ.get("KILIX_CORAL", "usb")
-    if device != "off":
+    if device != "off" and backend != "cpu":
         if (root / "serve.py").is_file():
             try:
                 model = Shared(root)
                 print("coral: edge tpu (shared)", file=sys.stderr, flush=True)
-                return model
+                return model, True
             except Exception as error:  # the CPU model must still start
                 print(f"coral: shared edge tpu unavailable ({error})", file=sys.stderr, flush=True)
         else:
@@ -107,16 +111,38 @@ def open_model(root, interpreter, load_delegate):
                 model = interpreter(model_path=str(root / "edgetpu_model.tflite"),
                                     experimental_delegates=[delegate])
                 print("coral: edge tpu", file=sys.stderr, flush=True)
-                return model
+                return model, True
             except (ValueError, RuntimeError, OSError) as error:
-                print(f"coral: unavailable ({error}); using the cpu model",
+                print(f"coral: unavailable ({error})",
                       file=sys.stderr, flush=True)
-    return interpreter(model_path=str(root / "cpu_model.tflite"), num_threads=2)
+    if backend == "coral":
+        raise RuntimeError("the requested Coral backend could not be opened")
+    return interpreter(model_path=str(root / "cpu_model.tflite"), num_threads=2), False
+
+
+class SSD:
+    def __init__(self, model):
+        self.model = model
+        model.allocate_tensors()
+        tensor, = model.get_input_details()
+        self.input = tensor["index"]
+        self.size = int(tensor["shape"][2]), int(tensor["shape"][1])
+        self.outputs = [o["index"] for o in model.get_output_details()]
+
+    def infer(self, image):
+        import numpy as np
+        from PIL import Image
+        rgb = image.resize(self.size, Image.Resampling.BILINEAR)
+        self.model.set_tensor(self.input, np.asarray(rgb, dtype=np.uint8)[None])
+        self.model.invoke()
+        return [self.model.get_tensor(i)[0] for i in self.outputs]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--geometry")
+    parser.add_argument("--backend", choices=("auto", "cpu", "coral"), default="auto",
+                        help="auto retries on the CPU if the Edge TPU fails")
     parser.add_argument("--labels", action="store_true",
                         help="print the class names, one per line, and exit")
     args = parser.parse_args()
@@ -135,11 +161,8 @@ def main():
     from tflite_runtime.interpreter import Interpreter, load_delegate
 
     classes = label_map(root / "labels.txt")
-    model = open_model(root, Interpreter, load_delegate)
-    model.allocate_tensors()
-    tensor, = model.get_input_details()
-    outputs = [o["index"] for o in model.get_output_details()]
-    size = (int(tensor["shape"][2]), int(tensor["shape"][1]))
+    raw, accelerated = open_model(root, Interpreter, load_delegate, args.backend)
+    model = SSD(raw)
 
     while True:
         data = sys.stdin.buffer.read(frame_bytes)
@@ -149,10 +172,18 @@ def main():
             print("coral: short BGRA frame", file=sys.stderr)
             return 1
         rgb = Image.frombytes("RGBA", (width, height), data, "raw", "BGRA")
-        rgb = rgb.convert("RGB").resize(size, Image.Resampling.BILINEAR)
-        model.set_tensor(tensor["index"], np.asarray(rgb, dtype=np.uint8)[None])
-        model.invoke()
-        boxes, ids, scores, count = (model.get_tensor(i)[0] for i in outputs)
+        rgb = rgb.convert("RGB")
+        try:
+            boxes, ids, scores, count = model.infer(rgb)
+        except (RuntimeError, OSError, ValueError) as error:
+            if not accelerated or args.backend != "auto":
+                raise
+            print(f"coral: inference failed ({error}); using the cpu model", file=sys.stderr, flush=True)
+            if isinstance(raw, Shared):
+                raw.client.close()
+            raw, accelerated = open_model(root, Interpreter, load_delegate, "cpu")
+            model = SSD(raw)
+            boxes, ids, scores, count = model.infer(rgb)
         reply = np.zeros((SLOTS, 6), dtype="<f4")
         slot = 0
         for j in range(min(int(count), len(ids))):

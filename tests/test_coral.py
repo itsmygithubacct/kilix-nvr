@@ -345,6 +345,52 @@ class YoloxTests(unittest.TestCase):
             (tmp / "model_edgetpu.tflite").unlink()
             self.assertIn("missing", d.coral_usable(tmp))
 
+    def test_explicit_coral_fails_on_invoke(self):
+        from unittest.mock import patch
+        d = yolox()
+        class Broken:
+            names, where = ["item"], "edge tpu"
+            def detect(self, image, floor):
+                raise RuntimeError("fixture invoke failed")
+        with patch.object(d, "coral_usable", return_value=None), \
+             patch.object(d, "CoralModel", return_value=Broken()), \
+             patch.object(d, "Model", side_effect=AssertionError("unexpected CPU fallback")):
+            detector = d.Detector(".", 1, "coral", say=lambda msg: None)
+            with self.assertRaisesRegex(RuntimeError, "fixture invoke failed"):
+                detector.detect(None, .25)
+
+    def test_ssd_backend_after_device_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            script = runtime / "detect.py"
+            shutil.copyfile(ROOT / "tools/kilix-coral-detect", script)
+            (runtime / "labels.txt").write_text("0 person\n")
+            package = runtime / "pylib/tflite_runtime"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            (package / "interpreter.py").write_text("""import numpy as np
+def load_delegate(*args): return object()
+class Interpreter:
+    def __init__(self, model_path, **kwargs):
+        self.cpu = model_path.endswith("cpu_model.tflite")
+    def allocate_tensors(self): pass
+    def get_input_details(self):
+        return [{"index": 0, "shape": [1, 8, 8, 3]}]
+    def get_output_details(self):
+        return [{"index": i} for i in range(4)]
+    def set_tensor(self,i,value): pass
+    def invoke(self):
+        if not self.cpu: raise RuntimeError("fixture invoke failed")
+    def get_tensor(self,i): return np.zeros((1,1,4)) if i == 0 else np.zeros((1,)) if i == 3 else np.zeros((1,1))
+""")
+            for args, succeeds in (([], True), (["--backend", "coral"], False)):
+                done = subprocess.run([sys.executable, script, "--geometry", "8x8", *args],
+                                      input=bytes(8*8*4*2), capture_output=True,
+                                      env=dict(os.environ, KILIX_CORAL="usb"))
+                self.assertIn(b"fixture invoke failed", done.stderr)
+                self.assertEqual(done.returncode == 0, succeeds)
+                self.assertEqual(len(done.stdout), 960 if succeeds else 0)
+
     def test_falls_back_to_the_cpu_when_the_tpu_fails_mid_run(self):
         d = yolox()
 
@@ -365,6 +411,7 @@ class YoloxTests(unittest.TestCase):
 
         said = []
         detector = d.Detector.__new__(d.Detector)
+        detector.backend = "auto"
         detector.dir, detector.threads, detector.say, detector.model = "m", 1, said.append, Broken()
         original, d.Model = d.Model, Cpu
         try:
