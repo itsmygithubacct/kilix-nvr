@@ -192,6 +192,16 @@ typedef struct knvr_media {
     int64_t bytes;
 } knvr_media;
 
+typedef enum knvr_media_status {
+    KNVR_MEDIA_READY,
+    KNVR_MEDIA_EXPIRED,
+    KNVR_MEDIA_ERROR
+} knvr_media_status;
+
+/* Open the resolved pathname once. READY transfers a descriptor to the caller,
+ * valid through concurrent unlink; EXPIRED means the directory entry is gone. */
+knvr_media_status knvr_media_open(const knvr_media *media, int *fd);
+
 /* The files belonging to an event, for review and for playback. */
 bool knvr_store_media(
     const knvr_store *store, int64_t event_id, knvr_media *out,

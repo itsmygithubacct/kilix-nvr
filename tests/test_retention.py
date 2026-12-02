@@ -307,5 +307,26 @@ class Retention(unittest.TestCase):
         self.assertIn(expected, self.run_cli("prune", "--cap-mb", 4).stdout)
         self.assertEqual(self.db.execute("SELECT id FROM event").fetchall(), [(recent[-1],)])
 
+
+    def test_reader(self):
+        old = self.now - 30 * DAY
+        event = self.event(old, old + 1)
+        path = self.media(event, 64)
+        self.db.execute("BEGIN")
+        name, = self.db.execute("SELECT path FROM media WHERE event=?", (event,)).fetchone()
+        with open(name, "rb") as held:
+            self.run_cli("prune")
+            self.assertEqual(held.read(), b"x"*64)
+            self.assertEqual(self.db.execute("SELECT path FROM media").fetchone(), (name,))
+            self.assertFalse(path.exists())
+        self.db.rollback()
+        # Reproduce the catalog state visible to the reader at its later open.
+        event = self.event(self.now, self.now + 1)
+        with self.db:
+            self.db.execute("INSERT INTO media VALUES(?,?,?,?)", (event, "clip", name, 64))
+        result = self.run_cli("play", event, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expired", result.stderr)
+
 if __name__ == "__main__":
     unittest.main()

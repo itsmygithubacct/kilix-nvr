@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -946,6 +947,14 @@ bool knvr_store_detections(
         *count = total;
     }
     return true;
+}
+
+knvr_media_status knvr_media_open(const knvr_media *media, int *fd)
+{
+    if (!fd || !media) return KNVR_MEDIA_ERROR;
+    *fd = open(media->path, O_RDONLY | O_CLOEXEC);
+    if (*fd >= 0) return KNVR_MEDIA_READY;
+    return errno == ENOENT || errno == ENOTDIR ? KNVR_MEDIA_EXPIRED : KNVR_MEDIA_ERROR;
 }
 
 bool knvr_store_media(

@@ -1202,6 +1202,7 @@ static int command_play(int argc, char **argv)
     int64_t wanted;
     char segment[KNVR_PATH_MAX];
     const char *target = NULL;
+    bool expired = false;
 
     if (argc != 1) {
         return usage(stderr);
@@ -1227,8 +1228,14 @@ static int command_play(int argc, char **argv)
             for (size_t m = 0u; m < media_count && m < 8u; m++) {
                 if (strcmp(media[m].kind, "clip") == 0 ||
                     strcmp(media[m].kind, "segment") == 0) {
-                    target = media[m].path;
-                    break;
+                    int fd;
+                    knvr_media_status status = knvr_media_open(&media[m], &fd);
+                    if (status == KNVR_MEDIA_READY) {
+                        close(fd);
+                        target = media[m].path;
+                        break;
+                    }
+                    expired = expired || status == KNVR_MEDIA_EXPIRED;
                 }
             }
         }
@@ -1242,7 +1249,8 @@ static int command_play(int argc, char **argv)
     knvr_store_close(store);
     if (target == NULL) {
         (void)fprintf(stderr,
-                      "kilix-nvr: no footage for event %lld\n",
+                      expired ? "kilix-nvr: footage expired for event %lld\n" :
+                                "kilix-nvr: no footage for event %lld\n",
                       (long long)wanted);
         return 1;
     }

@@ -61,10 +61,14 @@ static bool load_still(const knvr_store *store, int64_t event_id,
         return false;
     }
     for (size_t i = 0u; i < count && i < 8u; i++) {
-        if (strcmp(media[i].kind, "still") == 0 &&
-            sr_load_ppm(canvas, media[i].path)) {
-            return true;
-        }
+        int fd;
+        if (strcmp(media[i].kind, "still") != 0 ||
+            knvr_media_open(&media[i], &fd) != KNVR_MEDIA_READY) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        bool loaded = sr_load_ppm(canvas, path);
+        close(fd);
+        if (loaded) return true;
     }
     return false;
 }
