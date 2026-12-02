@@ -56,11 +56,23 @@ silently dropping the audio stream. mkv keeps both streams byte-exact and
 tolerates a truncated segment, which mp4 does not. Overridable per camera; there
 is no browser here to have an opinion.
 
+**A segment's name is its identity; its time is in the index.** Each run of a
+camera's recorder is a session, and its segments are numbered within it:
+`segments/<camera>/<session>-000000.mkv`, `-000001.mkv` and so on, with
+`.<session>.kseg` beside them. A wall-clock name repeats whenever two segments
+start in one second, after a reconnect, or when the clock is stepped back, and
+the muxer truncates whatever already has the name. The index records each
+segment's wall-clock start and end and is the session's lock, so it also says
+which segment is still being written (kilix-rtsp's README has the format).
+Clip lookup, playback, custom detection and timelapse take times from it, and
+segments from before sessions, named `%Y-%m-%d_%H.%M.%S.mkv`, still count
+with their time from the name.
+
 **Retention is per-camera days with a global size cap behind it.** Days express
 intent, the cap is the guarantee: a camera that simply gets busier produces more
 bytes for the same number of days, so intent alone does not bound size.
 
-Per-second pulse history follows the camera’s event retention, with a 14-day horizon when event retention is unlimited. Sweep markers follow the source segment horizon.
+Per-second pulse history follows the camera’s event retention, with a 14-day horizon when event retention is unlimited. Sweep markers follow the source segment horizon; a numbered segment's marker goes when its file does.
 
 **Recording never re-encodes.** `continuous` adds a second `-c copy` output sink
 to the same ffmpeg process, taking the camera's own packets to disk without ever

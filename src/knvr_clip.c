@@ -12,6 +12,8 @@
 
 #include "knvr_paths.h"
 
+#include "kilix_rtsp.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <math.h>
@@ -64,58 +66,59 @@ bool knvr_clip_segment_started(const char *name, time_t *out)
     return *out != (time_t)-1;
 }
 
+/*
+ * A camera's segments, oldest start first, from the recorder's index:
+ * the start of a numbered segment is not in its name, and only the index
+ * says which segment is still being written.  `directory` receives where
+ * they are.  NULL when the directory cannot be read.
+ */
+krtsp_segment *knvr_clip_segments(const char *camera, char *directory,
+                                  size_t size, size_t *count)
+{
+    char segments[KNVR_PATH_MAX];
+    int length;
+
+    *count = 0u;
+    if (camera == NULL || !knvr_paths_subdir(segments, sizeof(segments), "segments")) {
+        return NULL;
+    }
+    length = snprintf(directory, size, "%s/%s", segments, camera);
+    if (length < 0 || (size_t)length >= size) {
+        return NULL;
+    }
+    return krtsp_segments_list(directory, count);
+}
+
+/* The last segment that had already begun at `at`, and when it began.
+ * The one still being written is a legitimate answer - an event that just
+ * closed is usually inside it - and copying from a growing file is fine,
+ * because -c copy reads what is there. */
 static bool segment_preceding(const char *camera, int64_t at, char *out,
-                                size_t size)
+                              size_t size, int64_t *start)
 {
     char directory[KNVR_PATH_MAX];
-    char segments[KNVR_PATH_MAX];
-    DIR *handle;
-    struct dirent *entry;
-    time_t best = 0;
-    bool found = false;
+    size_t count = 0u;
+    krtsp_segment *all;
+    const krtsp_segment *best = NULL;
 
     if (camera == NULL || out == NULL) {
         return false;
     }
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) {
+    all = knvr_clip_segments(camera, directory, sizeof(directory), &count);
+    if (all == NULL) {
         return false;
     }
-    if (snprintf(directory, sizeof(directory), "%s/%s", segments, camera) < 0) {
-        return false;
-    }
-    handle = opendir(directory);
-    if (handle == NULL) {
-        return false;
-    }
-    while ((entry = readdir(handle)) != NULL) {
-        char candidate[KNVR_PATH_MAX];
-        struct stat info;
-        time_t started = 0;
-
-        if (entry->d_name[0] == '.') {
-            continue;
-        }
-        if (snprintf(candidate, sizeof(candidate), "%s/%s", directory,
-                     entry->d_name) < 0) {
-            continue;
-        }
-        if (stat(candidate, &info) != 0 || !S_ISREG(info.st_mode)) {
-            continue;
-        }
-        if (!knvr_clip_segment_started(entry->d_name, &started)) {
-            continue;
-        }
-        /* The last segment that had already begun.  The one still being
-         * written is a legitimate answer - an event that just closed is
-         * usually inside it - and copying from a growing file is fine,
-         * because -c copy reads what is there. */
-        if (started <= (time_t)at && started > best) {
-            best = started;
-            (void)snprintf(out, size, "%s", candidate);
-            found = true;
+    for (size_t i = 0u; i < count; i++) {
+        if ((int64_t)all[i].start <= at) {
+            best = &all[i];
         }
     }
-    (void)closedir(handle);
+    bool found = best != NULL &&
+                 snprintf(out, size, "%s/%s", directory, best->name) > 0;
+    if (found && start != NULL) {
+        *start = (int64_t)best->start;
+    }
+    free(all);
     return found;
 }
 
@@ -157,24 +160,30 @@ static double video_seconds(const char *path)
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? end : 0;
 }
 
+bool knvr_clip_segment_at(const char *camera, int64_t at, char *out,
+                          size_t size, int64_t *start)
+{
+    int64_t began = 0;
+
+    if (!segment_preceding(camera, at, out, size, &began)) return false;
+    if (start != NULL) *start = began;
+    return (double)(at - began) < video_seconds(out);
+}
+
 bool knvr_clip_segment_covering(const char *camera, int64_t at, char *out, size_t size)
 {
-    if (!segment_preceding(camera, at, out, size)) return false;
-    const char *name = strrchr(out, '/');
-    time_t start;
-    return name && knvr_clip_segment_started(name + 1, &start) &&
-           (double)(at - start) < video_seconds(out);
+    return knvr_clip_segment_at(camera, at, out, size, NULL);
 }
 
 bool knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
 {
-    char segments[KNVR_PATH_MAX];
     char directory[KNVR_PATH_MAX];
-    DIR *handle;
-    struct dirent *entry;
     const int64_t ended = event != NULL && event->ended > 0 ? event->ended
                                                             : 0;
-    bool rotated = false;
+    const krtsp_segment *holding = NULL;
+    bool later = false;
+    size_t count = 0u;
+    krtsp_segment *all;
 
     if (event == NULL) {
         return false;
@@ -182,47 +191,37 @@ bool knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
     if (ended > 0 && now - ended >= (int64_t)patience) {
         return true;
     }
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
-        snprintf(directory, sizeof(directory), "%s/%s", segments,
-                 event->camera) < 0) {
+    all = knvr_clip_segments(event->camera, directory, sizeof(directory), &count);
+    if (all == NULL) {
         return true;   /* nothing to wait for */
     }
-    handle = opendir(directory);
-    if (handle == NULL) {
-        return true;
-    }
-    while ((entry = readdir(handle)) != NULL && !rotated) {
-        time_t started = 0;
-
-        if (entry->d_name[0] == '.') {
-            continue;
+    for (size_t i = 0u; i < count; i++) {
+        if ((int64_t)all[i].start <= ended) {
+            holding = &all[i];
+        } else {
+            later = true;
         }
-        if (!knvr_clip_segment_started(entry->d_name, &started)) {
-            continue;
-        }
-        /* A segment that began after the event ended means the one
-         * holding it has been closed. */
-        struct stat info;
-        rotated = (int64_t)started > ended &&
-                  fstatat(dirfd(handle), entry->d_name, &info, 0) == 0 &&
-                  S_ISREG(info.st_mode);
     }
-    (void)closedir(handle);
-    return rotated;
+    /* Ready once the writer has closed the segment holding the end of the
+     * event, which its index says outright; or when nothing holds it and
+     * footage after it exists, so nothing ever will. */
+    bool ready = holding != NULL ? holding->finalized : later;
+    free(all);
+    return ready;
 }
 
 /* Where the clip goes, and how far into the segment it starts. */
 static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size,
                      char *output, size_t output_size, long *offset,
-                     long long *duration)
+                     long long *duration, int64_t *first)
 {
     char clips[KNVR_PATH_MAX];
 
     if (event == NULL ||
         (!segment_preceding(event->camera, event->started - PREROLL_SECONDS,
-                                     segment, segment_size) &&
+                            segment, segment_size, first) &&
          !segment_preceding(event->camera, event->started, segment,
-                                     segment_size))) {
+                            segment_size, first))) {
         return false;
     }
     if (!knvr_paths_subdir(clips, sizeof(clips), "clips") ||
@@ -230,38 +229,35 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
                  (long long)event->id) < 0) {
         return false;
     }
-    time_t first;
-    const char *name = strrchr(segment, '/');
-    if (name == NULL || !knvr_clip_segment_started(name + 1, &first)) return false;
     int64_t from = event->started - PREROLL_SECONDS;
-    if (from < (int64_t)first) from = (int64_t)first;
-    *offset = (long)(from - first);
+    if (from < *first) from = *first;
+    *offset = (long)(from - *first);
     *duration = (event->ended > event->started ? event->ended :
                  event->started + PREROLL_SECONDS) - from;
     return true;
 }
 
 /* The concat demuxer resolves each source explicitly, including the first
- * segment's keyframe-aligned seek. Its manifest is private to the encoder. */
-static bool clip_manifest(FILE *list, const char *first, long offset, int64_t trigger, int64_t end)
+ * segment's keyframe-aligned seek. Its manifest is private to the encoder.
+ * Segments follow in order of their recorded start, from the index. */
+static bool clip_manifest(FILE *list, const char *camera, const char *first,
+                          long offset, int64_t trigger, int64_t end)
 {
     char directory[KNVR_PATH_MAX];
     const char *slash = strrchr(first, '/');
+    size_t count = 0u;
+    krtsp_segment *all;
+
     if (slash == NULL || strchr(first, '\n') || strchr(first, '\r')) return false;
-    size_t length = (size_t)(slash - first);
-    memcpy(directory, first, length);
-    directory[length] = '\0';
-    struct dirent **entries = NULL;
-    int count = scandir(directory, &entries, NULL, alphasort);
-    if (count < 0) return false;
+    all = knvr_clip_segments(camera, directory, sizeof(directory), &count);
+    if (all == NULL) return false;
     bool started = false, gap = false, wrote = false;
     double covered = 0;
-    for (int i = 0; i < count; i++) {
-        const char *name = entries[i]->d_name;
-        time_t at;
+    for (size_t i = 0u; i < count; i++) {
+        const char *name = all[i].name;
+        const int64_t at = (int64_t)all[i].start;
         if (strcmp(name, slash + 1) == 0) started = true;
-        if (started && knvr_clip_segment_started(name, &at) && (int64_t)at < end &&
-            !strchr(name, '\n') && !strchr(name, '\r')) {
+        if (started && at < end && !strchr(name, '\n') && !strchr(name, '\r')) {
             char path[KNVR_PATH_MAX];
             int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
             double stop = (n >= 0 && (size_t)n < sizeof(path))
@@ -278,15 +274,14 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t tr
                     else fputc(*c, list);
                 }
                 fputs("'\n", list);
-                if (strcmp(name, slash + 1) == 0 && offset > 0)
+                if (first_file && offset > 0)
                     fprintf(list, "inpoint %ld\n", offset);
                 if (stop > (double)end)
                     fprintf(list, "outpoint %lld\n", (long long)(end - at));
             }
         }
-        free(entries[i]);
     }
-    free(entries);
+    free(all);
     return wrote && !gap && covered >= (double)end && !ferror(list) && fseek(list, 0, SEEK_SET) == 0;
 }
 
@@ -294,16 +289,15 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t tr
  * Preserve a reference video packet and its wall-clock time, so readers
  * can recover the clip timeline even after the source segment expires.
  * Failure to probe must never prevent recording the event. */
-static void clip_anchor(const char *segment, int64_t event_at, char *tag, size_t size)
+static void clip_anchor(const char *segment, int64_t epoch, int64_t event_at,
+                        char *tag, size_t size)
 {
-    const char *slash = strrchr(segment, '/');
     char interval[64], response[256], hash[65];
     double pts, origin;
-    time_t epoch;
     int p[2], status = 0;
     pid_t probe, waited;
 
-    if (slash == NULL || !knvr_clip_segment_started(slash + 1, &epoch) || pipe(p) != 0) {
+    if (pipe(p) != 0) {
         return;
     }
     (void)snprintf(interval, sizeof(interval), "%lld%%+#1", (long long)(event_at - epoch));
@@ -351,10 +345,11 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
     char duration[32];
     long offset = 0;
     long long seconds = 0;
+    int64_t first = 0;
     pid_t child;
 
     if (!plan_cut(event, segment, sizeof(segment), output, sizeof(output),
-                  &offset, &seconds)) {
+                  &offset, &seconds, &first)) {
         return -1;
     }
     (void)snprintf(duration, sizeof(duration), "%lld", seconds);
@@ -364,7 +359,7 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
     }
     if (child == 0) {
         char tag[160] = "kilix_anchor=";
-        clip_anchor(segment, event->started, tag, sizeof(tag));
+        clip_anchor(segment, first, event->started, tag, sizeof(tag));
         /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
          * and discarding everything up to the offset. */
         char temporary[KNVR_PATH_MAX];
@@ -378,7 +373,8 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
             FILE *list = tmpfile();
             int64_t end = event->ended > event->started ? event->ended :
                           event->started + PREROLL_SECONDS;
-            if (list == NULL || !clip_manifest(list, segment, offset, event->started, end) ||
+            if (list == NULL ||
+                !clip_manifest(list, event->camera, segment, offset, event->started, end) ||
                 dup2(fileno(list), STDIN_FILENO) < 0) _exit(1);
             (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
                          "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",

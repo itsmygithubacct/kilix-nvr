@@ -1776,6 +1776,47 @@ bool knvr_store_prune_swept_before(knvr_store *store, const char *camera, int64_
     return ok || fail_sqlite(store, "cannot prune sweep markers");
 }
 
+bool knvr_store_prune_swept_missing(knvr_store *store, const char *camera,
+                                    const char *const *present, size_t count)
+{
+    sqlite3_stmt *st = NULL;
+    bool ok;
+
+    if (!store || !camera || (count > 0u && !present)) return false;
+    if (sqlite3_exec(store->db,
+                     "SAVEPOINT swept_missing;"
+                     "CREATE TEMP TABLE IF NOT EXISTS swept_present(name TEXT PRIMARY KEY);"
+                     "DELETE FROM swept_present;", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot prune sweep markers");
+    ok = sqlite3_prepare_v2(store->db, "INSERT OR IGNORE INTO swept_present VALUES(?1)",
+                            -1, &st, NULL) == SQLITE_OK;
+    for (size_t i = 0u; ok && i < count; i++) {
+        sqlite3_reset(st);
+        sqlite3_bind_text(st, 1, present[i], -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    if (ok) {
+        ok = sqlite3_prepare_v2(store->db,
+                                "DELETE FROM swept WHERE camera=?1 AND segment GLOB "
+                                "'[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9]"
+                                "[0-9][0-9][0-9]Z-*' AND segment NOT IN "
+                                "(SELECT name FROM swept_present)", -1, &st, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+        }
+        sqlite3_finalize(st);
+    }
+    if (ok && sqlite3_exec(store->db, "DELETE FROM swept_present; RELEASE swept_missing;",
+                           NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    (void)sqlite3_exec(store->db, "ROLLBACK TO swept_missing; RELEASE swept_missing;",
+                       NULL, NULL, NULL);
+    return fail_sqlite(store, "cannot prune sweep markers");
+}
+
 bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
                             int64_t now)
 {

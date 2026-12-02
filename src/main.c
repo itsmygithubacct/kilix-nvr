@@ -1192,6 +1192,24 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                                  &result)) ok = false;
     segments_removed = result.media_removed;
     bytes_freed += result.bytes_freed;
+    /* Sweep progress for numbered segments goes with their files. */
+    for (size_t i = 0u; !dry_run && i < count; i++) {
+        char directory[KNVR_PATH_MAX];
+        size_t present = 0u;
+        krtsp_segment *all = knvr_clip_segments(cameras[i].name, directory,
+                                                sizeof(directory), &present);
+        const char **names = all != NULL
+                                 ? malloc((present ? present : 1u) * sizeof(*names))
+                                 : NULL;
+
+        if (names != NULL) {
+            for (size_t n = 0u; n < present; n++) names[n] = all[n].name;
+            if (!knvr_store_prune_swept_missing(store, cameras[i].name, names, present))
+                ok = false;
+        }
+        free(names);
+        free(all);
+    }
     (void)printf("%s %zu event%s, %zu snapshot%s and %zu segment%s, "
                  "%.1f MB\n",
                  dry_run ? "would remove" : "removed", events_removed,

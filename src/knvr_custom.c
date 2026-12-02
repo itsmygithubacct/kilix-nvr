@@ -13,6 +13,8 @@
 #include "knvr_custom.h"
 #include "knvr_paths.h"
 
+#include "kilix_rtsp.h"
+
 #include <ctype.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -777,7 +779,7 @@ void knvr_custom_poll(knvr_custom *custom, knvr_store *store, bool verbose,
 
 /* --------------------------------- sweep --------------------------------- */
 
-/* Segment names are local start times, as the segmenter writes them. */
+/* Old segment names are local start times, as the segmenter wrote them. */
 static int64_t segment_start(const char *file, const struct stat *info)
 {
     struct tm when;
@@ -952,6 +954,12 @@ typedef struct sweep_queue {
     size_t count, capacity;
 } sweep_queue;
 
+static int by_name(const void *left, const void *right)
+{
+    return strcmp(((const krtsp_segment *)left)->name,
+                  ((const krtsp_segment *)right)->name);
+}
+
 static int job_order(const void *left, const void *right)
 {
     const sweep_job *a = left, *b = right;
@@ -969,6 +977,12 @@ static bool collect_jobs(knvr_store *store, const char *root,
     snprintf(directory, sizeof(directory), "%s/%.*s", root, KNVR_NAME_MAX - 1, policy->camera);
     DIR *dir = opendir(directory);
     if (dir == NULL) { return errno == ENOENT; }
+    /* The recorder's index: when each segment began, and whether its
+     * writer has closed it.  Numbered names say neither. */
+    size_t indexed = 0u;
+    krtsp_segment *inventory = krtsp_segments_list(directory, &indexed);
+    if (inventory == NULL) { closedir(dir); return false; }
+    qsort(inventory, indexed, sizeof(*inventory), by_name);
     const size_t first = queue->count;
     int64_t origin = INT64_MAX;
     bool ok = true;
@@ -984,9 +998,17 @@ static bool collect_jobs(knvr_store *store, const char *root,
             ok = false;
             break;
         }
+        krtsp_segment key;
+        (void)snprintf(key.name, sizeof(key.name), "%s", entry->d_name);
+        const krtsp_segment *known = bsearch(&key, inventory, indexed,
+                                             sizeof(*inventory), by_name);
         if (job.next < 0 || fstatat(dirfd(dir), entry->d_name, &info, 0) != 0 ||
-            !S_ISREG(info.st_mode) || info.st_size == 0 ||
-            time(NULL) - info.st_mtime < SEGMENT_SETTLE_SECONDS) { continue; }
+            !S_ISREG(info.st_mode) || info.st_size == 0) { continue; }
+        /* A numbered segment is ready when its writer has closed it; for
+         * anything else, a quiet spell is the only sign there is. */
+        if (known != NULL && !known->legacy ? !known->finalized
+                                            : time(NULL) - info.st_mtime <
+                                                  SEGMENT_SETTLE_SECONDS) { continue; }
         if (queue->count == queue->capacity) {
             size_t capacity = queue->capacity ? queue->capacity * 2 : 128;
             if (capacity < queue->capacity || capacity > SIZE_MAX / sizeof(job)) {
@@ -999,11 +1021,13 @@ static bool collect_jobs(knvr_store *store, const char *root,
             queue->capacity = capacity;
         }
         memcpy(job.file, entry->d_name, n + 1);
-        job.start = segment_start(job.file, &info);
+        job.start = known != NULL ? (int64_t)known->start
+                                  : segment_start(job.file, &info);
         if (job.start < origin) { origin = job.start; }
         queue->jobs[queue->count++] = job;
     }
     closedir(dir);
+    free(inventory);
     if (ok && first < queue->count) {
         ok = knvr_store_sweep_origin(store, policy->camera, policy->name, &origin);
         for (size_t i = first; ok && i < queue->count; ++i) {

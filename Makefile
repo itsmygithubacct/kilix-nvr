@@ -52,6 +52,7 @@ VENDOR_SOURCES := \
 	$(RTSP)/src/krtsp_config.c \
 	$(RTSP)/src/krtsp_exec.c \
 	$(RTSP)/src/krtsp_tls.c \
+	$(RTSP)/src/krtsp_record.c \
 	$(MOTION)/src/kilix_motion_detect.c \
 	$(MASK)/src/kilix_mask.c \
 	$(KSD)/src/kilix_sound_detect.c \

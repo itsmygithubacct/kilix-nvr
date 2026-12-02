@@ -107,6 +107,35 @@ class Schedule(unittest.TestCase):
         self.assertEqual(self.tl.capture(now=day.replace(hour=15, minute=15), extract=extract), [])
         self.assertEqual(len(self.tl.list("cam")), 2)
 
+    def test_numbered_segments_take_their_time_from_the_index(self):
+        """The session name says when the recorder started, not when a
+        segment began; the index says that. Old names are still read."""
+        calls = []
+
+        def extract(seg, offset, out):
+            calls.append((seg.name, round(offset)))
+            out.write_bytes(b"jpg")
+            return True
+
+        folder = self.root / "segments" / "cam"
+        segment(self.root, "cam", dt.datetime(2026, 12, 1, 14, 59, 30))
+        session = "20261201T000000Z-0000000c"
+        ns = lambda when: int(when.timestamp()) * 10**9
+        starts = [dt.datetime(2026, 12, 2, 14, 59), dt.datetime(2026, 12, 2, 15, 1),
+                  dt.datetime(2026, 12, 2, 15, 1, 0, 400000)]
+        lines = [f"kilix-segments 1 {session}"]
+        for n, start in enumerate(starts):
+            (folder / f"{session}-{n:06d}.mkv").write_bytes(b"x")
+            end = starts[n + 1] if n + 1 < len(starts) else start + dt.timedelta(seconds=30)
+            lines.append(f"done {n} {ns(start) + start.microsecond * 1000} "
+                         f"{ns(end) + end.microsecond * 1000}")
+        (folder / f".{session}.kseg").write_text("\n".join(lines) + "\n")
+        taken = self.tl.capture(now=dt.datetime(2026, 12, 2, 15, 5), extract=extract)
+        self.assertEqual([w for _, w, _ in taken],
+                         [dt.datetime(2026, 12, 1, 15), dt.datetime(2026, 12, 2, 15)])
+        self.assertEqual(calls, [("2026-12-01_14.59.30.mkv", 30),
+                                 (f"{session}-000000.mkv", 60)])
+
     def test_no_picture_without_video_for_the_slot(self):
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 0, 0))
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 1, 0))

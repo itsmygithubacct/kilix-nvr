@@ -151,11 +151,14 @@ exec {FFMPEG} "$@"
         self.assertIn(f"event {event} opened", output)
         self.assertIn(f"event {event} closed", output)
 
-        # Rotated: more than one segment, each named for when it began.
-        segments = sorted((self.root / f"nvr/segments/{self.camera}").glob("*.mkv"))
+        # Rotated: more than one segment, each numbered within its session,
+        # with the session's index beside them.
+        folder = self.root / f"nvr/segments/{self.camera}"
+        segments = sorted(folder.glob("*.mkv"))
         self.assertGreaterEqual(len(segments), 2, segments)
         for segment in segments:
-            self.assertRegex(segment.name, r"^\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d\.mkv$")
+            self.assertRegex(segment.name, r"^\d{8}T\d{6}Z-[0-9a-f]{8}-\d{6}\.mkv$")
+            self.assertTrue((folder / f".{segment.name[:25]}.kseg").is_file())
 
         # Indexed with the frame that opened it, the best detection, and a
         # clip that is real video of roughly the event's length.

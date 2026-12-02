@@ -31,6 +31,10 @@
 #include <sys/types.h>
 #include <time.h>
 
+#include "kilix_rtsp.h"
+
+/* The start of a segment named by the recorder's old wall-clock pattern.
+ * Numbered segments carry no time in their names: see knvr_clip_segments. */
 bool knvr_clip_segment_started(const char *name, time_t *out);
 
 /* The segment file containing a moment, or false when nothing covers it. */
@@ -40,6 +44,19 @@ extern "C" {
 
 bool knvr_clip_segment_covering(
     const char *camera, int64_t at, char *out, size_t size);
+
+/* The same, with the wall-clock second the segment began. */
+bool knvr_clip_segment_at(
+    const char *camera, int64_t at, char *out, size_t size, int64_t *start);
+
+/*
+ * A camera's segments, oldest start first, with the times and finished
+ * state the recorder's index gives them (krtsp_segments_list), old-style
+ * names included.  `directory` receives their directory.  The caller
+ * frees the array; NULL when the directory cannot be read.
+ */
+krtsp_segment *knvr_clip_segments(
+    const char *camera, char *directory, size_t size, size_t *count);
 
 /*
  * Cut an event and index it, waiting for ffmpeg.

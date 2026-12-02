@@ -421,6 +421,11 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
  * camera's segments are kept, not its findings); 0 keeps it. */
 bool knvr_store_prune_pulse(knvr_store *store, const char *camera, int64_t before);
 bool knvr_store_prune_swept_before(knvr_store *store, const char *camera, int64_t before);
+/* Forget sweep progress for every numbered segment of `camera` not among
+ * the `count` names still on disk.  Its name carries no date for the rule
+ * above to compare, so it goes when its file does. */
+bool knvr_store_prune_swept_missing(knvr_store *store, const char *camera,
+                                    const char *const *present, size_t count);
 bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
                             int64_t now);
 

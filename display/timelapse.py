@@ -23,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 
+from archive import scan_segments
+
 DEFAULT = {"times": ["15:00"]}
 CATCH_UP_DAYS = 2
 SEGMENT = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d)\.(mkv|mp4|ts)$")
@@ -143,13 +145,15 @@ class Timelapse:
         return folder
 
     def segments(self, camera):
+        """(local start, path), oldest first: numbered segments from the
+        recorder's index, old-style ones from their names."""
         folder = self.camera_dir(self.root / "segments", camera)
         if not folder.is_dir():
             return []
-        found = []
+        found = [(dt.datetime.fromtimestamp(s.start), s.path) for s in scan_segments(folder)]
         for p in folder.iterdir():
             m = SEGMENT.match(p.name)
-            if m:
+            if m and m[2] != "mkv":    # .mkv ones were listed above
                 found.append((dt.datetime.strptime(m[1], STAMP), p))
         return sorted(found)
 

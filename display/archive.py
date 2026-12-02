@@ -20,6 +20,9 @@ import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
+from collections import namedtuple
+import errno
+import fcntl
 
 ROOT = Path(
     os.environ.get("KILIX_NVR_HOME") or "~/.local/gpu_terminal/kilix-nvr"
@@ -105,22 +108,162 @@ def drawn_frame(camera, at):
     return path if path.is_file() else None
 
 
+# -- recorded segments ---------------------------------------------------
+#
+# The recorder names each segment by its session and a number,
+# <session>-000000.mkv, and keeps the wall-clock times beside them in
+# .<session>.kseg: an append-only index that is also the session's lease,
+# locked while the recorder lives. A name is an identity, not a time, so
+# the time comes from the index. Files named by the old pattern,
+# %Y-%m-%d_%H.%M.%S.mkv, keep their time from the name in local time.
+# This mirrors krtsp_segments_list() in third_party/kilix-rtsp, and lives
+# here because this file is also run alone, piped to a remote python3.
+
+SEGMENT_NUMBERED = re.compile(r"^(\d{8}T\d{6}Z-[0-9a-f]{8})-(\d{6,9})\.mkv$")
+SEGMENT_INDEX = re.compile(r"^\.(\d{8}T\d{6}Z-[0-9a-f]{8})\.kseg$")
+SEGMENT_LEGACY = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d)\.mkv$")
+SEGMENT_STAMP = "%Y-%m-%d_%H.%M.%S"
+SEGMENT_MAGIC = "kilix-segments 1"
+# Matches KRTSP_SEGMENT_QUIET_SECONDS: an unindexed file is closed once
+# nothing has written it for this long.
+SEGMENT_QUIET_SECONDS = 600
+
+# start and end are epoch seconds (floats); end is the last write so far
+# while a segment is still being recorded.
+Segment = namedtuple("Segment", "start end finalized legacy path")
+
+
+def _read_index(folder, session):
+    """(live, {number: (start_ns, end_ns or None)}) or None without an index."""
+    try:
+        fd = os.open(folder / f".{session}.kseg", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            live = False
+        except OSError as error:
+            if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise
+            live = True
+        with os.fdopen(os.dup(fd), "r", errors="replace") as stream:
+            text = stream.read()
+    finally:
+        os.close(fd)
+    lines = text.split("\n")
+    if not lines or lines[0] != f"{SEGMENT_MAGIC} {session}":
+        return None
+    records = {}
+    for line in lines[1:-1]:      # the last piece is empty or a torn line
+        parts = line.split(" ")
+        try:
+            if parts[0] == "done" and len(parts) == 4:
+                records[int(parts[1])] = (int(parts[2]), int(parts[3]))
+            elif parts[0] == "open" and len(parts) == 3:
+                number = int(parts[1])
+                if records.get(number, (0, None))[1] is None:
+                    records[number] = (int(parts[2]), None)
+        except ValueError:
+            continue
+    return live, records
+
+
+def scan_segments(folder, now=None):
+    """Every segment in `folder`, oldest start first."""
+    now = time.time() if now is None else now
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    numbered, legacy, sessions = [], [], {}
+    for name in names:
+        match = SEGMENT_NUMBERED.match(name)
+        if match:
+            numbered.append((name, match[1], int(match[2])))
+            continue
+        match = SEGMENT_LEGACY.match(name)
+        if match:
+            legacy.append((name, match[1]))
+            continue
+        match = SEGMENT_INDEX.match(name)
+        if match:
+            sessions[match[1]] = None
+    highest = {}
+    for _, session, number in numbered:
+        highest[session] = max(highest.get(session, -1), number)
+    for session in list(sessions):
+        sessions[session] = _read_index(folder, session)
+
+    def quiet(info):
+        return info.st_mtime <= now and now - info.st_mtime >= SEGMENT_QUIET_SECONDS
+
+    found = []
+    for name, session, number in numbered:
+        path = folder / name
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        index = sessions.get(session)
+        record = index[1].get(number) if index else None
+        if index is None:
+            finalized = quiet(info)
+        elif not index[0]:
+            finalized = True
+        else:
+            finalized = (record is not None and record[1] is not None) or number < highest[session]
+        start = record[0] / 1e9 if record else info.st_mtime
+        end = record[1] / 1e9 if record and record[1] is not None else info.st_mtime
+        found.append(Segment(start, max(start, end), finalized, False, path))
+    for name, stamp in legacy:
+        path = folder / name
+        try:
+            info = path.lstat()
+            start = time.mktime(datetime.datetime.strptime(stamp, SEGMENT_STAMP).timetuple())
+        except (OSError, ValueError, OverflowError):
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        found.append(Segment(start, max(start, info.st_mtime), quiet(info), True, path))
+    return sorted(found, key=lambda s: (s.start, s.path.name))
+
+
 CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
+
+
+def recordings(camera):
+    """(start, end, path) of a camera's finished full-video segments, oldest first.
+
+    Times come from the recorder's index; a numbered segment counts once its
+    writer has closed it, an old-style one a little after its named start."""
+    rows = []
+    if Path(camera).name != camera:
+        return rows
+    now = time.time()
+    try:
+        found = scan_segments(ROOT / "segments" / camera, now)
+    except OSError:
+        return rows
+    for segment in found:
+        try:
+            if not segment.path.stat().st_size:
+                continue
+        except OSError:
+            continue
+        if segment.legacy:
+            if segment.start < now - 65:
+                rows.append((segment.start, segment.start + 60, str(segment.path)))
+        elif segment.finalized:
+            rows.append((segment.start, segment.end, str(segment.path)))
+    return rows
 
 
 def segments(camera):
     """(start, path) of a camera's retained full-video segments, oldest first."""
-    rows = []
-    if Path(camera).name != camera:
-        return rows
-    for path in (ROOT / "segments" / camera).glob("*.mkv"):
-        try:
-            start = datetime.datetime.strptime(path.stem, "%Y-%m-%d_%H.%M.%S").timestamp()
-            if path.stat().st_size and start < time.time() - 65:
-                rows.append((start, str(path)))
-        except (ValueError, OSError):
-            continue
-    return sorted(rows)
+    return [(start, path) for start, _, path in recordings(camera)]
 
 
 def candidates(camera, spec):
@@ -873,15 +1016,8 @@ def read_archive(action, camera="", stamp=""):
         return []
     if Path(camera).name != camera or camera not in cameras():
         return rows
-    for path in (ROOT / "segments" / camera).glob("*.mkv"):
-        try:
-            start = datetime.datetime.strptime(
-                path.stem, "%Y-%m-%d_%H.%M.%S"
-            ).timestamp()
-            if path.stat().st_size and start < time.time() - 65:
-                rows.append([start, start + 60, "Recording", str(path)])
-        except (ValueError, FileNotFoundError):
-            continue
+    for start, end, path in recordings(camera):
+        rows.append([start, end, "Recording", path])
     return rows
 
 

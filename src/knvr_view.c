@@ -666,16 +666,7 @@ static void replay_open(struct view *state, const knvr_event *event);
 static bool segment_at(const char *camera, int64_t when, char *out,
                        size_t size, int64_t *starts)
 {
-    time_t start;
-    if (!knvr_clip_segment_covering(camera, when, out, size)) {
-        return false;
-    }
-    const char *name = strrchr(out, '/');
-    if (name == NULL || !knvr_clip_segment_started(name + 1, &start)) {
-        return false;
-    }
-    *starts = (int64_t)start;
-    return true;
+    return knvr_clip_segment_at(camera, when, out, size, starts);
 }
 
 static bool retained_clip(const knvr_store *store, int64_t event_id,
