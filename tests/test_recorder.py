@@ -369,6 +369,26 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                              [(1700000001,)])
         self.assertEqual(run.stderr.count("synthetic audio outage"), 2)
 
+    def test_stream_errors_and_rejected_values_preserve_privacy(self):
+        marker = "synthetic-private-value"
+        for args in (("set", "cam1", "record=" + marker),
+                     ("detector", "add", "cam1", "model", "mode=" + marker)):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                self.command(*args)
+            self.assertNotIn(marker, failure.exception.stderr)
+        for mode, data, expected in ((0o644, "", "chmod 600"),
+                                     (0o600, "[invalid " + marker, "line 1"),
+                                     (None, "", "No such file")):
+            if mode is None:
+                self.sources.unlink()
+            else:
+                self.sources.write_text(data)
+                self.sources.chmod(mode)
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                self.command("watch", "cam1", "--seconds", "1")
+            self.assertIn(expected, failure.exception.stderr)
+            self.assertNotIn(marker, failure.exception.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

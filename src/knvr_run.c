@@ -225,18 +225,15 @@ static bool resolve_url(const char *name, bool prefer_sub, char *out,
                         size_t size)
 {
     krtsp_config *config = NULL;
-    char directory[1024];
-    char path[1088];
     char error[256];
     bool found = false;
 
-    if (!krtsp_paths_dir("config", directory, sizeof(directory))) {
-        return false;
-    }
-    if (snprintf(path, sizeof(path), "%s/cameras.conf", directory) < 0) {
-        return false;
-    }
-    if (!krtsp_config_load(&config, path, error, sizeof(error))) {
+    if (!krtsp_config_load(&config, NULL, error, sizeof(error))) {
+        int line;
+        if (sscanf(error, "line %d:", &line) == 1)
+            (void)fprintf(stderr, "kilix-nvr: invalid cameras.conf at line %d\n", line);
+        else
+            (void)fprintf(stderr, "kilix-nvr: %s\n", error);
         return false;
     }
     for (size_t i = 0u; i < krtsp_config_camera_count(config); i++) {
@@ -255,6 +252,7 @@ static bool resolve_url(const char *name, bool prefer_sub, char *out,
         break;
     }
     krtsp_config_free(config);
+    if (!found) (void)fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n", name);
     return found;
 }
 
@@ -407,8 +405,6 @@ static bool camera_start(camera_run *run, knvr_store *store, const knvr_camera *
         return false;
     }
     if (!resolve_url(run->name, true, run->url, sizeof(run->url))) {
-        (void)fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n",
-                      run->name);
         camera_release(run);
         return false;
     }

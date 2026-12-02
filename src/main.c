@@ -318,7 +318,7 @@ static int command_set(knvr_config *config, int argc, char **argv)
         const char *reason = NULL;
 
         if (!knvr_camera_set(&camera, argv[i], &reason)) {
-            (void)fprintf(stderr, "kilix-nvr: %s: %s\n", argv[i],
+            (void)fprintf(stderr, "kilix-nvr: invalid assignment: %s\n",
                           reason != NULL ? reason : "rejected");
             return 1;
         }
@@ -2021,7 +2021,7 @@ static int command_detector(knvr_config *config, int argc, char **argv)
             const char *reason = NULL;
 
             if (!knvr_detector_set(&detector, argv[i], &reason)) {
-                (void)fprintf(stderr, "kilix-nvr: %s: %s\n", argv[i],
+                (void)fprintf(stderr, "kilix-nvr: invalid assignment: %s\n",
                               reason != NULL ? reason : "refused");
                 return 2;
             }
