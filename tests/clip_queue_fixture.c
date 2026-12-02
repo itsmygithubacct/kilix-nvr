@@ -2,6 +2,7 @@
 #include "knvr_watch.h"
 #include "knvr_clip.h"
 #include <time.h>
+#include "kilix_sound_detect.h"
 
 static _Thread_local time_t tick;
 time_t __wrap_time(time_t *out);
@@ -52,4 +53,35 @@ bool __wrap_knvr_clip_finish(knvr_store *store, pid_t child, int64_t id,
     (void)path;
     *ok = child == id && knvr_store_add_media(store, id, "clip", "fixture.mkv");
     return true;
+}
+
+bool __wrap_ksd_open(ksd_listener **listener, const char *source, const ksd_options *options);
+void __wrap_ksd_close(ksd_listener *listener);
+bool __wrap_ksd_step(ksd_listener *listener, ksd_event *events, size_t capacity, size_t *count);
+const char *__wrap_ksd_error(const ksd_listener *listener);
+float __wrap_ksd_level(const ksd_listener *listener);
+
+bool __wrap_ksd_open(ksd_listener **listener, const char *source, const ksd_options *options)
+{
+    static char handle;
+    (void)source; (void)options;
+    *listener = (ksd_listener *)&handle;
+    return true;
+}
+void __wrap_ksd_close(ksd_listener *listener) { (void)listener; }
+bool __wrap_ksd_step(ksd_listener *listener, ksd_event *events, size_t capacity, size_t *count)
+{
+    (void)listener; (void)events; (void)capacity;
+    *count = 0;
+    return tick != 3 && tick != 14;
+}
+const char *__wrap_ksd_error(const ksd_listener *listener)
+{
+    (void)listener;
+    return "synthetic audio outage";
+}
+float __wrap_ksd_level(const ksd_listener *listener)
+{
+    (void)listener;
+    return tick == 1 ? 0.875f : 0.0f;
 }

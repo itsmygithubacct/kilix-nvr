@@ -359,6 +359,16 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.assertFalse((self.nvr / "state/events.db").exists())
         self.assertEqual(self.command("detector", "list", "--tsv").stdout, "")
 
+    def test_audio_peaks_and_separate_outages(self):
+        self.command("set", "cam1", "record=off", "sound_events=on")
+        run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
+                              "--no-publish", "--seconds", "19"], env=self.env,
+                             text=True, capture_output=True, check=True, timeout=10)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            self.assertEqual(db.execute("SELECT at FROM pulse WHERE audio > 0.8").fetchall(),
+                             [(1700000001,)])
+        self.assertEqual(run.stderr.count("synthetic audio outage"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -546,20 +546,15 @@ static bool write_ppm(const char *path, const uint8_t *bgra, int width,
 static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
                         float motion, float audio)
 {
-    if (motion > run->motion_peak) { run->motion_peak = motion; }
-    if (audio > run->sound_peak) { run->sound_peak = audio; }
-    if (run->second == 0) {
-        run->second = now;
-        return;
+    if (run->second != 0 && run->second != now) {
+        (void)knvr_store_pulse(store, run->name, run->second, run->motion_peak,
+                               run->sound_peak);
+        run->motion_peak = 0.0f;
+        run->sound_peak = 0.0f;
     }
-    if (now == run->second) {
-        return;
-    }
-    (void)knvr_store_pulse(store, run->name, run->second, run->motion_peak,
-                           run->sound_peak);
-    run->motion_peak = 0.0f;
-    run->sound_peak = 0.0f;
     run->second = now;
+    if (motion > run->motion_peak) run->motion_peak = motion;
+    if (audio > run->sound_peak) run->sound_peak = audio;
 }
 
 static void save_still(knvr_store *store, camera_run *run,
@@ -954,14 +949,14 @@ static bool event_write(camera_run *run, knvr_store *store, bool ok)
     return ok;
 }
 
-static void listen(camera_run *run, knvr_store *store, bool verbose)
+static float listen(camera_run *run, knvr_store *store, bool verbose)
 {
     ksd_event heard[KSD_CLASS_COUNT];
     size_t count = 0u;
 
     if (run->sound == NULL) {
         if (!run->wants_sound || time(NULL) < run->sound_retry_at) {
-            return;
+            return 0.0f;
         }
         if (!start_listener(run)) {
             if (run->sound_restarts == 0u)
@@ -974,12 +969,9 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
             }
             run->sound_retry_at = time(NULL) + run->sound_backoff;
             run->sound_restarts++;
-            return;
+            return 0.0f;
         }
-        if (run->sound_restarts > 0u && verbose) {
-            (void)printf("  %s: listening again\n", run->name);
-        }
-        return;
+        return 0.0f;
     }
     if (!ksd_step(run->sound, heard, KSD_CLASS_COUNT, &count)) {
         if (ksd_error(run->sound) != NULL) {
@@ -1001,14 +993,15 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
             run->sound_retry_at = time(NULL) + run->sound_backoff;
             run->sound_restarts++;
         }
-        return;
+        return 0.0f;
     }
     /* It answered, so whatever was wrong is over and the next outage
      * starts from the short delay again. */
     run->sound_backoff = 0;
-    if (ksd_level(run->sound) > run->sound_peak) {
-        run->sound_peak = ksd_level(run->sound);
+    if (run->sound_restarts > 0u && verbose) {
+        (void)printf("  %s: listening again\n", run->name);
     }
+    run->sound_restarts = 0u;
     for (size_t h = 0u; h < count; h++) {
         knvr_detection record;
         const int64_t at = (int64_t)time(NULL);
@@ -1038,6 +1031,7 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
                          record.score);
         }
     }
+    return ksd_level(run->sound);
 }
 
 /*
@@ -1102,7 +1096,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
     const int64_t now = (int64_t)time(NULL);
 
     archive_step(run);
-    listen(run, store, options->verbose);
+    float audio = listen(run, store, options->verbose);
     clips_step(run, store, options->verbose, false);
     if (run->watch == NULL) {
         return;
@@ -1111,11 +1105,11 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
                          &count)) {
         /* No new frame.  The second still has to turn over, or a quiet
          * camera's pulse stops rather than reading zero. */
-        write_pulse(run, store, now, 0.0f, 0.0f);
+        write_pulse(run, store, now, 0.0f, audio);
         return;
     }
     knvr_watch_get_stats(run->watch, &stats);
-    write_pulse(run, store, now, stats.motion_fraction, 0.0f);
+    write_pulse(run, store, now, stats.motion_fraction, audio);
 
     if (run->ring != NULL) {
         /* Published before anything is drawn on it: a viewer wants the
@@ -1579,6 +1573,9 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         knvr_watch_stats stats;
 
         if (runs[i].watch == NULL) continue;
+        if (runs[i].second != 0)
+            (void)knvr_store_pulse(store, runs[i].name, runs[i].second,
+                                   runs[i].motion_peak, runs[i].sound_peak);
         if (runs[i].event_id != 0) {
             const int64_t ended = (int64_t)time(NULL);
             if (event_write(&runs[i], store, knvr_store_event_close(store, runs[i].event_id, ended)))
