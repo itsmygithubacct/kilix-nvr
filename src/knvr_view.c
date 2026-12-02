@@ -1035,7 +1035,10 @@ static void draw_events(sr_canvas *canvas, const view *state, int x, int y,
                 "viewing does not record", DIM, 1.0f, 1);
         return;
     }
-    for (size_t i = 0u; i < state->event_count && row + 16 < y + height;
+    const size_t rows = height > 40 ? (size_t)((height - 41) / 18 + 1) : 0;
+    const size_t top = rows && state->event_picked >= rows
+                           ? state->event_picked - rows + 1 : 0;
+    for (size_t i = top; i < state->event_count && row + 16 < y + height;
          i++) {
         const knvr_event *event = &state->events[i];
         const time_t when = (time_t)event->started;
@@ -1072,6 +1075,8 @@ static void refresh_events(view *state)
     if (time(NULL) == state->events_read) {
         return;
     }
+    const int64_t picked = state->event_picked < state->event_count
+                               ? state->events[state->event_picked].id : 0;
     state->events_read = time(NULL);
     knvr_query_init(&query);
     query.limit = EVENTS_SHOWN;
@@ -1080,7 +1085,13 @@ static void refresh_events(view *state)
     if (state->event_count > EVENTS_SHOWN) {
         state->event_count = EVENTS_SHOWN;
     }
-    if (state->event_picked >= state->event_count) {
+    for (size_t i = 0; picked && i < state->event_count; i++) {
+        if (state->events[i].id == picked) {
+            state->event_picked = i;
+            return;
+        }
+    }
+    if (picked || state->event_picked >= state->event_count) {
         state->event_picked = 0u;
     }
 }

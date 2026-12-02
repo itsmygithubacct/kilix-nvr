@@ -95,6 +95,34 @@ static void check_compact_strip(void)
     sr_canvas_free(&frame);
 }
 
+static void check_sidebar(void)
+{
+    view state = {0};
+    int64_t id;
+    assert(knvr_store_open(&state.store, ":memory:"));
+    for (int i=0; i<40; i++) {
+        assert(knvr_store_event_open(state.store,"cam1",KNVR_TRIGGER_MOTION,100+i,&id));
+        assert(knvr_store_event_close(state.store,id,100+i));
+    }
+    refresh_events(&state);
+    state.event_picked=30;
+    int64_t picked=state.events[30].id;
+    assert(knvr_store_event_open(state.store,"cam1",KNVR_TRIGGER_MOTION,200,&id));
+    state.events_read=0;
+    refresh_events(&state);
+    assert(state.events[state.event_picked].id==picked);
+    sr_canvas frame;
+    assert(sr_canvas_init(&frame, 300, 140));
+    draw_events(&frame,&state,0,0,300,140);
+    bool found=false;
+    for(int y=0; y<140; y++) {
+        if ((frame.px[300*y+1] & 0xffffffu)==PICKED) found=true;
+    }
+    assert(found);
+    sr_canvas_free(&frame);
+    knvr_store_close(state.store);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -130,6 +158,7 @@ int main(void)
     check_file_end(state.store);
     check_attached_history(state.store);
     check_compact_strip();
+    check_sidebar();
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");
