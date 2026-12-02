@@ -48,7 +48,7 @@
  * as not, and makes the pre-roll offset negative, which clamps to zero
  * and quietly turns "ten seconds before" into "wherever this file began".
  */
-static bool segment_started(const char *name, time_t *out)
+bool knvr_clip_segment_started(const char *name, time_t *out)
 {
     struct tm parts;
     const char *rest;
@@ -102,7 +102,7 @@ static bool segment_preceding(const char *camera, int64_t at, char *out,
         if (stat(candidate, &info) != 0 || !S_ISREG(info.st_mode)) {
             continue;
         }
-        if (!segment_started(entry->d_name, &started)) {
+        if (!knvr_clip_segment_started(entry->d_name, &started)) {
             continue;
         }
         /* The last segment that had already begun.  The one still being
@@ -162,7 +162,7 @@ bool knvr_clip_segment_covering(const char *camera, int64_t at, char *out, size_
     if (!segment_preceding(camera, at, out, size)) return false;
     const char *name = strrchr(out, '/');
     time_t start;
-    return name && segment_started(name + 1, &start) &&
+    return name && knvr_clip_segment_started(name + 1, &start) &&
            (double)(at - start) < video_seconds(out);
 }
 
@@ -197,7 +197,7 @@ bool knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
         if (entry->d_name[0] == '.') {
             continue;
         }
-        if (!segment_started(entry->d_name, &started)) {
+        if (!knvr_clip_segment_started(entry->d_name, &started)) {
             continue;
         }
         /* A segment that began after the event ended means the one
@@ -229,7 +229,7 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
     }
     time_t first;
     const char *name = strrchr(segment, '/');
-    if (name == NULL || !segment_started(name + 1, &first)) return false;
+    if (name == NULL || !knvr_clip_segment_started(name + 1, &first)) return false;
     int64_t from = event->started - PREROLL_SECONDS;
     if (from < (int64_t)first) from = (int64_t)first;
     *offset = (long)(from - first);
@@ -257,7 +257,7 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t tr
         const char *name = entries[i]->d_name;
         time_t at;
         if (strcmp(name, slash + 1) == 0) started = true;
-        if (started && segment_started(name, &at) && (int64_t)at < end &&
+        if (started && knvr_clip_segment_started(name, &at) && (int64_t)at < end &&
             !strchr(name, '\n') && !strchr(name, '\r')) {
             char path[KNVR_PATH_MAX];
             int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
@@ -300,7 +300,7 @@ static void clip_anchor(const char *segment, int64_t event_at, char *tag, size_t
     int p[2], status = 0;
     pid_t probe, waited;
 
-    if (slash == NULL || !segment_started(slash + 1, &epoch) || pipe(p) != 0) {
+    if (slash == NULL || !knvr_clip_segment_started(slash + 1, &epoch) || pipe(p) != 0) {
         return;
     }
     (void)snprintf(interval, sizeof(interval), "%lld%%+#1", (long long)(event_at - epoch));

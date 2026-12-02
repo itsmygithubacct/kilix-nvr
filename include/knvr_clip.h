@@ -29,6 +29,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
+#include <time.h>
+
+bool knvr_clip_segment_started(const char *name, time_t *out);
 
 /* The segment file containing a moment, or false when nothing covers it. */
 bool knvr_clip_segment_covering(

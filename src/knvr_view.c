@@ -17,6 +17,7 @@
 #include "knvr_view.h"
 
 #include "knvr_run.h"
+#include "knvr_clip.h"
 
 #include "knvr_paths.h"
 #include "knvr_strip.h"
@@ -550,63 +551,35 @@ static void view_detect(view *state)
 struct view;
 static void replay_open(struct view *state, const knvr_event *event);
 
-/*
- * The segment covering a moment, and when that segment starts.
- *
- * Segments are named by the clock and the filesystem is authoritative, so
- * this reads the directory rather than an index: the segmenter writes
- * files without telling anyone, and an index that can disagree with the
- * disk is worse than no index.  mtime is when the segment was closed, so
- * its start is that less its duration - measured, not assumed, because a
- * segment cut short by a restart is shorter than the setting.
- */
 static bool segment_at(const char *camera, int64_t when, char *out,
                        size_t size, int64_t *starts)
 {
-    char segments[KNVR_PATH_MAX];
-    char directory[KNVR_PATH_MAX];
-    DIR *handle;
-    struct dirent *entry;
-    time_t best = 0;
-    bool found = false;
+    time_t start;
+    if (!knvr_clip_segment_covering(camera, when, out, size)) {
+        return false;
+    }
+    const char *name = strrchr(out, '/');
+    if (name == NULL || !knvr_clip_segment_started(name + 1, &start)) {
+        return false;
+    }
+    *starts = (int64_t)start;
+    return true;
+}
 
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) {
+static bool retained_clip(const knvr_store *store, int64_t event_id,
+                          char *path, size_t size)
+{
+    knvr_media media[8];
+    size_t count = 0;
+    if (event_id <= 0 || !knvr_store_media(store, event_id, media, 8, &count)) {
         return false;
     }
-    if (snprintf(directory, sizeof(directory), "%s/%s", segments, camera) < 0) {
-        return false;
-    }
-    handle = opendir(directory);
-    if (handle == NULL) {
-        return false;
-    }
-    while ((entry = readdir(handle)) != NULL) {
-        char candidate[KNVR_PATH_MAX];
-        struct stat info;
-
-        if (entry->d_name[0] == '.') {
-            continue;
-        }
-        if (snprintf(candidate, sizeof(candidate), "%s/%s", directory,
-                     entry->d_name) < 0) {
-            continue;
-        }
-        if (stat(candidate, &info) != 0 || !S_ISREG(info.st_mode)) {
-            continue;
-        }
-        if (info.st_mtime <= (time_t)when + 90 && info.st_mtime > best) {
-            best = info.st_mtime;
-            (void)snprintf(out, size, "%s", candidate);
-            found = true;
+    for (size_t i = 0; i < count && i < 8; i++) {
+        if (strcmp(media[i].kind, "clip") == 0 && access(media[i].path, R_OK) == 0) {
+            return snprintf(path, size, "%s", media[i].path) < (int)size;
         }
     }
-    (void)closedir(handle);
-    if (found && starts != NULL) {
-        /* A segment is a minute by default; its start is its close less
-         * that.  Approximate, and the strip cursor is honest about it. */
-        *starts = (int64_t)best - 60;
-    }
-    return found;
+    return false;
 }
 
 /*
@@ -703,7 +676,9 @@ static void replay_open(struct view *state, const knvr_event *event)
                    (int)sizeof(back->camera) - 1, event->camera);
     back->event_at = event->started;
     back->at = event->started;
-    if (!segment_at(event->camera, event->started, back->segment,
+    if (retained_clip(state->store, event->id, back->segment, sizeof(back->segment))) {
+        starts = event->started - 10;
+    } else if (!segment_at(event->camera, event->started, back->segment,
                     sizeof(back->segment), &starts)) {
         /* Said rather than silently doing nothing: "there is no footage"
          * is the answer, and a camera on stills has none by design.  The
