@@ -10,6 +10,7 @@ under <home>/timelapse/<camera>/ and no retention sweep touches them.
 
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,14 @@ class Timelapse:
 
     def set(self, camera, times=None, per_day=None, start="00:00", off=None):
         camera_name(camera)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(mode=0o700, exist_ok=True)
+        lock = self.config_path.with_suffix(".lock")
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            return self._set(camera, times, per_day, start, off)
+
+    def _set(self, camera, times, per_day, start, off):
         data = self.config()
         target = data["default"] if camera == "default" else data["cameras"].setdefault(camera, {})
         if per_day is not None:
@@ -114,6 +123,8 @@ class Timelapse:
         if off is not None:
             if off:
                 target["off"] = True
+            elif camera != "default":
+                target["off"] = False
             else:
                 target.pop("off", None)
         self.save(data)
@@ -269,17 +280,27 @@ Description=kilix-nvr: take due timelapse pictures
 
 [Service]
 Type=oneshot
-ExecStart="{exe}" timelapse capture
+ExecStart={exe} timelapse capture
 {env}NoNewPrivileges=true
 """
+
+
+def unit_quote(text):
+    """Quote a literal systemd unit value, including specifiers."""
+    escaped = text.replace('\\', '\\\\').replace('"', '\\"').replace("%", "%%")
+    return '"' + escaped + '"'
 
 
 def install_timer(executable):
     units = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user"
     units.mkdir(parents=True, exist_ok=True)
-    env_file = home() / "state/service.env"
-    env = f"EnvironmentFile={env_file}\n" if env_file.exists() else ""
-    (units / "kilix-nvr-timelapse.service").write_text(SERVICE.format(exe=executable, env=env))
+    root = str(home().resolve())
+    if any(ord(c) < 32 for c in root):
+        raise Problem("the NVR home contains a control character")
+    env_file = Path(root) / "state/service.env"
+    env = f"EnvironmentFile={unit_quote(str(env_file))}\n" if env_file.exists() else ""
+    env += "Environment=" + unit_quote("KILIX_NVR_HOME=" + root) + "\n"
+    (units / "kilix-nvr-timelapse.service").write_text(SERVICE.format(exe=unit_quote(executable).replace("$", "$$"), env=env))
     (units / "kilix-nvr-timelapse.timer").write_text(TIMER)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "--user", "enable", "--now", "kilix-nvr-timelapse.timer"], check=True)

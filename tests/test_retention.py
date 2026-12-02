@@ -354,5 +354,24 @@ class Retention(unittest.TestCase):
                 tl.capture(now=when)
         self.assertEqual(set(partial.parent.iterdir()), {partial})
 
+
+    def test_schedules(self):
+        from unittest.mock import patch
+        tl = timelapse.Timelapse(self.home)
+        tl.set("default", off=True)
+        tl.set("cam1", off=False)
+        self.assertEqual(tl.times("cam1"), ["15:00"])
+        config = self.home / "xdg"
+        with patch.dict(os.environ, {**self.env, "XDG_CONFIG_HOME": str(config)}), \
+                patch.object(subprocess, "run"):
+            timelapse.install_timer(str(COMMAND))
+        unit = (config / "systemd/user/kilix-nvr-timelapse.service").read_text()
+        self.assertIn(f"KILIX_NVR_HOME={self.home}", unit)
+        processes = [subprocess.Popen([sys.executable, str(ROOT / "display/timelapse.py"),
+                                       "set", f"cam{i}", "--on"], env=self.env,
+                                      stdout=subprocess.DEVNULL) for i in range(2, 12)]
+        self.assertEqual([p.wait(timeout=15) for p in processes], [0]*10)
+        self.assertEqual(set(tl.config()["cameras"]), {f"cam{i}" for i in range(1, 12)})
+
 if __name__ == "__main__":
     unittest.main()
