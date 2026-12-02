@@ -19,5 +19,12 @@ assert "%40%27@example.invalid/ch1'" in body
 assert os.fstat(manifest.fileno()).st_mode & 0o777 == 0o600
 assert os.fstat(manifest.fileno()).st_nlink == 0
 manifest.close()
-assert archive.private_input("rtsp://example.invalid/ch1")[1] is None
 print("ok archive keeps camera passwords off argv")
+# Query-only authentication and plain configured URLs use the same private handoff.
+for source in ("rtsp://example.invalid/stream?token=fixture", "rtsp://example.invalid"):
+    args, manifest = archive.private_input(source)
+    assert manifest is not None
+    assert all(source not in arg and "token=" not in arg for arg in args), args
+    assert "file '" + source + "'" in manifest.read()
+    manifest.close()
+print("ok archive keeps configured stream URLs off argv")

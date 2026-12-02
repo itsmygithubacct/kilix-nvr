@@ -335,15 +335,17 @@ def cameras():
 
 def private_input(url):
     """Return ffmpeg arguments and an anonymous manifest to pass as stdin."""
-    if not urlsplit(url).password:
-        return ["-rtsp_transport", "tcp", "-i", url], None
-    scheme, rest = url.split("://", 1)
-    authority, slash, path = rest.partition("/")
-    # The last '@' ends the userinfo, so a password may contain '@'.
-    userinfo, _, hostport = authority.rpartition("@")
-    host = hostport + slash + path
-    user, _, password = userinfo.partition(":")
-    safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
+    # Every configured URL goes through the manifest: query tokens and
+    # user-only logins are as secret as passwords.
+    safe = url
+    if urlsplit(url).password is not None:
+        scheme, rest = url.split("://", 1)
+        authority, slash, path = rest.partition("/")
+        # The last '@' ends the userinfo, so a password may contain '@'.
+        userinfo, _, hostport = authority.rpartition("@")
+        host = hostport + slash + path
+        user, _, password = userinfo.partition(":")
+        safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
     manifest = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
     try:
         manifest.write("ffconcat version 1.0\nfile '" + safe.replace("'", "'\\''")
