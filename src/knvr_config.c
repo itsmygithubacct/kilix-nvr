@@ -127,10 +127,17 @@ static bool migrate(sqlite3 *db)
 
 bool knvr_config_open(knvr_config **out, const char *path)
 {
+    return knvr_config_open_report(out, path, NULL, 0);
+}
+
+bool knvr_config_open_report(knvr_config **out, const char *path,
+                            char *error, size_t capacity)
+{
     knvr_config *config;
     char resolved[KNVR_PATH_MAX];
     char *message = NULL;
 
+    if (error && capacity) snprintf(error, capacity, "cannot open the policy store");
     if (out == NULL) {
         return false;
     }
@@ -142,6 +149,8 @@ bool knvr_config_open(knvr_config **out, const char *path)
     if (path == NULL) {
         if (!knvr_paths_state_db(resolved, sizeof(resolved),
                                    "cameras.db")) {
+            if (error && capacity) snprintf(error, capacity,
+                "cannot open the policy store: %s", strerror(errno));
             free(config);
             return false;
         }
@@ -149,6 +158,7 @@ bool knvr_config_open(knvr_config **out, const char *path)
     }
     if (sqlite3_open(path, &config->db) != SQLITE_OK) {
         (void)fail_sqlite(config, "cannot open the policy store");
+        if (error && capacity) snprintf(error, capacity, "%s", config->error);
         sqlite3_close(config->db);
         free(config);
         return false;
@@ -159,13 +169,14 @@ bool knvr_config_open(knvr_config **out, const char *path)
                        "cannot prepare the policy store: %s",
                        message != NULL ? message : "unknown");
         sqlite3_free(message);
+        if (error && capacity) snprintf(error, capacity, "%s", config->error);
         sqlite3_close(config->db);
         free(config);
         return false;
     }
     if (!migrate(config->db)) {
-        (void)snprintf(config->error, sizeof(config->error),
-                       "cannot bring the policy store up to date");
+        (void)fail_sqlite(config, "cannot bring the policy store up to date");
+        if (error && capacity) snprintf(error, capacity, "%s", config->error);
         sqlite3_close(config->db);
         free(config);
         return false;

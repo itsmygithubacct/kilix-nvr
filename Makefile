@@ -166,6 +166,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	printf '\n== command-line boundaries ==\n'; \
 	tests/test_cli.sh "$(COMMAND)"; \
 	python3 tests/test_recorder.py "$(COMMAND)"; \
+	python3 tests/test_open_errors.py "$(COMMAND)"; \
 	python3 tests/test_check.py "$(COMMAND)"; \
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \

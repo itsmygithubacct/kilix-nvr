@@ -125,6 +125,9 @@ typedef struct knvr_config knvr_config;
  * directory.
  */
 bool knvr_config_open(knvr_config **config, const char *path);
+/* On failure, copy the diagnostic to caller-owned storage. */
+bool knvr_config_open_report(knvr_config **config, const char *path,
+                            char *error, size_t capacity);
 void knvr_config_close(knvr_config *config);
 
 /* The last failure, as a short phrase for an error message, or NULL. */

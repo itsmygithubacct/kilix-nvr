@@ -101,6 +101,9 @@ typedef struct knvr_object {
 /* `path` may be NULL for the conventional location under the state
  * directory. */
 bool knvr_store_open(knvr_store **store, const char *path);
+/* On failure, copy the diagnostic to caller-owned storage. */
+bool knvr_store_open_report(knvr_store **store, const char *path,
+                            char *error, size_t capacity);
 void knvr_store_close(knvr_store *store);
 const char *knvr_store_error(const knvr_store *store);
 

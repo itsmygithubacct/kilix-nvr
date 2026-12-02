@@ -226,10 +226,17 @@ static bool migrate(sqlite3 *db)
 
 bool knvr_store_open(knvr_store **out, const char *path)
 {
+    return knvr_store_open_report(out, path, NULL, 0);
+}
+
+bool knvr_store_open_report(knvr_store **out, const char *path,
+                            char *error, size_t capacity)
+{
     knvr_store *store;
     char resolved[KNVR_PATH_MAX];
     char *message = NULL;
 
+    if (error && capacity) snprintf(error, capacity, "cannot open the event store");
     if (out == NULL) {
         return false;
     }
@@ -240,6 +247,8 @@ bool knvr_store_open(knvr_store **out, const char *path)
     }
     if (path == NULL) {
         if (!knvr_paths_state_db(resolved, sizeof(resolved), "events.db")) {
+            if (error && capacity) snprintf(error, capacity,
+                "cannot open the event store: %s", strerror(errno));
             free(store);
             return false;
         }
@@ -247,6 +256,7 @@ bool knvr_store_open(knvr_store **out, const char *path)
     }
     if (sqlite3_open(path, &store->db) != SQLITE_OK) {
         (void)fail_sqlite(store, "cannot open the event store");
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;
@@ -260,13 +270,14 @@ bool knvr_store_open(knvr_store **out, const char *path)
                        "cannot prepare the event store: %s",
                        message != NULL ? message : "unknown");
         sqlite3_free(message);
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;
     }
     if (!migrate(store->db)) {
-        (void)snprintf(store->error, sizeof(store->error),
-                       "cannot bring the event store up to date");
+        (void)fail_sqlite(store, "cannot bring the event store up to date");
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;
@@ -284,6 +295,8 @@ bool knvr_store_open(knvr_store **out, const char *path)
         " UPDATE event_serial SET value=MAX(value,NEW.id) WHERE slot=1; END;"
         "COMMIT;",
         NULL, NULL, NULL) != SQLITE_OK) {
+        (void)fail_sqlite(store, "cannot initialize event numbering");
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;

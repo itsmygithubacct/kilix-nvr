@@ -51,6 +51,14 @@ static bool decimal_argument(const char *text, int64_t min, int64_t max,
     return true;
 }
 
+static bool open_event_store(knvr_store **store)
+{
+    char error[256];
+    if (knvr_store_open_report(store, NULL, error, sizeof(error))) return true;
+    fprintf(stderr, "kilix-nvr: %s\n", error);
+    return false;
+}
+
 static int usage(FILE *stream)
 {
     (void)fprintf(
@@ -634,8 +642,9 @@ int main(int argc, char **argv)
         return command_check(argc - 2, argv + 2);
     }
     if (strcmp(command, "service") == 0) return knvr_service(argc > 2 ? argv[2] : NULL);
-    if (!knvr_config_open(&config, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the policy store\n");
+    char open_error[256];
+    if (!knvr_config_open_report(&config, NULL, open_error, sizeof(open_error))) {
+        (void)fprintf(stderr, "kilix-nvr: %s\n", open_error);
         return 1;
     }
     if (strcmp(command, "add") == 0) {
@@ -693,8 +702,7 @@ int main(int argc, char **argv)
                 return usage(stderr);
             }
         }
-        if (!knvr_store_open(&store, NULL)) {
-            (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        if (!open_event_store(&store)) {
             status = 1;
         } else {
             status = knvr_view(config, store, &view_options);
@@ -703,8 +711,7 @@ int main(int argc, char **argv)
     } else if (strcmp(command, "review") == 0) {
         knvr_store *store = NULL;
 
-        if (!knvr_store_open(&store, NULL)) {
-            (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        if (!open_event_store(&store)) {
             status = 1;
         } else {
             status = knvr_review(store);
@@ -941,8 +948,7 @@ static int command_events(int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     size_t matches = 0;
@@ -1034,8 +1040,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         free(cameras);
         return 1;
     }
@@ -1186,8 +1191,7 @@ static int command_play(int argc, char **argv)
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (knvr_store_get_event(store, wanted, &event)) {
@@ -1246,7 +1250,7 @@ static int command_clip(int argc, char **argv)
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_get_event(store, wanted, &event)) {
@@ -1288,7 +1292,7 @@ static int command_reanalyze(int argc, char **argv)
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_media(store, wanted, media, 8u, &media_count)) {
@@ -1374,8 +1378,7 @@ static int command_objects(int argc, char **argv)
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_objects(store, wanted, objects, 64u, &count)) {
@@ -1894,8 +1897,7 @@ static int command_snapshots(int argc, char **argv)
     if (limit == 0u || limit > sizeof(shots) / sizeof(shots[0])) {
         limit = sizeof(shots) / sizeof(shots[0]);
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_snapshots(store, camera, event, shots, limit, &count)) {
@@ -2098,9 +2100,12 @@ static int command_findings(int argc, char **argv)
         }
     }
     rows = calloc((size_t)limit, sizeof(*rows));
-    if (rows == NULL || !knvr_store_open(&store, NULL)) {
+    if (rows == NULL) {
+        fprintf(stderr, "kilix-nvr: cannot allocate findings\n");
+        return 1;
+    }
+    if (!open_event_store(&store)) {
         free(rows);
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
     if (!knvr_store_findings(store, camera, detector, rows, (size_t)limit,
@@ -2166,8 +2171,7 @@ static int command_verdict(int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: that label is not usable\n");
         return 2;
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     ok = knvr_store_set_verdict(store, (int64_t)id, argv[1], label,
@@ -2191,8 +2195,7 @@ static int command_retrain(int argc, char **argv)
     if (argc != 1 || argv[0][0] == '\0' || strpbrk(argv[0], "/\t\n ") != NULL) {
         return usage(stderr);
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     ok = knvr_store_request_retrain(store, argv[0], (int64_t)time(NULL));
@@ -2381,8 +2384,7 @@ static int command_label(knvr_config *config, int argc, char **argv)
     finding.h = box[3];
     finding.frame_w = frame[0];
     finding.frame_h = frame[1];
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         (void)unlink(path);
         return 1;
     }
@@ -2425,8 +2427,7 @@ static int command_sweep(knvr_config *config, int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     ok = knvr_sweep(config, store, camera, (int)budget, verbose, &stats);
