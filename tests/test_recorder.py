@@ -303,6 +303,29 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertTrue(all(event > 0 and track > 0 and zone == "region"
                                 for event, track, zone in rows))
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_play_selects_covering_segment_and_rejects_gaps(self):
+        self.command("events")
+        self.env["TZ"] = "UTC"
+        base = 1704067200
+        directory = self.nvr / "segments/cam1"
+        directory.mkdir(parents=True)
+        paths = []
+        for i in range(2):
+            path = directory / f"2024-01-01_00.0{i}.00.mkv"
+            subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "color=s=32x32:r=1", "-t", "60", "-c:v", "mpeg4",
+                            str(path)], check=True)
+            os.utime(path, (base + 60 * (i + 1),) * 2)
+            paths.append(path)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            db.executemany("INSERT INTO event(camera,started) VALUES('cam1', ?)",
+                           [(base + 45,), (base + 60,), (base + 180,)])
+        self.assertEqual(self.command("play", "1").stdout.strip(), str(paths[0]))
+        self.assertEqual(self.command("play", "2").stdout.strip(), str(paths[1]))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.command("play", "3")
+
 
 if __name__ == "__main__":
     unittest.main()

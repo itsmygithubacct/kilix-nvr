@@ -1154,51 +1154,9 @@ static int command_prune(knvr_config *config, int argc, char **argv)
  * beats indexing them: the segmenter writes files without telling anyone,
  * and an index that can disagree with the disk is worse than no index.
  */
-static bool segment_covering(const char *camera, int64_t at, char *out,
-                             size_t size)
+static bool segment_covering(const char *camera, int64_t at, char *out, size_t size)
 {
-    char directory[KNVR_PATH_MAX];
-    char segments[KNVR_PATH_MAX];
-    DIR *handle;
-    struct dirent *entry;
-    time_t best = 0;
-    bool found = false;
-
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) {
-        return false;
-    }
-    if (snprintf(directory, sizeof(directory), "%s/%s", segments, camera) < 0) {
-        return false;
-    }
-    handle = opendir(directory);
-    if (handle == NULL) {
-        return false;
-    }
-    while ((entry = readdir(handle)) != NULL) {
-        char candidate[KNVR_PATH_MAX];
-        struct stat info;
-
-        if (entry->d_name[0] == '.') {
-            continue;
-        }
-        if (snprintf(candidate, sizeof(candidate), "%s/%s", directory,
-                     entry->d_name) < 0) {
-            continue;
-        }
-        if (stat(candidate, &info) != 0 || !S_ISREG(info.st_mode)) {
-            continue;
-        }
-        /* mtime is when the segment was closed, so a segment covers the
-         * window ending there.  Its start is what matters, and the
-         * closest one at or before the event is the answer. */
-        if (info.st_mtime <= (time_t)at + 90 && info.st_mtime > best) {
-            best = info.st_mtime;
-            (void)snprintf(out, size, "%s", candidate);
-            found = true;
-        }
-    }
-    (void)closedir(handle);
-    return found;
+    return knvr_clip_segment_covering(camera, at, out, size);
 }
 
 static int command_play(int argc, char **argv)
