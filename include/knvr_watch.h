@@ -113,6 +113,10 @@ void knvr_watch_options_init(knvr_watch_options *options);
  */
 bool knvr_watch_start(
     knvr_watch **watch, const char *url, const knvr_watch_options *options);
+/* Optional caller-owned startup diagnostic. */
+bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
+                                 const knvr_watch_options *options,
+                                 char *error, size_t size);
 void knvr_watch_stop(knvr_watch *watch);
 
 /* The last failure as a short phrase, or NULL.  Never contains a URL. */

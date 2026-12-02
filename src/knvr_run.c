@@ -411,11 +411,10 @@ static bool camera_start(camera_run *run, const knvr_camera *policy,
             run->options.mask_path = run->mask_path;
         }
     }
-    if (!knvr_watch_start(&run->watch, run->url, &run->options)) {
-        (void)fprintf(stderr, "kilix-nvr: %s: %s\n", run->name,
-                      knvr_watch_error(run->watch) != NULL
-                          ? knvr_watch_error(run->watch)
-                          : "could not start the camera");
+    char startup_error[160];
+    if (!knvr_watch_start_with_error(&run->watch, run->url, &run->options,
+                                     startup_error, sizeof(startup_error))) {
+        (void)fprintf(stderr, "kilix-nvr: %s: %s\n", run->name, startup_error);
         knvr_watch_stop(run->watch);
         run->watch = NULL;
         camera_release(run);

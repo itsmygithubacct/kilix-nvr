@@ -116,11 +116,19 @@ static bool apply_mask(knvr_watch *watch, const char *path, int width,
 bool knvr_watch_start(
     knvr_watch **out, const char *url, const knvr_watch_options *options)
 {
+    return knvr_watch_start_with_error(out, url, options, NULL, 0);
+}
+
+bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
+                                 const knvr_watch_options *options,
+                                 char *error, size_t size)
+{
     knvr_watch_options defaults;
     knvr_watch *watch;
     krtsp_source_options source_options;
     kmd_config motion;
 
+    if (error && size) { snprintf(error, size, "could not start the camera"); }
     if (out == NULL) {
         return false;
     }
@@ -163,16 +171,9 @@ bool knvr_watch_start(
         options->mask_path[0] != '\0') {
         if (!apply_mask(watch, options->mask_path, options->width,
                         options->height)) {
-            /* Kept so the caller can report it, then torn down: running
-             * unmasked because a mask failed to load is how a camera
-             * quietly starts detecting the thing it was told to ignore. */
-            char reason[ERROR_MAX];
-
-            (void)snprintf(reason, sizeof(reason), "%s", watch->error);
+            if (error && size) { snprintf(error, size, "%s", watch->error); }
             kmd_detector_free(watch->detector);
             free(watch);
-            *out = NULL;
-            (void)reason;
             return false;
         }
     }
@@ -224,6 +225,7 @@ bool knvr_watch_start(
             watch->recorder = NULL;
         }
     }
+    if (error && size) { error[0] = '\0'; }
     *out = watch;
     return true;
 }
