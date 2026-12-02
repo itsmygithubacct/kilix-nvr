@@ -325,6 +325,22 @@ class YoloxTests(unittest.TestCase):
             self.assertEqual(x[0], y[0])
             self.assertTrue(np.allclose(x[1:], y[1:], atol=1e-4))
 
+    def test_padding_candidates_do_not_consume_output_slots(self):
+        d = yolox()
+        heads = {}
+        for stride in d.STRIDES:
+            for kind, channels in (("reg",4), ("cls",1), ("obj",1)):
+                heads[f"{kind}_s{stride}"] = np.zeros((channels,384//stride,640//stride), np.float32)
+        for row in range(d.SLOTS):
+            heads["cls_s8"][0,row,65] = .95
+            heads["obj_s8"][0,row,65] = 1
+        heads["cls_s8"][0,5,7] = .85
+        heads["obj_s8"][0,5,7] = 1
+        decoder = d.Decoder(["parcel"], (384,640), probabilities=True)
+        boxes = decoder(heads, 1., (384,384,3), .25)
+        self.assertEqual(len(boxes), 1)
+        self.assertAlmostEqual(boxes[0][1], .85)
+
     def test_converter_output_names_map_to_heads(self):
         d = yolox()
         order = ["reg_s8", "obj_s8", "cls_s8"]

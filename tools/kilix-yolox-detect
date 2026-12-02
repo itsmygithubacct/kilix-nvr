@@ -174,14 +174,16 @@ class Decoder:
         centre = (reg[:, :2] + grid) * stride
         half = np.exp(np.minimum(reg[:, 2:], 10.0)) * stride / 2
         boxes = np.concatenate([centre - half, centre + half], 1) / ratio
+        boxes[:, 0::2] = np.clip(boxes[:, 0::2], 0, shape[1])
+        boxes[:, 1::2] = np.clip(boxes[:, 1::2], 0, shape[0])
+        visible = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+        boxes, ids, scores = boxes[visible], ids[visible], scores[visible]
         found = []
         for c in np.unique(ids):  # per class, so neighbours of different classes both survive
             mask = ids == c
             b, s = boxes[mask], scores[mask]
             for k in nms(b, s):
-                x1, y1, x2, y2 = b[k]
-                found.append((int(c), float(s[k]), max(0.0, float(x1)), max(0.0, float(y1)),
-                              min(float(shape[1]), float(x2)), min(float(shape[0]), float(y2))))
+                found.append((int(c), float(s[k]), *map(float, b[k])))
         found.sort(key=lambda row: -row[1])
         return found[:SLOTS]
 
