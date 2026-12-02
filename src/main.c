@@ -587,6 +587,11 @@ int main(int argc, char **argv)
         char *slash = strrchr(binary, '/');
         if (!slash) return 1;
         if (setenv("KILIX_NVR_EXECUTABLE", binary, 1) != 0) return 1;
+        /* The wall decodes pictures on a dozen threads; glibc gives each
+         * its own arena and keeps freed pictures in all of them, which held
+         * ~400 MB on a wall that needs well under half of that. Two arenas
+         * cost nothing measurable here. An explicit setting still wins. */
+        (void)setenv("MALLOC_ARENA_MAX", "2", 0);
         *slash = 0;
         const char *module = strcmp(command, "camera") == 0  ? "manage.py"
                              : strcmp(command, "train") == 0 ? "train_ui.py"
