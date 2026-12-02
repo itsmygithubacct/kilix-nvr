@@ -32,6 +32,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -686,7 +688,33 @@ static bool camera_detects(const camera_run *run)
  * a second to under 5 - including the cameras nothing was moving in,
  * because they were all queued behind one model.
  */
-static bool offer_detections(camera_run *run, kod_detector *detector,
+/* At most one crop batch is owned by this worker. Its frame belongs to
+ * the submitting camera until the main thread collects or cancels it. */
+typedef struct detector_job {
+    pthread_t thread;
+    atomic_bool finished;
+    bool active;
+    bool ok;
+    kod_detector *detector;
+    const uint8_t *frame;
+    int width, height;
+    kod_rect crops[KOD_REGION_MAX];
+    size_t crop_count;
+    kod_box boxes[KOD_BOX_MAX];
+    size_t count;
+} detector_job;
+
+static void *detect_batch(void *context)
+{
+    detector_job *job = context;
+    job->ok = kod_detect_regions(job->detector, job->frame, job->width, job->height,
+                                 job->crops, job->crop_count, job->boxes,
+                                 KOD_BOX_MAX, &job->count);
+    atomic_store(&job->finished, true);
+    return NULL;
+}
+
+static bool offer_detections(camera_run *run, kod_detector *detector, detector_job *job,
                              const uint8_t *frame, const knvr_box *boxes,
                              size_t count)
 {
@@ -712,12 +740,6 @@ static bool offer_detections(camera_run *run, kod_detector *detector,
     if (crop_count == 0u) {
         return false;
     }
-    if (!kod_offer(detector, frame, knvr_watch_width(run->watch),
-                   knvr_watch_height(run->watch), crops, crop_count)) {
-        return false;
-    }
-    /* Kept because the still belongs to the frame the model was shown,
-     * not to whatever has arrived by the time it answers. */
     (void)memcpy(run->offered, frame,
                  (size_t)knvr_watch_width(run->watch) *
                      (size_t)knvr_watch_height(run->watch) * 4u);
@@ -725,7 +747,16 @@ static bool offer_detections(camera_run *run, kod_detector *detector,
     run->offered_still_saved = run->still_saved;
     run->offered_snapshot_score = run->snapshot_score;
     run->offered_at = (int64_t)time(NULL);
-    return true;
+    job->frame = run->offered;
+    job->width = knvr_watch_width(run->watch);
+    job->height = knvr_watch_height(run->watch);
+    job->detector = detector;
+    job->crop_count = crop_count;
+    memcpy(job->crops, crops, crop_count * sizeof(*crops));
+    atomic_store(&job->finished, false);
+    job->active = pthread_create(&job->thread, NULL, detect_batch, job) == 0;
+    if (!job->active) (void)fprintf(stderr, "kilix-nvr: cannot start inference worker\n");
+    return job->active;
 }
 
 /* Whether a track's best score has reached the camera's threshold. */
@@ -1036,7 +1067,7 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
     memmove(run->clip_queue, run->clip_queue + 1, run->clip_queued * sizeof(*event));
 }
 
-static void camera_step(camera_run *run, kod_detector *detector,
+static void camera_step(camera_run *run, kod_detector *detector, detector_job *job,
                         knvr_custom *custom, knvr_store *store,
                         const knvr_run_options *options, bool *offered)
 {
@@ -1165,7 +1196,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
          * the car left is worse than no detection.
          */
         if (offered != NULL && !*offered) {
-            *offered = offer_detections(run, detector, frame, boxes, count);
+            *offered = offer_detections(run, detector, job, frame, boxes, count);
         }
         if (options->render != NULL && !run->rendered) {
             const int width = knvr_watch_width(run->watch);
@@ -1292,6 +1323,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     /* The camera whose crops are with the model, and where the next
      * offer starts looking. */
     camera_run *waiting = NULL;
+    detector_job job = {0};
     size_t turn = 0u;
     size_t configured = 0u;
     size_t started = 0u;
@@ -1411,7 +1443,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                 detector_retry_ms = detector_retry(&detector_delay);
             }
         }
-        bool offered = detector == NULL || kod_busy(detector);
+        bool offered = detector == NULL || job.active;
 
         if (deadline > 0 && time(NULL) >= deadline) {
             break;
@@ -1422,31 +1454,23 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
          * early as possible, and always against the camera that asked -
          * `waiting` is why the detector may be shared at all.
          */
-        if (detector != NULL && kod_busy(detector) && waiting != NULL) {
-            kod_box seen[KOD_BOX_MAX];
-            size_t detections = 0u;
-            bool done = false;
-
-            if (!kod_take(detector, seen, KOD_BOX_MAX, &detections, &done)) {
-                /* The detector is shared, so losing it costs every camera.
-                 * Reported against the one that was using it at the time,
-                 * because that is the only camera whose crops are known. */
-                (void)fprintf(stderr,
-                              "kilix-nvr: %s: %s; retrying detector\n",
-                              waiting->name,
-                              kod_error(detector) != NULL
-                                  ? kod_error(detector)
-                                  : "the detector failed");
+        if (job.active && atomic_load(&job.finished)) {
+            (void)pthread_join(job.thread, NULL);
+            job.active = false;
+            if (!job.ok) {
+                const char *reason = kod_error(detector);
+                (void)fprintf(stderr, "kilix-nvr: %s: %s; retrying detector\n",
+                              waiting->name, reason != NULL ? reason : "inference failed");
                 kod_close(detector);
                 detector = NULL;
                 detector_retry_ms = detector_retry(&detector_delay);
-                waiting = NULL;
-            } else if (done) {
+            } else {
                 detector_delay = 0;
-                apply_detections(waiting, store, seen, detections,
+                apply_detections(waiting, store, job.boxes, job.count,
                                  waiting->offered_at, options->verbose);
-                waiting = NULL;
             }
+            waiting = NULL;
+            offered = detector == NULL;
         }
         {
             finding_context where = {runs, count, store, options->verbose};
@@ -1478,15 +1502,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                 }
                 (void)fprintf(stderr, "kilix-nvr: %s: camera started on retry\n", runs[i].name);
             }
-            camera_step(&runs[i], detector, custom, store, options, &took);
-            if (!took && detector != NULL && kod_error(detector) != NULL) {
-                (void)fprintf(stderr, "kilix-nvr: %s: %s; retrying detector\n",
-                              runs[i].name, kod_error(detector));
-                kod_close(detector);
-                detector = NULL;
-                detector_retry_ms = detector_retry(&detector_delay);
-                offered = true;
-            }
+            camera_step(&runs[i], detector, &job, custom, store, options, &took);
             if (took && !offered) {
                 offered = true;
                 waiting = &runs[i];
@@ -1495,9 +1511,12 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         }
         (void)nanosleep(&pause, NULL);
     }
-    /* A batch still in flight at shutdown is abandoned: its camera is
-     * about to be torn down, and there is nothing left to attribute the
-     * answer to. */
+    if (job.active) {
+        /* Pipe reads and writes are cancellation points. Reclaim the worker
+         * before closing its provider or freeing the camera's frame. */
+        (void)pthread_cancel(job.thread);
+        (void)pthread_join(job.thread, NULL);
+    }
 
     for (size_t i = 0u; i < count; i++) {
         knvr_watch_stats stats;

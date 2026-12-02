@@ -200,6 +200,22 @@ for i in range(200):
             self.assertGreater(db.execute("SELECT count(*) FROM detection").fetchone()[0], 0)
             self.assertGreater(db.execute("SELECT count(*) FROM pulse").fetchone()[0], 1)
 
+    def test_blocked_detector_input_does_not_stall_other_cameras(self):
+        with self.sources.open("a") as file:
+            file.write('[camera "cam2"]\nmain = rtsp://example.invalid/cam2\n')
+        self.command("add", "cam2")
+        self.command("set", "cam2", "record=off")
+        self.command("set", "cam1", "record=off", "detect=always")
+        model = self.root / "model"
+        model.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(6)\n")
+        model.chmod(0o700)
+        self.env["KILIX_OBJECT_DETECTOR"] = str(model)
+        self.command("run", "--no-publish", "--seconds", "4")
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            samples = db.execute("SELECT at FROM pulse WHERE camera='cam2' ORDER BY at").fetchall()
+            self.assertGreaterEqual(len(samples), 3)
+            self.assertEqual(samples[-1][0] - samples[0][0], len(samples) - 1)
+
 
 if __name__ == "__main__":
     unittest.main()
