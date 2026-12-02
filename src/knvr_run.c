@@ -244,9 +244,8 @@ static bool resolve_url(const char *name, bool prefer_sub, char *out,
         if (camera == NULL || strcmp(camera->name, name) != 0) {
             continue;
         }
-        url = prefer_sub && camera->url_sub[0] != '\0' ? camera->url_sub
-                                                       : camera->url_main;
-        if (url[0] != '\0' && strlen(url) < size) {
+        url = krtsp_camera_url(camera, prefer_sub ? KRTSP_TIER_SUB : KRTSP_TIER_MAIN);
+        if (url != NULL && strlen(url) < size) {
             (void)snprintf(out, size, "%s", url);
             found = true;
         }
@@ -1091,6 +1090,26 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
     memmove(run->clip_queue, run->clip_queue + 1, run->clip_queued * sizeof(*event));
 }
 
+static void expire_event(camera_run *run, knvr_store *store, int64_t now, bool verbose)
+{
+    if (run->event_id != 0 &&
+               now - (int64_t)run->last_motion >= QUIET_SECONDS) {
+        /* Quiet for long enough to call it over.  Closing on the next
+         * still frame would split one person walking past into a dozen
+         * events. */
+        if (!event_write(run, store, knvr_store_event_close(store, run->event_id, now))) return;
+        if (verbose) {
+            (void)printf("  %s: event %lld closed\n", run->name,
+                         (long long)run->event_id);
+        }
+        /* Queued now, cut later: the segment holding it has to be on disk
+         * before there is anything to copy, and it is - the segmenter is
+         * a separate ffmpeg that has been writing all along. */
+        enqueue_clip(run, now);
+        run->event_id = 0;
+    }
+}
+
 static void camera_step(camera_run *run, kod_detector *detector, detector_job *job,
                         knvr_custom *custom, knvr_store *store,
                         const knvr_run_options *options, bool *offered)
@@ -1111,6 +1130,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
                          &count)) {
         /* No new frame.  The second still has to turn over, or a quiet
          * camera's pulse stops rather than reading zero. */
+        expire_event(run, store, now, options->verbose);
         write_pulse(run, store, now, 0.0f, audio);
         return;
     }
@@ -1252,21 +1272,8 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
                 free(copy);
             }
         }
-    } else if (run->event_id != 0 &&
-               now - (int64_t)run->last_motion >= QUIET_SECONDS) {
-        /* Quiet for long enough to call it over.  Closing on the next
-         * still frame would split one person walking past into a dozen
-         * events. */
-        if (!event_write(run, store, knvr_store_event_close(store, run->event_id, now))) return;
-        if (options->verbose) {
-            (void)printf("  %s: event %lld closed\n", run->name,
-                         (long long)run->event_id);
-        }
-        /* Queued now, cut later: the segment holding it has to be on disk
-         * before there is anything to copy, and it is - the segmenter is
-         * a separate ffmpeg that has been writing all along. */
-        enqueue_clip(run, now);
-        run->event_id = 0;
+    } else {
+        expire_event(run, store, now, options->verbose);
     }
 }
 

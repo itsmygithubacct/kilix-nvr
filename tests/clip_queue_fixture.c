@@ -57,6 +57,7 @@ bool __wrap_knvr_watch_step(knvr_watch *watch, const uint8_t **frame,
 {
     static const uint8_t pixels[640 * 360 * 4];
     (void)watch;
+    if (getenv("FIXTURE_STALLED_VIDEO") != NULL) return false;
     *frame = pixels;
     *count = (tick % 7 == 0 && capacity > 0) ? 1u : 0u;
     if (getenv("FIXTURE_POLL_RATE") != NULL) *count = tick == 0 ? 1u : 0u;
@@ -103,6 +104,13 @@ bool __wrap_ksd_step(ksd_listener *listener, ksd_event *events, size_t capacity,
 {
     (void)listener; (void)events; (void)capacity;
     *count = 0;
+    if (getenv("FIXTURE_STALLED_VIDEO") != NULL) {
+        if (tick == 1 && capacity > 0) {
+            events[0] = (ksd_event){.class_id = 0, .score = 0.9f};
+            *count = 1;
+        }
+        return true;
+    }
     return tick != 3 && tick != 14;
 }
 const char *__wrap_ksd_error(const ksd_listener *listener)

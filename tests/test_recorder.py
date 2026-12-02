@@ -450,6 +450,17 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertGreater(scans, 0)
             self.assertLessEqual(scans, 5)
 
+    def test_substream_audio_event_expires_while_video_is_stalled(self):
+        self.sources.write_text('[camera "cam1"]\nsub = rtsp://example.invalid/cam1\n')
+        self.command("set", "cam1", "record=off", "sound_events=on")
+        subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
+                        "--seconds", "12"], env={**self.env, "FIXTURE_STALLED_VIDEO": "1"},
+                       capture_output=True, check=True, timeout=10)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            self.assertEqual(db.execute("SELECT started, ended FROM event").fetchall(),
+                             [(1700000001, 1700000006)])
+            self.assertEqual(db.execute("SELECT count(*) FROM detection").fetchone()[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
