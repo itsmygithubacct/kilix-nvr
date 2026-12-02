@@ -1206,7 +1206,8 @@ class Auto:
 
 
 def next_version(directory, prefix):
-    numbers = [int(p.name[1:4]) for p in directory.glob(prefix + "[0-9][0-9][0-9]*")]
+    numbers = [int(p.name[len(prefix):]) for p in directory.glob(prefix + "*")
+               if p.is_dir() and p.name[len(prefix):].isascii() and p.name[len(prefix):].isdigit()]
     return f"{prefix}{max(numbers + [0]) + 1:03d}"
 
 

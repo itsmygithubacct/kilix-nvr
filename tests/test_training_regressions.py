@@ -241,5 +241,17 @@ class Regression(unittest.TestCase):
         with self.assertRaises(training.Problem):
             training.load_settings()
 
+    def test_versions_above_999(self):
+        p = self.project()
+        folder = p.root / "models"
+        for name in ("m999", "m1000"):
+            (folder / name).mkdir()
+        (folder / "m3000.zip").touch()
+        checkpoint = self.base / "weights"
+        checkpoint.touch()
+        versions = [p.adopt(checkpoint, (32, 32), "import") for _ in range(2)]
+        self.assertEqual(versions, ["m1001", "m1002"])
+        self.assertTrue(all((folder / v / "train.json").exists() for v in versions))
+
 if __name__ == "__main__":
     unittest.main()
