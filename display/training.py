@@ -108,9 +108,14 @@ DEFAULT_SETTINGS = {
 def load_settings():
     values = dict(DEFAULT_SETTINGS)
     try:
-        values.update(json.loads(settings_path().read_text()))
-    except (OSError, ValueError):
+        saved = json.loads(settings_path().read_text())
+        if not isinstance(saved, dict):
+            raise ValueError("expected a settings object")
+        values.update(saved)
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as exc:
+        raise Problem(f"Cannot read training settings at {settings_path()}.") from exc
     if values.get("recorder_ssh") is None:
         wall = settings_path().with_name("display.json")
         try:
@@ -124,7 +129,17 @@ def save_settings(values):
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     keep = {k: values.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
-    path.write_text(json.dumps(keep, indent=2) + "\n")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        stage = Path(stream.name)
+        try:
+            json.dump(keep, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(stage, path)
+        finally:
+            stage.unlink(missing_ok=True)
+
 
 
 def sha256(data):

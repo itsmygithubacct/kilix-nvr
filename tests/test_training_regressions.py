@@ -227,5 +227,19 @@ class Regression(unittest.TestCase):
             rows = [{"captured": times[int(i != 0)], "labels": {"dog"}} for i in range(10)]
             self.assertEqual(set(p.splits(rows).values()), {"train", "val"})
 
+    def test_partial_settings_keep_last_complete_destinations(self):
+        settings = dict(training.DEFAULT_SETTINGS, train_host="gpu.example.invalid",
+                        recorder_ssh="recorder.example.invalid")
+        training.save_settings(settings)
+        with patch("os.replace", side_effect=OSError("write interrupted")):
+            with self.assertRaises(OSError):
+                training.save_settings(dict(settings, recorder_ssh=""))
+        restored = training.load_settings()
+        self.assertEqual(restored["train_host"], settings["train_host"])
+        self.assertEqual(restored["recorder_ssh"], settings["recorder_ssh"])
+        training.settings_path().write_text("{")
+        with self.assertRaises(training.Problem):
+            training.load_settings()
+
 if __name__ == "__main__":
     unittest.main()

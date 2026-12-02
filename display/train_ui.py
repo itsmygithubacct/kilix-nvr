@@ -1044,7 +1044,12 @@ def main(argv=None):
     except tk.TclError as exc:
         print(f"kilix-nvr train needs a display: {exc}", file=sys.stderr)
         return 1
-    App(root, args.project)
+    try:
+        App(root, args.project)
+    except Problem as exc:
+        root.destroy()
+        print(f"kilix-nvr train: {exc}", file=sys.stderr)
+        return 1
     root.mainloop()
     return 0
 
