@@ -244,6 +244,36 @@ class DisplayTests(unittest.TestCase):
         self.assertIsNone(wall.selected)
         self.assertEqual(wall.player.status, "Footage unavailable")
 
+    def test_reuse_remote_transfer_on_seek(self):
+        import threading
+        source = display.Sources({"recorder_ssh":"example.invalid"})
+        row = (0, 60, "Recording", "sample.mkv", "Kilix")
+        player = display.Player(source)
+        started = threading.Event()
+        stopped = threading.Event()
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.kill.side_effect = stopped.set
+        def wait(timeout=None):
+            stopped.wait(2)
+            return 1
+        proc.wait.side_effect = wait
+        def launch(*a, **kw):
+            started.set()
+            return proc
+        with patch.object(subprocess, "Popen", side_effect=launch) as spawn:
+            player.play(row)
+            try:
+                self.assertTrue(started.wait(2))
+                for at in range(1, 5):
+                    player.seek(at)
+                player.stop()
+                self.assertEqual(spawn.call_count, 1)
+                self.assertTrue(stopped.is_set())
+            finally:
+                stopped.set()
+                player.stop()
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(

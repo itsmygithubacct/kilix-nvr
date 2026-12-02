@@ -359,9 +359,37 @@ class Sources:
             return im.convert("RGB")
 
 
+class RemoteClip:
+    """One cancellable transfer shared by decoders seeking in the same file."""
+    def __init__(self, sources, path):
+        self.path = path
+        self.directory = tempfile.TemporaryDirectory(prefix="kilix-replay-")
+        self.local = Path(self.directory.name) / "clip.mkv"
+        with self.local.open("wb") as out:
+            self.proc = subprocess.Popen(sources.ssh + [shlex.join(["cat", "--", path])],
+                                         stdout=out, stderr=subprocess.DEVNULL)
+        self.deadline = time.monotonic() + 25
+
+    def ready(self):
+        try:
+            rc = self.proc.wait(timeout=max(0, self.deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.cancel()
+            raise
+        if rc:
+            raise OSError("Recording transfer failed")
+        return str(self.local)
+
+    def cancel(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+
+
 class Player:
     def __init__(self, sources):
         self.sources = sources
+        self.download = None
         self.generation = 0
         self.frame = None
         self.status = ""
@@ -377,8 +405,11 @@ class Player:
         self.loop = False
         self.loop_from = 0.0
 
-    def stop(self):
+    def stop(self, keep_download=None):
         with self.lock:
+            if self.download is not None and self.download.path != keep_download:
+                self.download.cancel()
+                self.download = None
             self.generation += 1
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
@@ -421,7 +452,7 @@ class Player:
         self.start(row, seek)
 
     def start(self, row, seek):
-        self.stop()
+        self.stop(row[3] if row[4] == "Kilix" and self.sources.host else None)
         generation = self.generation
         self.row, self.ended = row, False
         self.position = seek
@@ -435,116 +466,115 @@ class Player:
         from PIL import Image
 
         _, _, _, path, origin = row
-        with tempfile.TemporaryDirectory(prefix="kilix-replay-") as temp:
-            try:
-                if origin == "Kilix" and self.sources.host:
-                    dest = Path(temp) / "clip.mkv"
-                    with dest.open("wb") as f:
-                        subprocess.run(
-                            self.sources.ssh + [shlex.join(["cat", "--", path])],
-                            stdout=f,
-                            stderr=subprocess.DEVNULL,
-                            timeout=25,
-                            check=True,
-                        )
-                    path = str(dest)
-                if origin == "Kilix":
-                    duration = subprocess.run(
-                        [
-                            "ffprobe",
-                            "-v",
-                            "error",
-                            "-show_entries",
-                            "format=duration",
-                            "-of",
-                            "csv=p=0",
-                            path,
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=8,
-                    )
-                    if generation == self.generation and duration.returncode == 0:
-                        try:
-                            seconds = float(duration.stdout)
-                            if math.isfinite(seconds) and seconds > 0:
-                                self.duration = seconds
-                        except ValueError:
-                            pass
+        try:
+            if origin == "Kilix" and self.sources.host:
                 with self.lock:
                     if generation != self.generation:
                         return
-                    proc = self.proc = subprocess.Popen(
-                        [
-                            "ffmpeg",
-                            "-nostdin",
-                            "-loglevel",
-                            "error",
-                            "-threads",
-                            "2",
-                            "-ss",
-                            str(seek),
-                            "-i",
-                            path,
-                            "-an",
-                            "-vf",
-                            "fps=8,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
-                            "-threads",
-                            "1",
-                            "-pix_fmt",
-                            "rgb24",
-                            "-f",
-                            "rawvideo",
-                            "pipe:1",
-                        ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                    )
-                try:
-                    next_position = seek
-                    deadline = time.monotonic()
-                    while generation == self.generation:
-                        data = proc.stdout.read(640 * 360 * 3)
-                        if len(data) != 640 * 360 * 3:
-                            break
-                        frame = Image.frombytes("RGB", (640, 360), data)
-                        with self.lock:
-                            while generation == self.generation and self.frame is not None:
-                                if self.paused:
-                                    self.lock.wait()
-                                    deadline = time.monotonic()
-                                    continue
-                                remaining = deadline + 1 / (8 * self.speed) - time.monotonic()
-                                if remaining <= 0:
-                                    break
-                                self.lock.wait(remaining)
-                            if generation != self.generation:
-                                break
-                            self.frame, self.status = frame, ""
-                            self.position = next_position
-                            next_position += 1 / 8
-                            deadline = time.monotonic()
-                finally:
-                    proc.stdout.close()
-                    if proc.poll() is None and generation != self.generation:
-                        proc.terminate()
-                    rc = proc.wait()
+                    if self.download is None or self.download.proc.poll() not in (None, 0):
+                        self.download = RemoteClip(self.sources, path)
+                    download = self.download
+                path = download.ready()
                 with self.lock:
-                    if (generation == self.generation and self.loop and rc == 0
-                            and self.frame is not None and self.row == row):
-                        self.start(row, self.loop_from)
+                    if generation != self.generation:
                         return
-                    if generation == self.generation:
-                        self.ended = rc == 0 and self.frame is not None
-                        self.status = (
-                            "End of recording"
-                            if rc == 0 and self.frame
-                            else "Footage unavailable"
-                        )
-            except (OSError, subprocess.SubprocessError):
+            if origin == "Kilix":
+                duration = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "csv=p=0",
+                        path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=8,
+                )
+                if generation == self.generation and duration.returncode == 0:
+                    try:
+                        seconds = float(duration.stdout)
+                        if math.isfinite(seconds) and seconds > 0:
+                            self.duration = seconds
+                    except ValueError:
+                        pass
+            with self.lock:
+                if generation != self.generation:
+                    return
+                proc = self.proc = subprocess.Popen(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-loglevel",
+                        "error",
+                        "-threads",
+                        "2",
+                        "-ss",
+                        str(seek),
+                        "-i",
+                        path,
+                        "-an",
+                        "-vf",
+                        "fps=8,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                        "-threads",
+                        "1",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            try:
+                next_position = seek
+                deadline = time.monotonic()
+                while generation == self.generation:
+                    data = proc.stdout.read(640 * 360 * 3)
+                    if len(data) != 640 * 360 * 3:
+                        break
+                    frame = Image.frombytes("RGB", (640, 360), data)
+                    with self.lock:
+                        while generation == self.generation and self.frame is not None:
+                            if self.paused:
+                                self.lock.wait()
+                                deadline = time.monotonic()
+                                continue
+                            remaining = deadline + 1 / (8 * self.speed) - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            self.lock.wait(remaining)
+                        if generation != self.generation:
+                            break
+                        self.frame, self.status = frame, ""
+                        self.position = next_position
+                        next_position += 1 / 8
+                        deadline = time.monotonic()
+            finally:
+                proc.stdout.close()
+                if proc.poll() is None and generation != self.generation:
+                    proc.terminate()
+                rc = proc.wait()
+            with self.lock:
+                if (generation == self.generation and self.loop and rc == 0
+                        and self.frame is not None and self.row == row):
+                    self.start(row, self.loop_from)
+                    return
                 if generation == self.generation:
-                    self.status = "Footage unavailable"
+                    self.ended = rc == 0 and self.frame is not None
+                    self.status = (
+                        "End of recording"
+                        if rc == 0 and self.frame
+                        else "Footage unavailable"
+                    )
+        except (OSError, subprocess.SubprocessError):
+            if generation == self.generation:
+                self.status = "Footage unavailable"
 
 
 def grouped_clips(events, expanded, now, show_recents=True):
