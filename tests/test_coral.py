@@ -136,6 +136,39 @@ class CoralTests(unittest.TestCase):
                                                capture_output=True).returncode, 0)
             self.assertEqual(target.read_text(), "# approved")
 
+    def test_only_replace_and_remove_installed_runtimes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prefix = root / "runtime"
+            backup = root / "runtime.old"
+            stage = root / "stage"
+            for tree in (prefix, backup, stage):
+                tree.mkdir()
+            (prefix / "keep").touch()
+            (backup / "keep").touch()
+            env = dict(os.environ, HOME=str(root), KILIX_CORAL_HOME=str(prefix))
+            # Keep both the user service and the network outside this fixture.
+            for command in ("systemctl", "curl"):
+                stub = root / command
+                stub.write_text("#!/bin/sh\nexit 1\n")
+                stub.chmod(0o755)
+            env["PATH"] = folder + os.pathsep + os.environ["PATH"]
+            for args in ([], ["--uninstall"]):
+                result = subprocess.run([INSTALLER, *args], env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((prefix / "keep").exists())
+                self.assertTrue((backup / "keep").exists())
+            (prefix / ".kilix-coral-runtime").write_text("kilix-coral-runtime-v1\n")
+            (stage / ".kilix-coral-runtime").write_text("kilix-coral-runtime-v1\n")
+            (stage / "new").touch()
+            subprocess.run(["bash", "-c", 'source "$1"; publish_runtime "$2"',
+                            "bash", INSTALLER, stage], env=env, check=True)
+            self.assertTrue((prefix / "new").is_file())
+            self.assertTrue((backup / "keep").is_file())
+            subprocess.run([INSTALLER, "--uninstall"], env=env, check=True)
+            self.assertFalse(prefix.exists())
+            self.assertTrue((backup / "keep").is_file())
+
     def test_refuses_root_and_relative_homes(self):
         result = subprocess.run([str(INSTALLER)], env={"PATH": "/usr/bin:/bin",
                                 "HOME": "/nonexistent", "KILIX_CORAL_HOME": "relative"},
