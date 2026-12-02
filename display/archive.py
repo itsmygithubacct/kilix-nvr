@@ -325,7 +325,12 @@ def cameras():
             raise PermissionError(
                 "camera definitions must be private and owned by the viewer"
             )
-        config.read_file(stream)
+        try:
+            config.read_file(stream)
+        except (configparser.Error, UnicodeError) as exc:
+            line = getattr(exc, "lineno", None)
+            where = f" at line {line}" if line else ""
+            raise ValueError("Invalid camera definitions" + where) from None
     return {
         m[1]: config[s].get("sub") or config[s].get("main")
         for s in config.sections()

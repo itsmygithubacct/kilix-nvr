@@ -95,5 +95,19 @@ class Regression(unittest.TestCase):
         app.install()
         self.assertEqual(project.install.call_args.args[2], {"cam1": "live"})
 
+    def test_archive_configuration_diagnostic(self):
+        path = Path(os.environ["KILIX_RTSP_HOME"]) / "config/cameras.conf"
+        path.parent.mkdir(parents=True)
+        path.write_text("fixture invalid line before section\n")
+        path.chmod(0o600)
+        proc = subprocess.run([sys.executable, str(ROOT / "display/archive.py"), "cameras"],
+                              capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("fixture invalid line", proc.stderr)
+        with self.assertRaises(training.Problem) as ctx:
+            training.Recorder().archive("cameras")
+        self.assertNotIn("fixture invalid line", str(ctx.exception))
+        self.assertIn("line 1", str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()
