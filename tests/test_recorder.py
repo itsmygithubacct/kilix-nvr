@@ -69,6 +69,7 @@ for i in range(200):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
     def test_archive_recovers_while_decode_continues(self):
+        self.command("events")  # Finish schema creation before polling the pulse table.
         destination = self.nvr / "segments"
         destination.touch()
         with subprocess.Popen([BINARY, "run", "--no-publish"], env=self.env,

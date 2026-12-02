@@ -40,13 +40,13 @@ extern char **environ;
 /* Run a command, inheriting stdio, and report whether it succeeded.  No
  * shell: every argument here comes from this file, and keeping it that
  * way means it stays true when a path acquires a space. */
-static bool run_quietly(const char *const argv[], bool show)
+static int run_manager(const char *const argv[], bool show)
 {
     pid_t child = fork();
     int status = 0;
 
     if (child < 0) {
-        return false;
+        return 1;
     }
     if (child == 0) {
         if (!show) {
@@ -63,13 +63,13 @@ static bool run_quietly(const char *const argv[], bool show)
     }
     while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) {
-            return false;
+            return 1;
         }
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-static bool systemctl(const char *verb, const char *unit, bool show)
+static int manager_status(const char *verb, const char *unit, bool show)
 {
     const char *argv[6];
     size_t count = 0u;
@@ -81,7 +81,12 @@ static bool systemctl(const char *verb, const char *unit, bool show)
         argv[count++] = unit;
     }
     argv[count] = NULL;
-    return run_quietly(argv, show);
+    return run_manager(argv, show);
+}
+
+static bool systemctl(const char *verb, const char *unit, bool show)
+{
+    return manager_status(verb, unit, show) == 0;
 }
 
 static bool unit_dir(char *out, size_t size)
@@ -485,21 +490,30 @@ static int remove_units(void)
     if (!unit_dir(directory, sizeof(directory))) {
         return 1;
     }
-    (void)systemctl("stop", UNIT_RECORD, false);
-    (void)systemctl("disable", UNIT_RECORD, false);
-    (void)systemctl("stop", UNIT_TIMER, false);
-    (void)systemctl("disable", UNIT_TIMER, false);
     for (size_t i = 0u; i < sizeof(units) / sizeof(units[0]); i++) {
         char path[KNVR_PATH_MAX];
 
-        if (snprintf(path, sizeof(path), "%s/%s", directory, units[i]) < 0) {
-            continue;
+        int written = snprintf(path, sizeof(path), "%s/%s", directory, units[i]);
+        if (written < 0 || (size_t)written >= sizeof(path)) return 1;
+        struct stat info;
+        if (lstat(path, &info) < 0) {
+            if (errno == ENOENT) continue;
+            perror(path);
+            return 1;
         }
-        if (remove(path) == 0) {
-            (void)printf("removed %s\n", path);
+        if (strcmp(units[i], UNIT_PRUNE) != 0) {
+            int rc = manager_status("stop", units[i], true);
+            if (rc == 0) rc = manager_status("disable", units[i], true);
+            if (rc != 0) return rc;
         }
+        if (remove(path) != 0) {
+            perror(path);
+            return 1;
+        }
+        (void)printf("removed %s\n", path);
     }
-    (void)systemctl("daemon-reload", NULL, false);
+    int rc = manager_status("daemon-reload", NULL, true);
+    if (rc != 0) return rc;
     /* The data is left alone on purpose: removing the service must not
      * remove the footage. */
     (void)printf("\nthe recordings and the event store are untouched\n");
@@ -508,10 +522,10 @@ static int remove_units(void)
 
 static int status(void)
 {
-    (void)systemctl("status", UNIT_RECORD, true);
-    (void)systemctl("list-timers", UNIT_TIMER, true);
+    int record = manager_status("status", UNIT_RECORD, true);
+    int timer = manager_status("list-timers", UNIT_TIMER, true);
     report_lingering();
-    return 0;
+    return record != 0 ? record : timer;
 }
 
 int knvr_service(const char *action)

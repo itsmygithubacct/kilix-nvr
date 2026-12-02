@@ -632,6 +632,7 @@ int main(int argc, char **argv)
     if (strcmp(command, "check") == 0) {
         return command_check(argc - 2, argv + 2);
     }
+    if (strcmp(command, "service") == 0) return knvr_service(argc > 2 ? argv[2] : NULL);
     if (!knvr_config_open(&config, NULL)) {
         (void)fprintf(stderr, "kilix-nvr: cannot open the policy store\n");
         return 1;
@@ -667,8 +668,7 @@ int main(int argc, char **argv)
         status = command_watch(config, argc - 2, argv + 2);
     } else if (strcmp(command, "run") == 0) {
         status = command_run(config, argc - 2, argv + 2);
-    } else if (strcmp(command, "service") == 0) {
-        status = knvr_service(argc > 2 ? argv[2] : NULL);
+
     } else if (strcmp(command, "events") == 0) {
         status = command_events(argc - 2, argv + 2);
     } else if (strcmp(command, "view") == 0) {

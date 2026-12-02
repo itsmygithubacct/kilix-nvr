@@ -253,6 +253,16 @@ sys.exit(0 if valid else 1)
         sweep = self.home / ".config/systemd/user/kilix-nvr-prune.service"
         self.assertIn("EnvironmentFile=-" + str(config / "kilix.env"), sweep.read_text())
 
+    def test_service_manager_errors_survive_an_unusable_policy_store(self):
+        self.assertEqual(self.run_nvr("service", "install").returncode, 0)
+        self.env["KILIX_NVR_HOME"] = str(self.bin / "systemctl")
+        (self.bin / "systemctl").write_text("#!/bin/sh\necho manager-unavailable >&2\nexit 3\n")
+        for action in ("status", "remove"):
+            result = self.run_nvr("service", action)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("manager-unavailable", result.stderr)
+        self.assertTrue((self.home / ".config/systemd/user/kilix-nvr.service").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
