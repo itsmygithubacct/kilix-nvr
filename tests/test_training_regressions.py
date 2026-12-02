@@ -393,5 +393,29 @@ class Regression(unittest.TestCase):
         self.assertEqual(p.import_verdicts(wall), {"cleared": 1})
         self.assertEqual([box["origin"] for box in p.boxes(1)], ["drawn"])
 
+    def test_apply_recovers_policy_before_restart(self):
+        from camera_config import Manager, Problem
+        mgr = Manager()
+        mgr.binary = str(ROOT / "build/kilix-nvr")
+        native = mgr.native
+        def interrupt(*args):
+            if args[0] == "add":
+                raise Problem("interrupted")
+            return native(*args)
+        with patch.object(mgr, "native", side_effect=interrupt):
+            with self.assertRaises(Problem):
+                mgr.change("add", "cam1", ["rtsp://example.invalid/live", ""])
+        self.assertTrue(mgr.pending.is_file())
+        real_run = subprocess.run
+        def run(argv, **kw):
+            if argv[0] == "systemctl":
+                self.assertFalse(mgr.pending.exists())
+                self.assertIn("cam1", mgr.policies())
+                return SimpleNamespace(stdout="active", returncode=0)
+            return real_run(argv, **kw)
+        with patch("subprocess.run", side_effect=run):
+            mgr.apply()
+        self.assertTrue(mgr.list()["cam1"]["stream"])
+
 if __name__ == "__main__":
     unittest.main()

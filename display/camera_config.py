@@ -293,6 +293,10 @@ class Manager:
         return self.native("check", name, "--seconds", "10")
 
     def apply(self):
+        with self.locked():
+            return self._reload()
+
+    def _reload(self):
         # try-restart leaves a deliberately stopped service stopped.
         cmd = ["systemctl", "--user"]
         state = subprocess.run(
