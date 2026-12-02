@@ -54,6 +54,7 @@ const char *knvr_store_error(const knvr_store *store)
 static const char SCHEMA[] =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA foreign_keys=ON;"
+    "BEGIN IMMEDIATE;"
     "CREATE TABLE IF NOT EXISTS event ("
     "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  camera TEXT NOT NULL,"
@@ -191,11 +192,9 @@ static bool migrate_media(sqlite3 *db)
     if (rc == SQLITE_ROW) return true;
     if (rc != SQLITE_DONE) return false;
     return sqlite3_exec(db,
-        "BEGIN IMMEDIATE;"
         "DELETE FROM media WHERE rowid NOT IN "
         "(SELECT MAX(rowid) FROM media GROUP BY event,kind,path);"
-        "CREATE UNIQUE INDEX IF NOT EXISTS media_identity ON media(event,kind,path);"
-        "COMMIT;", NULL, NULL, NULL) == SQLITE_OK;
+        "CREATE UNIQUE INDEX IF NOT EXISTS media_identity ON media(event,kind,path);", NULL, NULL, NULL) == SQLITE_OK;
 }
 
 static bool migrate(sqlite3 *db)
@@ -269,7 +268,8 @@ bool knvr_store_open(knvr_store **out, const char *path)
         " COALESCE((SELECT MAX(event) FROM finding),0)) "
         "WHERE NOT EXISTS(SELECT 1 FROM event_serial WHERE slot=1);"
         "CREATE TRIGGER IF NOT EXISTS advance_event_serial AFTER INSERT ON event BEGIN "
-        " UPDATE event_serial SET value=MAX(value,NEW.id) WHERE slot=1; END;",
+        " UPDATE event_serial SET value=MAX(value,NEW.id) WHERE slot=1; END;"
+        "COMMIT;",
         NULL, NULL, NULL) != SQLITE_OK) {
         sqlite3_close(store->db);
         free(store);

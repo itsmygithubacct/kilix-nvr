@@ -211,5 +211,23 @@ class Retention(unittest.TestCase):
         self.assertNotEqual(self.run_cli("snapshot", second, check=False).returncode, 0)
         self.assertEqual(self.run_cli("snapshot", first).stdout.strip(), "original.png")
 
+
+    def test_migration(self):
+        with self.db:
+            self.db.execute("ALTER TABLE finding DROP COLUMN frame_h")
+        self.db.execute("BEGIN IMMEDIATE")
+        workers = [subprocess.Popen([COMMAND, "events"], env=self.env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                   for _ in range(2)]
+        try:
+            time.sleep(0.3)
+        finally:
+            self.db.commit()
+        for child in workers:
+            _, diagnostic = child.communicate(timeout=10)
+            self.assertEqual(child.returncode, 0, diagnostic)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pragma_table_info('finding') "
+                                         "WHERE name='frame_h'").fetchone(), (1,))
+
 if __name__ == "__main__":
     unittest.main()
