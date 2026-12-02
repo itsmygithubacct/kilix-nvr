@@ -4,11 +4,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# The recorder under test: the one the test recipe built, or the default.
+COMMAND = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / "build/kilix-nvr"
 
 
 class SweepTests(unittest.TestCase):
@@ -32,7 +35,7 @@ class SweepTests(unittest.TestCase):
         self.segments.mkdir(parents=True)
 
     def cli(self, *args, check=True):
-        return subprocess.run([ROOT / "build/kilix-nvr", *args], env=self.env,
+        return subprocess.run([COMMAND, *args], env=self.env,
                               check=check, capture_output=True, text=True, timeout=20)
 
     def tool(self, name, body):

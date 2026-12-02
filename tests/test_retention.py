@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "display"))
 import timelapse
 
-COMMAND = ROOT / "build/kilix-nvr"
+# The recorder under test: the one the test recipe built, or the default.
+COMMAND = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / "build/kilix-nvr"
 DAY = 86400
 
 

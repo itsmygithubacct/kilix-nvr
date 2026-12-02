@@ -106,6 +106,7 @@ static bool test_options_publish_by_default(void)
 /* A frame written by one process is the frame another one reads. */
 static bool test_another_process_reads_the_frames(void)
 {
+    char camera[64];
     char name[128];
     krtsp_frame *ring = NULL;
     uint8_t *back;
@@ -114,8 +115,11 @@ static bool test_another_process_reads_the_frames(void)
     int status = 0;
 
     /* Named for a camera that does not exist, so a live recorder's ring
-     * is never what this test attaches to. */
-    CHECK(knvr_run_ring_name("test-run-ring", name, sizeof(name)));
+     * is never what this test attaches to, and for this process, so a
+     * concurrent run of the same test cannot take or remove it either. */
+    (void)snprintf(camera, sizeof(camera), "test-run-ring-%ld",
+                   (long)getpid());
+    CHECK(knvr_run_ring_name(camera, name, sizeof(name)));
     CHECK(krtsp_frame_init_shared(&ring, name, WIDTH, HEIGHT, 2));
 
     size = krtsp_frame_size(ring);

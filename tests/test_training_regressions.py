@@ -15,6 +15,8 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
+# The recorder under test: the one the test recipe built, or the default.
+COMMAND = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else ROOT / "build/kilix-nvr"
 sys.path.insert(0, str(ROOT / "display"))
 import archive
 import training
@@ -185,7 +187,7 @@ class Regression(unittest.TestCase):
         import datetime
         import time
         recorder = training.Recorder()
-        exe = ROOT / "build/kilix-nvr"
+        exe = COMMAND
         nvr = Path(os.environ["KILIX_NVR_HOME"])
         start = int(time.time()) - 3600
         segment = nvr / "segments/cam1" / datetime.datetime.fromtimestamp(start).strftime("%Y-%m-%d_%H.%M.%S.mkv")
@@ -343,7 +345,7 @@ class Regression(unittest.TestCase):
                         '[camera "cam2"]\nmain = rtsp://example.invalid/b\n'
                         '[group "pair"]\ncameras=cam1\ncameras=cam2\n')
         path.chmod(0o600)
-        subprocess.run([ROOT / "build/kilix-nvr", "validate-streams", path], check=True)
+        subprocess.run([COMMAND, "validate-streams", path], check=True)
         self.assertEqual(archive.read_archive("cameras"), ["cam1", "cam2"])
         with patch.object(archive, "ROOT", self.base), patch.object(
                 archive, "cameras", side_effect=AssertionError("unrelated config access")):
@@ -400,7 +402,7 @@ class Regression(unittest.TestCase):
     def test_apply_recovers_policy_before_restart(self):
         from camera_config import Manager, Problem
         mgr = Manager()
-        mgr.binary = str(ROOT / "build/kilix-nvr")
+        mgr.binary = str(COMMAND)
         native = mgr.native
         def interrupt(*args):
             if args[0] == "add":

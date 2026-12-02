@@ -170,10 +170,18 @@ $(BUILD_DIR)/clip-queue-fixture: src/main.c tests/clip_queue_fixture.c $(STATIC_
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ \
 		$(foreach f,$(CLIP_FIXTURE_WRAPS),-Xlinker --wrap=$(f)) $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
+#
+# The C tests keep their fixtures under a relative build/, so they run from
+# a fresh directory inside the selected BUILD_DIR rather than the source
+# tree, and never see another build's fixtures.
+TEST_WORK := $(abspath $(BUILD_DIR))/test-work
 test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer $(BUILD_DIR)/test-provider_path $(BUILD_DIR)/test-cpp-api
-	@set -e; for binary in $(TESTS) $(BUILD_DIR)/test-cpp-api; do \
+	@set -e; rm -rf "$(TEST_WORK)"; mkdir -p "$(TEST_WORK)/build"; \
+	ln -s "$(CURDIR)/tests" "$(TEST_WORK)/tests"; \
+	ln -s "$(CURDIR)/tools" "$(TEST_WORK)/tools"; \
+	for binary in $(abspath $(TESTS) $(BUILD_DIR)/test-cpp-api); do \
 		printf '\n== %s ==\n' "$$binary"; \
-		"$$binary"; \
+		(cd "$(TEST_WORK)" && "$$binary"); \
 	done; \
 	printf '\n== %s --selftest ==\n' "$(COMMAND)"; \
 	$(COMMAND) --selftest; \
@@ -185,8 +193,8 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
 	python3 tests/test_provider_path.py $(BUILD_DIR)/test-provider_path; \
-	python3 tests/test_consumer.py; \
-	$(BUILD_DIR)/test-view_consumer; \
+	python3 tests/test_consumer.py "$(abspath $(BUILD_DIR))/test-consumer" "$(TEST_WORK)"; \
+	(cd "$(TEST_WORK)" && "$(abspath $(BUILD_DIR))/test-view_consumer"); \
 	python3 tests/test_view_resize.py "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py headless "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py drag "$(COMMAND)"; \
@@ -203,12 +211,12 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	sh tests/test_wall_module_objects.sh "$(DISPLAY_DIR)/terminal.so"; \
 	python3 tests/test_archive.py; \
 	python3 tests/test_security.py; \
-	python3 tests/test_sweep.py; \
+	python3 tests/test_sweep.py "$(COMMAND)"; \
 	python3 tests/test_yolox_trainer.py; \
 	python3 tests/test_coral.py; \
-	python3 tests/test_training_regressions.py; \
+	python3 tests/test_training_regressions.py "$(COMMAND)"; \
 	python3 tests/test_training.py "$(COMMAND)"; \
-	python3 tests/test_retention.py; \
+	python3 tests/test_retention.py "$(COMMAND)"; \
 	python3 tests/test_timelapse.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
 	printf '\nall test suites passed\n'
