@@ -7,7 +7,8 @@ CC ?= cc
 AR ?= ar
 INSTALL ?= install
 
-CPPFLAGS += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Iinclude -Isrc
+# Required by the sources, so kept when a packager passes its own CPPFLAGS.
+override CPPFLAGS += -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -Iinclude -Isrc
 # Header dependencies, generated as a side effect of compiling.  Without
 # them a changed header leaves stale objects linked against the values it
 # used to have, and the result is a test that fails for a reason nothing
@@ -61,7 +62,14 @@ VENDOR_SOURCES := \
 	$(KKB)/src/kitty_keyboard.c \
 	$(KKB)/src/kitty_keyboard_posix.c \
 	$(SR)/src/soft_raster.c
-VENDOR_OBJECTS := $(patsubst %.c,$(BUILD_DIR)/vendor/%.o,$(notdir $(VENDOR_SOURCES)))
+# An archive or a plain clone leaves the submodule directories empty. Say
+# how to fetch them before the first compile fails on a missing header.
+ifneq ($(filter-out clean,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(wildcard $(VENDOR_SOURCES) $(MASK)/Makefile),$(VENDOR_SOURCES) $(MASK)/Makefile)
+$(error submodules missing; run: git submodule update --init --recursive)
+endif
+endif
+VENDOR_OBJECTS :=$(patsubst %.c,$(BUILD_DIR)/vendor/%.o,$(notdir $(VENDOR_SOURCES)))
 # The wall's terminal bridge uses only the terminal session stack.
 TERMINAL_OBJECTS := $(addprefix $(BUILD_DIR)/vendor/,kitty_terminal_session.o \
 	kitty_framebuffer.o kitty_input.o kitty_input_posix.o \
@@ -147,9 +155,6 @@ $(BUILD_DIR)/vendor/%.o: %.c | $(BUILD_DIR)/vendor
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(DEPFLAGS) $(VENDOR_CFLAGS) -c $< -o $@
 
 $(COMMAND): src/main.c $(STATIC_LIB) $(VENDOR_OBJECTS) | $(BUILD_DIR)
-	@test -f $(RTSP)/include/kilix_rtsp.h || { \
-		printf 'submodules missing; run: git submodule update --init --recursive\n' >&2; \
-		exit 1; }
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) \
 		src/main.c $(STATIC_LIB) $(VENDOR_OBJECTS) \
 		$(LDLIBS) $(VENDOR_LDLIBS) -o $@
@@ -209,7 +214,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	printf '\nall test suites passed\n'
 
 test-install: $(COMMAND)
-	@set -eu; stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
+	@set -eu; stage=$$(mktemp -d "$${TMPDIR:-/tmp}/kilix-nvr stage.XXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
 	$(MAKE) --no-print-directory install DESTDIR="$$stage"; \
 	actual=$$(find -L "$$stage$(PREFIX)/bin" -mindepth 1 -maxdepth 1 -type f \
 		-printf '%f\n' | LC_ALL=C sort); \
@@ -250,20 +255,20 @@ PRIVATE_PROVIDERS := tools/kilix-listen-classify tools/kilix-look-detect
 INSTALL_TOOLS := tools/kilix-coral-install
 
 install: all
-	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
+	$(INSTALL) -d "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr"
 	@set -eu; target="$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/kilix-mask"; tmp=$$(mktemp "$$target.XXXXXX"); \
 		trap 'rm -f "$$tmp"' EXIT; $(INSTALL) -m 755 $(MASK_EDITOR) "$$tmp"; mv -f "$$tmp" "$$target"
-	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	$(INSTALL) -m 644 tools/kilix-coral-detect tools/kilix-coral-serve $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	$(INSTALL) -m 755 tools/kilix-coral-export $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	$(INSTALL) -m 755 $(TRAIN_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
-	$(INSTALL) -m 755 $(COMMAND) $(PRIVATE_PROVIDERS) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	ln -sfn ../libexec/kilix-nvr/kilix-nvr $(DESTDIR)$(PREFIX)/bin/kilix-nvr
-	$(INSTALL) -m 644 $(KSD)/tools/kilix_sound_runtime.py $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	$(INSTALL) -m 755 $(KSD)/tools/kilix-sound-fetch-model $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
-	ln -sf ../libexec/kilix-nvr/kilix-sound-fetch-model $(DESTDIR)$(PREFIX)/bin/kilix-sound-fetch-model
-	$(INSTALL) -m 755 $(INSTALL_TOOLS) $(DESTDIR)$(PREFIX)/bin/
+	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	$(INSTALL) -m 644 tools/kilix-coral-detect tools/kilix-coral-serve "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	$(INSTALL) -m 755 tools/kilix-coral-export "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	$(INSTALL) -m 755 $(TRAIN_OUTPUT) "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	$(INSTALL) -d "$(DESTDIR)$(PREFIX)/bin"
+	$(INSTALL) -m 755 $(COMMAND) $(PRIVATE_PROVIDERS) "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	ln -sfn ../libexec/kilix-nvr/kilix-nvr "$(DESTDIR)$(PREFIX)/bin/kilix-nvr"
+	$(INSTALL) -m 644 $(KSD)/tools/kilix_sound_runtime.py "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	$(INSTALL) -m 755 $(KSD)/tools/kilix-sound-fetch-model "$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/"
+	ln -sf ../libexec/kilix-nvr/kilix-sound-fetch-model "$(DESTDIR)$(PREFIX)/bin/kilix-sound-fetch-model"
+	$(INSTALL) -m 755 $(INSTALL_TOOLS) "$(DESTDIR)$(PREFIX)/bin/"
 
 clean:
 	rm -rf $(BUILD_DIR)
