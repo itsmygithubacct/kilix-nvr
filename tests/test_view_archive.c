@@ -2,6 +2,35 @@
 #include <assert.h>
 #include <utime.h>
 
+static void check_replacement(knvr_store *store)
+{
+    feed at = {0};
+    char name[128];
+    krtsp_frame *producer = NULL;
+    snprintf(at.name, sizeof(at.name), "cam1-%ld", (long)getpid());
+    assert(knvr_run_ring_name(at.name, name, sizeof(name)));
+    assert(krtsp_frame_init_shared(&producer, name, DECODE_W, DECODE_H, 2));
+    assert(krtsp_frame_attach(&at.attached, name));
+    at.frame = malloc(krtsp_frame_size(producer));
+    assert(at.frame);
+    memset(krtsp_frame_back(producer), 37, krtsp_frame_size(producer));
+    krtsp_frame_publish(producer, NULL);
+    assert(feed_step(&at, store) && at.frame[0] == 37);
+    krtsp_frame_free(producer);
+    assert(krtsp_frame_init_shared(&producer, name, DECODE_W, DECODE_H, 2));
+    memset(krtsp_frame_back(producer), 83, krtsp_frame_size(producer));
+    krtsp_frame_publish(producer, NULL);
+    for (int i = 0; i < 40 && at.frame[0] != 83; i++) {
+        memset(krtsp_frame_back(producer), 83, krtsp_frame_size(producer));
+        krtsp_frame_publish(producer, NULL);
+        (void)feed_step(&at, store);
+        usleep(100000);
+    }
+    krtsp_frame_free(producer);
+    assert(at.frame[0] == 83);
+    feed_stop(&at);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -33,6 +62,7 @@ int main(void)
     replay_open(&state, &event);
     assert(strcmp(state.back.segment, "clip.mkv") == 0);
     replay_stop(&state.back);
+    check_replacement(state.store);
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     return 0;

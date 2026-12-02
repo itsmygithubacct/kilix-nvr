@@ -87,6 +87,8 @@ typedef struct feed {
     uint8_t *frame;            /* the last frame, with overlays drawn */
     uint64_t seen;             /* frame counter at the last borrow */
     uint64_t frames;
+    time_t last_fresh;
+    time_t last_probe;
     int64_t second;            /* the second being accumulated */
     float motion_peak;
     float sound_peak;
@@ -439,6 +441,28 @@ static bool feed_step(feed *at, knvr_store *store)
             at->seen = stats.frames;
         }
     }
+    if (pixels == NULL && now - at->last_fresh >= 2) {
+        at->online = false;
+        if (at->attached != NULL && now != at->last_probe) {
+            char name[KRTSP_FRAME_NAME_MAX];
+            krtsp_frame *candidate = NULL;
+            at->last_probe = now;
+            if (knvr_run_ring_name(at->name, name, sizeof(name)) &&
+                krtsp_frame_attach(&candidate, name)) {
+                uint64_t sequence = 0;
+                pixels = krtsp_frame_borrow(candidate, &sequence, &age_ms);
+                if (pixels && age_ms < 2000 &&
+                    krtsp_frame_size(candidate) == (size_t)DECODE_W * DECODE_H * 4u) {
+                    krtsp_frame_free(at->attached);
+                    at->attached = candidate;
+                    at->seen = sequence;
+                } else {
+                    krtsp_frame_free(candidate);
+                    pixels = NULL;
+                }
+            }
+        }
+    }
     if (pixels == NULL) {
         if (at->second != 0 && now != at->second) {
             (void)knvr_store_pulse(store, at->name, at->second,
@@ -451,6 +475,7 @@ static bool feed_step(feed *at, knvr_store *store)
         }
         return false;
     }
+    at->last_fresh = now;
     at->frames++;
     at->online = true;
     (void)memcpy(at->frame, pixels,
