@@ -718,6 +718,7 @@ class Wall:
         self.custom_page = 1
         self.custom_rows = []
         self.custom_groups = {}
+        self.finding_inputs = None
         self.finding_info = {}
         self.finding_boxes = {}
         # A box being drawn by hand: camera, detector, label, the frozen
@@ -840,22 +841,25 @@ class Wall:
                 row = self.selected
                 self.update(("row boxes", self.camera, row[0]), 30, src.archive, "boxes",
                             self.camera, f"{row[0] - 1:.0f}|{row[1] + 1:.0f}")
-        found = self.update("Kilix findings", 12, src.archive, "findings") or []
-        rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
-        # (id, verdict, the label a person gave) for each finding; verdicts
-        # given since the last read stay until the recorder reports them.
-        def key_for(row):
-            return tuple(row[:5] if len(row) > 4 and row[4] else row[:4])
-        info = {key_for(row): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
-        self.finding_boxes = {key_for(row): row[7:11] for row in rows if len(row) >= 11}
-        for fid, pending in self.pending_verdicts.copy().items():
-            key = next((key for key in info if info[key][0] == fid), None)
-            if key is None or info[key] == pending:
-                self.pending_verdicts.pop(fid, None)
-            else:
-                info[key] = pending
-        self.finding_info = info
-        self.findings = sorted(info, key=lambda r: (-r[1], r[3], r[0], r[2]))
+        found = self.update("Kilix findings", 12, src.archive, "findings") or NOTHING
+        if (self.finding_inputs is None or self.finding_inputs[0] is not found
+                or self.finding_inputs[1] != self.names):
+            self.finding_inputs = (found, self.names)
+            rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
+            # (id, verdict, the label a person gave) for each finding; verdicts
+            # given since the last read stay until the recorder reports them.
+            def key_for(row):
+                return tuple(row[:5] if len(row) > 4 and row[4] else row[:4])
+            info = {key_for(row): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
+            self.finding_boxes = {key_for(row): row[7:11] for row in rows if len(row) >= 11}
+            for fid, pending in self.pending_verdicts.copy().items():
+                key = next((key for key in info if info[key][0] == fid), None)
+                if key is None or info[key] == pending:
+                    self.pending_verdicts.pop(fid, None)
+                else:
+                    info[key] = pending
+            self.finding_info = info
+            self.findings = sorted(info, key=lambda r: (-r[1], r[3], r[0], r[2]))
         self.detection_rows = detection_rows(self.subjects)
         inputs = []
         ready = True
@@ -1084,6 +1088,7 @@ class Wall:
             verdict = "disagree"
         else:
             verdict = "clear"
+        self.finding_inputs = None
         self.pending_verdicts[info[0]] = (info[0], "" if verdict == "clear" else verdict, label)
         self.finding_info[finding] = self.pending_verdicts[info[0]]
 
@@ -1092,6 +1097,7 @@ class Wall:
                 self.sources.verdict(info[0], verdict, label)
                 self.message(f"Saved for {finding[3]}: {action} — kept for training")
             except (OSError, subprocess.SubprocessError) as exc:
+                self.finding_inputs = None
                 self.pending_verdicts.pop(info[0], None)
                 self.finding_info[finding] = info
                 self.message("Could not save the verdict: " + str(exc))

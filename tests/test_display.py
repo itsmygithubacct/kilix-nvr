@@ -145,8 +145,10 @@ class DisplayTests(unittest.TestCase):
         first = next(k for k in wall.findings if wall.finding_info[k][0] == 1)
         wall.give_verdict("✓ Right: cat", first)
         wall.pool.shutdown()
+        data["Kilix findings"] = list(rows)
         rows[0][5] = "agree"
         wall.tick()
+        data["Kilix findings"] = list(rows)
         rows[0][5] = "disagree"
         wall.tick()
         self.assertEqual(wall.finding_info[first][1], "disagree")
@@ -341,6 +343,18 @@ class DisplayTests(unittest.TestCase):
         finally:
             release.set()
             wall.pool.shutdown()
+
+    def test_reuse_unchanged_finding_indexes(self):
+        wall = display.Wall(Mock(api=""))
+        data = {"Kilix cameras":["cam1"], "Kilix findings":[["cam1", 10, "cat", "pets"]]}
+        wall.update = lambda key, *args: data.get(key)
+        wall.tick()
+        index = wall.finding_info
+        wall.tick()
+        self.assertIs(wall.finding_info, index)
+        data["Kilix findings"] = [["cam1", 20, "cat", "pets"]]
+        wall.tick()
+        self.assertEqual(wall.findings[0][1], 20)
 
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
