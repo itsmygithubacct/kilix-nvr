@@ -1465,14 +1465,17 @@ static int command_objects(int argc, char **argv)
  * One map per camera, named after it, so `zone add` needs no path and a
  * map cannot end up attached to the wrong camera.
  */
-static bool zone_map_path(const char *camera, char *out, size_t size)
+static bool zone_map_path(const knvr_camera *camera, char *out, size_t size)
 {
     char directory[KNVR_PATH_MAX];
 
     if (!knvr_paths_subdir(directory, sizeof(directory), "zones")) {
         return false;
     }
-    return snprintf(out, size, "%s/%s.png", directory, camera) > 0;
+    const int length = camera->zones[0] != '\0'
+                           ? snprintf(out, size, "%s/%s", directory, camera->zones)
+                           : snprintf(out, size, "%s/%s.png", directory, camera->name);
+    return length > 0 && (size_t)length < size;
 }
 
 /*
@@ -1590,7 +1593,7 @@ static int command_zones(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", argv[0]);
         return 1;
     }
-    if (!zone_map_path(argv[0], path, sizeof(path))) {
+    if (!zone_map_path(&camera, path, sizeof(path))) {
         return 1;
     }
     /* Listing does not need the camera, so the geometry here is nominal:
@@ -1645,7 +1648,7 @@ static int command_zone(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", name);
         return 1;
     }
-    if (!zone_map_path(name, path, sizeof(path))) {
+    if (!zone_map_path(&camera, path, sizeof(path))) {
         return 1;
     }
 
@@ -1671,6 +1674,22 @@ static int command_zone(knvr_config *config, int argc, char **argv)
          * terminal from here, and a wrapper process sitting in the middle
          * of a full-screen graphical program is a wrapper that breaks its
          * input. */
+        char binary[KNVR_PATH_MAX];
+        const ssize_t length = readlink("/proc/self/exe", binary, sizeof(binary));
+        if (length > 0 && (size_t)length < sizeof(binary)) {
+            binary[length] = '\0';
+            char *slash = strrchr(binary, '/');
+            if (slash != NULL) {
+                *slash = '\0';
+                const char *dirs[] = {"display", "../libexec/kilix-nvr"};
+                for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+                    char editor[KNVR_PATH_MAX];
+                    int n = snprintf(editor, sizeof(editor), "%s/%s/kilix-mask", binary, dirs[i]);
+                    if (n > 0 && (size_t)n < sizeof(editor))
+                        (void)execl(editor, "kilix-mask", "--image", frame, path, (char *)NULL);
+                }
+            }
+        }
         (void)execlp("kilix-mask", "kilix-mask", "--image", frame, path,
                      (char *)NULL);
         (void)fprintf(stderr,

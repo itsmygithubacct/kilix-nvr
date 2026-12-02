@@ -257,6 +257,30 @@ for i in range(200):
             self.command("add", "cam1")
             self.assertEqual(db.execute("SELECT count(*) FROM detector").fetchone()[0], 0)
 
+    def test_zone_paint_uses_selected_map_and_bundled_editor(self):
+        self.command("set", "cam1", "zones=selected.png")
+        self.command("zone", "add", "cam1", "region", "polygon=0,0,1,0,1,1")
+        binary = self.root / "bin/kilix-nvr"
+        binary.parent.mkdir()
+        shutil.copy2(BINARY, binary)
+        editor = self.root / "libexec/kilix-nvr/kilix-mask"
+        editor.parent.mkdir(parents=True)
+        editor.write_text("""#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+assert Path(sys.argv[2]).read_bytes().startswith(b'P6')
+assert Path(sys.argv[3]).name == 'selected.png'
+subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,0,1,0,1,1,0,1'], check=True)
+""")
+        editor.chmod(0o700)
+        env = {**self.env, "TEST_NVR": str(binary), "PATH": "/usr/bin:/bin"}
+        result = subprocess.run([binary, "zone", "paint", "cam1"], env=env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.nvr / "zones/selected.png").is_file())
+        self.assertFalse((self.nvr / "zones/cam1.png").exists())
+        self.assertIn("14400", self.command("zones", "cam1").stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
