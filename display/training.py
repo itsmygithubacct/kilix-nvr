@@ -1266,11 +1266,20 @@ class Job:
         host = self.settings.get("train_host") or ""
         if host:
             remote = self.settings.get("remote_dir") or "~/.cache/kilix-nvr-train"
-            base = f"{remote}/{self.project.name}"
-            self.sync(["ssh", "-oBatchMode=yes", "--", host,
-                       f"mkdir -p {base}/datasets {base}/models && chmod 700 {remote} {base}"])
-            self.sync(["rsync", "-a", str(dataset_dir), f"{host}:{base}/datasets/"])
-            self.sync(["rsync", "-a", str(model_dir), f"{host}:{base}/models/"])
+            # Expand a leading home shorthand on the trainer. The operator's
+            # remaining directory text and the project name are literal data.
+            if remote == "~" or remote.startswith("~/"):
+                folder = '"$HOME"' + shlex.quote(remote[1:])
+            else:
+                folder = shlex.quote(remote)
+            setup = (f"set -e; umask 077; d={folder}; base=$d/{shlex.quote(self.project.name)}; "
+                     'mkdir -p -- "$base/datasets" "$base/models"; chmod 700 -- "$d" "$base"; '
+                     'CDPATH= cd -- "$base" && pwd -P')
+            base = self.sync(["ssh", "-oBatchMode=yes", "--", host, setup]).rstrip("\n")
+            if not base.startswith("/") or "\n" in base:
+                raise Problem("Trainer returned an invalid work directory.")
+            self.sync(["rsync", "-a", "--protect-args", "--", str(dataset_dir), f"{host}:{base}/datasets/"])
+            self.sync(["rsync", "-a", "--protect-args", "--", str(model_dir), f"{host}:{base}/models/"])
             d_arg, m_arg = f"{base}/datasets/{dataset}", f"{base}/models/{model_dir.name}"
         else:
             d_arg, m_arg = str(dataset_dir), str(model_dir)
@@ -1279,7 +1288,7 @@ class Job:
             if self.args.get("base"):
                 base_model = project / "models" / self.args["base"] / "checkpoint.pth"
                 if host:
-                    self.sync(["rsync", "-a", str(base_model),
+                    self.sync(["rsync", "-a", "--protect-args", "--", str(base_model),
                                f"{host}:{m_arg}/base.pth"])
                     argv += ["--base", f"{m_arg}/base.pth"]
                 else:
@@ -1325,7 +1334,7 @@ class Job:
                     pass
         code = self.process.wait()
         if host:
-            self.sync(["rsync", "-a", f"{host}:{m_arg}/", str(model_dir) + "/"])
+            self.sync(["rsync", "-a", "--protect-args", "--", f"{host}:{m_arg}/", str(model_dir) + "/"])
         if foreign and code == 0:
             # Scored on another version's dataset: keep it beside, not over,
             # the model's own evaluation.
@@ -1362,6 +1371,8 @@ class Job:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
         if done.returncode != 0:
             raise Problem(f"{argv[0]} failed: {done.stderr.strip()[-300:]}")
+
+        return done.stdout
 
     def review(self):
         """Run the model over frames of recorded video here and keep what it

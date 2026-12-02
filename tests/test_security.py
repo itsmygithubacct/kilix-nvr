@@ -67,5 +67,50 @@ print(json.dumps([os.getcwd() in map(os.path.abspath, sys.path),
                                  b"{}" if raw else {})
 
 
+    def test_remote_directory_is_one_path(self):
+        import shlex
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project = Mock(root=root)
+            project.name = "inspection"
+            model = root / "models/m001"
+            model.mkdir(parents=True)
+            (model / "train.json").write_text('{"dataset": "d001"}')
+            (root / "datasets/d001").mkdir(parents=True)
+            remote = root / "remote work's files"
+            job = training.Job(project, "job", "evaluate", root,
+                               {"train_host": "example.invalid", "remote_dir": str(remote),
+                                "trainer": "trainer"}, model="m001")
+            transfers = []
+            real_run = subprocess.run
+            def sync(argv):
+                if argv[0] == "ssh":
+                    done = real_run(["sh", "-c", argv[-1]], cwd=root, capture_output=True,
+                                    text=True)
+                    self.assertEqual(done.returncode, 0, "work directory lost quoting")
+                    self.assertTrue((remote / "inspection/models").is_dir())
+                    return done.stdout
+                transfers.append(argv)
+            job.sync = sync
+            with patch.object(training.subprocess, "Popen", wraps=subprocess.Popen) as launch:
+                original = launch._mock_wraps
+                def route(argv, *args, **kwargs):
+                    if argv[0] == "ssh":
+                        return Mock(stdout=[], wait=Mock(return_value=0))
+                    return original(argv, *args, **kwargs)
+                launch.side_effect = route
+                job.trainer()
+                invocation = next(c.args[0] for c in launch.call_args_list if c.args[0][0] == "ssh")
+            base = remote / "inspection"
+            self.assertEqual(shlex.split(invocation[-1]),
+                             ["trainer", "evaluate", str(base / "models/m001"),
+                              str(base / "datasets/d001")])
+            for transfer in transfers:
+                self.assertIn("--protect-args", transfer)
+                self.assertTrue(any(arg.startswith("example.invalid:" + str(base) + "/")
+                                    for arg in transfer))
+
+
 if __name__ == "__main__":
     unittest.main()
