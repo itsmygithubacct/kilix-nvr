@@ -179,5 +179,45 @@ class Regression(unittest.TestCase):
         project.import_verdicts(recorder)
         self.assertEqual([b["origin"] for b in project.boxes(1)], ["drawn"])
 
+    def test_exact_clip_and_manual_sighting(self):
+        import datetime
+        import time
+        recorder = training.Recorder()
+        exe = ROOT / "build/kilix-nvr"
+        nvr = Path(os.environ["KILIX_NVR_HOME"])
+        start = int(time.time()) - 3600
+        segment = nvr / "segments/cam1" / datetime.datetime.fromtimestamp(start).strftime("%Y-%m-%d_%H.%M.%S.mkv")
+        segment.parent.mkdir(parents=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray",
+                        "-s", "32x32", "-r", "1", "-i", "pipe:0", "-c:v", "ffv1", "-g", "12", str(segment)],
+                       input=b"".join(bytes([n]) * 1024 for n in range(50)), check=True)
+        subprocess.run([exe, "events"], check=True, capture_output=True)
+        with sqlite3.connect(nvr / "state/events.db") as db:
+            db.execute("INSERT INTO event(id,camera,started,ended) VALUES (1,'cam1',?,?)",
+                       (start+30, start+35))
+            for i, mode in [(1, "motion"), (2, "motion"), (3, "manual")]:
+                db.execute("""INSERT INTO finding(id,camera,detector,at,label,mode)
+                           VALUES (?,'cam1','pets',?,'dog',?)""", (i,start+29+i,mode))
+        subprocess.run([exe, "clip", "1"], check=True, capture_output=True)
+        segment.unlink()
+        def pixel(spec):
+            data = recorder.archive("finding_frame", "cam1", spec)
+            return Image.open(io.BytesIO(data)).convert("L").getpixel((0, 0))
+        self.assertEqual(pixel(start+30), 30)
+        (nvr / "labels").mkdir(exist_ok=True)
+        (nvr / "labels" / f"cam1-{start+32}.png").write_bytes(picture(255))
+        self.assertEqual(pixel(f"2|{start+31}"), 31)
+        self.assertEqual(pixel(f"3|{start+32}"), 76)
+        project = self.project()
+        app = train_ui.App.__new__(train_ui.App)
+        app.need_project, app.recorder = lambda: project, recorder
+        app.sight_tree = Mock()
+        app.sight_tree.selection.return_value = ("second", "manual")
+        app.sight_tree.item.side_effect = lambda i: {"tags": [json.dumps(
+            ["cam1", start+31, 2, "dog"] if i == "second" else ["cam1", start+32, 3, "dog"])]}
+        app.background = lambda name, fn, done: fn(lambda *args: None, threading.Event())
+        app.pull_sightings()
+        self.assertEqual([row["captured"] for row in project.images()], [start+31, start+32])
+
 if __name__ == "__main__":
     unittest.main()

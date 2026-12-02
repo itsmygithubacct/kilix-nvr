@@ -572,7 +572,8 @@ class Project:
             if previous:
                 self.forget_import(*previous[1:])
             try:
-                data = recorder.archive("finding_frame", row["camera"], row["at"])
+                stamp = f"{row['id']}|{row['at']}"
+                data = recorder.archive("finding_frame", row["camera"], stamp)
             except Problem:
                 outcome["video expired"] += 1
                 continue

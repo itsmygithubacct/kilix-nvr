@@ -966,7 +966,7 @@ class App:
                         f"wrong: {row[6]}" if verdict and row[6] else "wrong" if verdict else "")
                 if name == detector and (not camera or cam == camera):
                     tree.insert("", "end", iid=f"{i}", text=stamp(at), values=(cam, label, name, said),
-                                tags=(json.dumps([cam, at]),))
+                                tags=(json.dumps([cam, at, row[4] if len(row) > 4 else 0, label]),))
         self.background("reading sightings", fn, done)
 
     def import_verdicts(self):
@@ -991,19 +991,20 @@ class App:
 
         def fn(progress, cancel):
             added = []
-            for index, (camera, at) in enumerate(picked):
-                rows = self.recorder.archive("candidates", camera, f"{at - 1},{at + 1},finding,1,30")
-                for row in rows:
-                    data = self.recorder.archive("frame", camera, "%.3f|%s" % (row["offset"], row["path"]))
-                    image_id, _ = project.add_frame(data, camera, row["at"], "finding", row["label"])
-                    added.append(image_id)
+            for index, (camera, at, finding, label) in enumerate(picked):
+                if cancel.is_set():
+                    break
+                stamp = f"{finding}|{at}" if finding else at
+                data = self.recorder.archive("finding_frame", camera, stamp)
+                image_id, _ = project.add_frame(data, camera, at, "finding", label)
+                added.append(image_id)
                 progress((index + 1) / len(picked), f"{index + 1}/{len(picked)}")
             if model and added:
                 project.propose(model, added, self.settings)
             return len(added)
 
         def done(count):
-            self.filter_var.set("review")
+            self.filter_var.set("review" if model else "todo")
             self.tabs.select(1)
             self.message(f"{count} sightings ready to review.")
         self.background("pulling sightings", fn, done)

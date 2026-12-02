@@ -380,6 +380,7 @@ class WallVerdicts:
         if action == "unjudged":
             return list(self.unjudged)
         if action == "finding_frame":
+            spec = str(spec).split("|")[-1]
             if float(spec) < 0:
                 raise Problem("no retained video at that moment")
             return png(150 + int(float(spec)) % 50, (160, 90))

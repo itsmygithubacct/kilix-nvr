@@ -287,6 +287,60 @@ static bool clip_manifest(FILE *list, const char *first, long offset, int64_t tr
     return wrote && !gap && covered >= (double)end && !ferror(list) && fseek(list, 0, SEEK_SET) == 0;
 }
 
+/* Fast input seeking may start a stream copy at an earlier keyframe.
+ * Preserve a reference video packet and its wall-clock time, so readers
+ * can recover the clip timeline even after the source segment expires.
+ * Failure to probe must never prevent recording the event. */
+static void clip_anchor(const char *segment, int64_t event_at, char *tag, size_t size)
+{
+    const char *slash = strrchr(segment, '/');
+    char interval[64], response[256], hash[65];
+    double pts, origin;
+    time_t epoch;
+    int p[2], status = 0;
+    pid_t probe, waited;
+
+    if (slash == NULL || !segment_started(slash + 1, &epoch) || pipe(p) != 0) {
+        return;
+    }
+    (void)snprintf(interval, sizeof(interval), "%lld%%+#1", (long long)(event_at - epoch));
+    probe = fork();
+    if (probe == 0) {
+        (void)close(p[0]);
+        if (dup2(p[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        (void)close(p[1]);
+        (void)execlp("ffprobe", "ffprobe", "-v", "quiet", "-select_streams", "v:0",
+                     "-read_intervals", interval, "-show_data_hash", "sha256",
+                     "-show_entries", "packet=pts_time,data_hash:format=start_time",
+                     "-of", "default=nk=1:nw=1", segment, (char *)NULL);
+        _exit(127);
+    }
+    (void)close(p[1]);
+    FILE *stream = fdopen(p[0], "r");
+    size_t used = 0;
+    if (stream != NULL) {
+        used = fread(response, 1, sizeof(response) - 1, stream);
+        (void)fclose(stream);
+    } else {
+        (void)close(p[0]);
+    }
+    if (probe < 0) {
+        return;
+    }
+    do {
+        waited = waitpid(probe, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    response[used] = '\0';
+    if (waited == probe && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        sscanf(response, "%lf SHA256:%64[0-9a-f] %lf", &pts, hash, &origin) == 3 &&
+        strlen(hash) == 64 && isfinite(pts) && isfinite(origin)) {
+        (void)snprintf(tag, size, "kilix_anchor=%.6f|SHA256:%s",
+                       (double)epoch + pts - origin, hash);
+    }
+}
+
 pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
 {
     char segment[KNVR_PATH_MAX];
@@ -306,6 +360,8 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
         return -1;
     }
     if (child == 0) {
+        char tag[160] = "kilix_anchor=";
+        clip_anchor(segment, event->started, tag, sizeof(tag));
         /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
          * and discarding everything up to the offset. */
         char temporary[KNVR_PATH_MAX];
@@ -324,7 +380,8 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
             (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
                          "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",
                          "file,pipe", "-i", "pipe:0", "-t", duration,
-                         "-c", "copy", "-f", "matroska", "-y", temporary, (char *)NULL);
+                         "-c", "copy", "-metadata", tag, "-f", "matroska", "-y", temporary,
+                         (char *)NULL);
             _exit(127);
         }
         int status;

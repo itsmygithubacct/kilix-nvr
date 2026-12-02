@@ -2,6 +2,7 @@
 
 import configparser
 import datetime
+from functools import lru_cache
 import json
 import os
 import re
@@ -142,7 +143,8 @@ def candidates(camera, spec):
                 break
         for clip_start, clip_end, path in clips:
             if clip_start <= at <= max(clip_end, clip_start + 1):
-                return path, at - clip_start
+                origin = clip_start_time(path)
+                return path, at - (clip_start if origin is None else origin)
         return None, 0.0
 
     db = ROOT / "state/events.db"
@@ -158,8 +160,10 @@ def candidates(camera, spec):
                 for started, ended, path in clips:
                     if start <= started <= end:
                         middle = min(2.0, max(0, (ended or started) - started) / 2)
+                        origin = clip_start_time(path)
+                        offset = middle if origin is None else started + middle - origin
                         rows.append({"kind": "motion", "at": started + middle, "path": path,
-                                     "offset": middle, "label": ""})
+                                     "offset": offset, "label": ""})
             queries = []
             if "detection" in kinds:
                 queries.append(("detection", """SELECT d.at, d.label FROM detection d
@@ -257,7 +261,37 @@ def verdicts(con, detector=""):
     return out
 
 
-def footage_at(camera, at):
+@lru_cache(maxsize=256)
+def clip_origin(path, modified, size):
+    """Match a timestamped source packet against its stream-copied packet."""
+    def probe(entries, *extra):
+        result = subprocess.run(["ffprobe", "-v", "error", *extra, "-show_entries", entries,
+                                 "-of", "json", path], capture_output=True, check=True, timeout=15)
+        return json.loads(result.stdout)
+    try:
+        info = probe("format=start_time:format_tags=kilix_anchor")["format"]
+        tags = {k.lower(): v for k, v in info.get("tags", {}).items()}
+        epoch, fingerprint = tags["kilix_anchor"].split("|")
+        packets = probe("packet=pts_time,data_hash", "-select_streams", "v:0",
+                        "-read_intervals", "%+#1024", "-show_data_hash", "sha256")
+        matches = [float(p["pts_time"]) for p in packets["packets"]
+                   if p.get("data_hash") == fingerprint and "pts_time" in p]
+        if len(matches) == 1:
+            return float(epoch) - matches[0] + float(info["start_time"])
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+        pass
+    return None
+
+
+def clip_start_time(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return clip_origin(path, info.st_mtime_ns, info.st_size)
+
+
+def footage_at(camera, at, exact=False):
     """(path, offset) of the retained video holding moment `at`: a full-video
     segment, else an event clip; (None, 0) when none is kept."""
     for seg_start, path in reversed(segments(camera)):
@@ -273,7 +307,11 @@ def footage_at(camera, at):
                     WHERE e.camera=? AND m.kind='clip' AND e.started <= ? AND e.started >= ?
                     ORDER BY e.started DESC""", (camera, at, at - 3600)):
                 if at <= max(ended, started + 1) and Path(path).is_file():
-                    return path, at - started
+                    origin = clip_start_time(path)
+                    if origin is not None:
+                        return path, at - origin
+                    if not exact:
+                        return path, at - started
     return None, 0.0
 
 
@@ -414,10 +452,21 @@ def read_archive(action, camera="", stamp=""):
     if action == "detector_labels":
         return detector_labels(camera)
     if action == "finding_frame":
-        drawn = drawn_frame(camera, stamp)
+        finding, sep, moment = str(stamp).partition("|")
+        manual = True
+        if sep:
+            stamp = moment
+            db = ROOT / "state/events.db"
+            with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+                row = con.execute("SELECT mode FROM finding WHERE id=? AND camera=? AND at=?",
+                                  (int(finding), camera, float(stamp))).fetchone()
+            if not row:
+                raise FileNotFoundError("the selected finding has expired")
+            manual = row[0] == "manual"
+        drawn = drawn_frame(camera, stamp) if manual else None
         if drawn:
             return frame("0|%s" % drawn)
-        path, offset = footage_at(camera, float(stamp))
+        path, offset = footage_at(camera, float(stamp), exact=True)
         if not path:
             raise FileNotFoundError("no retained video at that moment")
         return frame("%.3f|%s" % (offset, path))
