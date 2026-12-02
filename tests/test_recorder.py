@@ -281,6 +281,15 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.assertFalse((self.nvr / "zones/cam1.png").exists())
         self.assertIn("14400", self.command("zones", "cam1").stdout)
 
+    def test_named_camera_past_policy_page_can_record(self):
+        with sqlite3.connect(self.nvr / "state/cameras.db") as db:
+            db.executemany("INSERT INTO camera(name) VALUES(?)",
+                           [(f"a{i:03d}",) for i in range(65)])
+        self.command("set", "cam1", "record=off")
+        self.assertIn("cam1 at", self.command("watch", "cam1", "--seconds", "1").stdout)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.command("run", "cam1", "unknown", "--seconds", "1", "--no-publish")
+
 
 if __name__ == "__main__":
     unittest.main()

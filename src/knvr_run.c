@@ -1326,10 +1326,45 @@ static int64_t detector_retry(int *delay)
     return monotonic_ms() + *delay * 1000;
 }
 
+static knvr_camera *load_run_policies(knvr_config *config, const knvr_run_options *options,
+                                      size_t *count)
+{
+    knvr_camera *policies = NULL;
+    size_t capacity = 0;
+    if (options->cameras != NULL) {
+        policies = calloc(options->count, sizeof(*policies));
+        if (policies == NULL) return NULL;
+        for (size_t i = 0; i < options->count; i++) {
+            bool duplicate = false;
+            for (size_t j = 0; j < *count; j++)
+                if (strcmp(options->cameras[i], policies[j].name) == 0) duplicate = true;
+            if (duplicate) continue;
+            if (!knvr_config_get(config, options->cameras[i], &policies[*count])) {
+                (void)fprintf(stderr, "kilix-nvr: no policy for requested camera '%s'\n",
+                              options->cameras[i]);
+                free(policies);
+                return NULL;
+            }
+            (*count)++;
+        }
+        return policies;
+    }
+    for (;;) {
+        if (!knvr_config_list(config, policies, capacity, count)) break;
+        if (policies != NULL && *count <= capacity) return policies;
+        free(policies);
+        capacity = *count > 0 ? *count : 1;
+        policies = calloc(capacity, sizeof(*policies));
+        if (policies == NULL) return NULL;
+    }
+    free(policies);
+    return NULL;
+}
+
 int knvr_run(knvr_config *config, const knvr_run_options *options)
 {
     knvr_run_options defaults;
-    knvr_camera cameras[KNVR_CAMERA_MAX];
+    knvr_camera *cameras;
     camera_run *runs;
     knvr_store *store = NULL;
     kod_detector *detector = NULL;
@@ -1352,35 +1387,31 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         knvr_run_options_init(&defaults);
         options = &defaults;
     }
-    if (!knvr_config_list(config, cameras, KNVR_CAMERA_MAX, &configured)) {
+    cameras = load_run_policies(config, options, &configured);
+    if (cameras == NULL) {
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
     }
     if (configured == 0u) {
+        free(cameras);
         (void)fprintf(stderr,
                       "kilix-nvr: no cameras configured; add one with "
                       "`kilix-nvr add <name>`\n");
         return 1;
     }
     if (!knvr_store_open(&store, NULL)) {
+        free(cameras);
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
-    runs = calloc(KNVR_CAMERA_MAX, sizeof(*runs));
+    runs = calloc(configured, sizeof(*runs));
     if (runs == NULL) {
+        free(cameras);
         knvr_store_close(store);
         return 1;
     }
 
-    for (size_t i = 0u; i < configured && i < KNVR_CAMERA_MAX; i++) {
-        bool wanted = options->cameras == NULL;
-
-        for (size_t w = 0u; w < options->count && !wanted; w++) {
-            wanted = strcmp(options->cameras[w], cameras[i].name) == 0;
-        }
-        if (!wanted) {
-            continue;
-        }
+    for (size_t i = 0u; i < configured; i++) {
         if (camera_start(&runs[count], store, &cameras[i], options)) {
             (void)printf("%s at %dx%d%s%s%s%s\n", runs[count].name,
                          knvr_watch_width(runs[count].watch),
@@ -1399,6 +1430,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         }
         count++;
     }
+    free(cameras);
     if (started == 0u) {
         (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
         free(runs);
@@ -1421,22 +1453,23 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     }
 
     {
-        const char *names[KNVR_CAMERA_MAX];
+        const char **names = calloc(count, sizeof(*names));
         char custom_log[KNVR_PATH_MAX];
         const bool logged = knvr_paths_state_file(custom_log,
                                                   sizeof(custom_log),
                                                   "detect-custom.log");
 
-        for (size_t i = 0u; i < count; i++) {
+        for (size_t i = 0u; names != NULL && i < count; i++) {
             names[i] = runs[i].name;
         }
-        if (!knvr_custom_open(&custom, config, names, count, CROP_SIZE,
+        if (names == NULL || !knvr_custom_open(&custom, config, names, count, CROP_SIZE,
                               logged ? custom_log : NULL)) {
             (void)fprintf(stderr, "kilix-nvr: cannot read custom detectors\n");
             custom = NULL;
         } else if (custom != NULL) {
             (void)printf("custom detectors: %zu\n", knvr_custom_count(custom));
         }
+        free(names);
     }
 
     /* Signals rather than a keypress: this is meant to be a service, and

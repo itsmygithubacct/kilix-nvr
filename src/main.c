@@ -856,7 +856,7 @@ static int command_watch(knvr_config *config, int argc, char **argv)
 static int command_run(knvr_config *config, int argc, char **argv)
 {
     knvr_run_options options;
-    const char *cameras[KNVR_CAMERA_MAX];
+    /* Compact positional names into the consumed portion of argv. */
     size_t count = 0u;
 
     knvr_run_options_init(&options);
@@ -869,8 +869,8 @@ static int command_run(knvr_config *config, int argc, char **argv)
             options.publish = false;
         } else if (argv[i][0] == '-') {
             return usage(stderr);
-        } else if (count < KNVR_CAMERA_MAX) {
-            cameras[count++] = argv[i];
+        } else {
+            argv[count++] = argv[i];
         }
     }
     if (options.seconds < 0 || options.seconds > 86400) {
@@ -878,7 +878,7 @@ static int command_run(knvr_config *config, int argc, char **argv)
         return 1;
     }
     if (count > 0u) {
-        options.cameras = cameras;
+        options.cameras = (const char *const *)argv;
         options.count = count;
     }
     return knvr_run(config, &options);
