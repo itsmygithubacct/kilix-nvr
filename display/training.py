@@ -1324,14 +1324,15 @@ class Job:
         self.log("$ " + shlex.join(argv))
         self.process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         stdin=subprocess.DEVNULL, text=True, bufsize=1)
-        for line in self.process.stdout:
-            self.log(line.rstrip("\n"))
-            if line.startswith("progress "):
-                parts = line.split(maxsplit=2)
-                try:
-                    self.report(float(parts[1]), parts[2].strip() if len(parts) > 2 else "")
-                except ValueError:
-                    pass
+        with self.process.stdout as output:
+            for line in output:
+                self.log(line.rstrip("\n"))
+                if line.startswith("progress "):
+                    parts = line.split(maxsplit=2)
+                    try:
+                        self.report(float(parts[1]), parts[2].strip() if len(parts) > 2 else "")
+                    except ValueError:
+                        pass
         code = self.process.wait()
         if host:
             self.sync(["rsync", "-a", "--protect-args", "--", f"{host}:{m_arg}/", str(model_dir) + "/"])

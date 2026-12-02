@@ -109,5 +109,18 @@ class Regression(unittest.TestCase):
         self.assertNotIn("fixture invalid line", str(ctx.exception))
         self.assertIn("line 1", str(ctx.exception))
 
+    def test_trainer_closes_finished_pipes(self):
+        p = self.project()
+        model = p.root / "models/m001"
+        model.mkdir()
+        (model / "train.json").write_text('{"dataset":"d001"}')
+        before = len(list(Path("/proc/self/fd").iterdir()))
+        for i in range(12):
+            command = "/bin/true" if i % 2 else "/bin/false"
+            job = p.start_job("evaluate", {"trainer": command}, model="m001")
+            job.thread.join(10)
+            self.assertFalse(job.running())
+        self.assertLessEqual(len(list(Path("/proc/self/fd").iterdir())), before + 1)
+
 if __name__ == "__main__":
     unittest.main()
