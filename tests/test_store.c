@@ -731,6 +731,67 @@ static bool test_read_status(void)
     return true;
 }
 
+static knvr_store *other_opener;
+static pthread_t open_worker;
+static bool open_started, other_open_ok;
+static int64_t other_event;
+
+static void *open_in_parallel(void *unused)
+{
+    (void)unused;
+    other_open_ok = knvr_store_event_open(other_opener, "cam1", KNVR_TRIGGER_MOTION,
+                                          NOW, &other_event);
+    return NULL;
+}
+
+static int overlap_event(unsigned kind, void *ctx, void *stmt, void *sql)
+{
+    (void)kind;
+    (void)ctx;
+    (void)stmt;
+    if (!open_started && strstr(sql, "INSERT INTO event (") != NULL) {
+        open_started = pthread_create(&open_worker, NULL, open_in_parallel, NULL) == 0;
+        struct timespec pause = {0, 200000000};
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
+static int trace_open(sqlite3 *db, char **message, const sqlite3_api_routines *api)
+{
+    (void)message;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, overlap_event, NULL);
+}
+
+static bool test_atomic_recording(void)
+{
+    knvr_store *first;
+    CHECK(fresh(&other_opener));
+    CHECK(sqlite3_auto_extension((void (*)(void))trace_open) == SQLITE_OK);
+    CHECK(knvr_store_open(&first, STORE));
+    sqlite3_cancel_auto_extension((void (*)(void))trace_open);
+    int64_t id;
+    CHECK(knvr_store_event_open(first, "cam1", KNVR_TRIGGER_MOTION, NOW, &id));
+    CHECK(open_started && pthread_join(open_worker, NULL) == 0 && other_open_ok);
+    CHECK(id == other_event);
+    sqlite3 *db;
+    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
+    CHECK(sqlite3_exec(db, "CREATE TRIGGER refuse_score BEFORE UPDATE OF best_score ON event "
+                           "BEGIN SELECT RAISE(ABORT,'refused score'); END", NULL, NULL, NULL) == SQLITE_OK);
+    knvr_detection detection = {.event=id, .score=0.8, .at=NOW, .label="dog"};
+    CHECK(!knvr_store_add_detection(first, &detection));
+    size_t count;
+    CHECK(knvr_store_detections(first, id, NULL, 0, &count) && count == 0);
+    CHECK(sqlite3_exec(db, "DROP TRIGGER refuse_score", NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(knvr_store_add_detection(first, &detection));
+    CHECK(knvr_store_detections(first, id, NULL, 0, &count) && count == 1);
+    sqlite3_close(db);
+    knvr_store_close(first);
+    knvr_store_close(other_opener);
+    return true;
+}
+
 int
 main(void)
 {
@@ -738,6 +799,7 @@ main(void)
         {"test_concurrent_cap", test_concurrent_cap},
         {"test_retained_identity", test_retained_identity},
         {"test_read_status", test_read_status},
+        {"test_atomic_recording", test_atomic_recording},
         {"an event opens once", test_an_event_opens_once},
         {"stale events are closed", test_stale_events_are_closed},
         {"the best detection rides on the event",

@@ -79,6 +79,9 @@ static const char SCHEMA[] =
     "  zone TEXT NOT NULL DEFAULT ''"
     ");"
     "CREATE INDEX IF NOT EXISTS detection_by_event ON detection(event);"
+    "CREATE TRIGGER IF NOT EXISTS detection_summary AFTER INSERT ON detection BEGIN "
+    "UPDATE event SET best_score=NEW.score,best_label=NEW.label "
+    "WHERE id=NEW.event AND best_score<NEW.score; END;"
     "CREATE TABLE IF NOT EXISTS media ("
     "  event INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,"
     "  kind TEXT NOT NULL,"
@@ -312,7 +315,7 @@ static bool find_open(knvr_store *store, const char *camera, int64_t *id)
     return found;
 }
 
-bool knvr_store_event_open(
+static bool event_open_locked(
     knvr_store *store, const char *camera, knvr_trigger trigger,
     int64_t at, int64_t *event_id)
 {
@@ -349,6 +352,22 @@ bool knvr_store_event_open(
         *event_id = sqlite3_last_insert_rowid(store->db);
     }
     return true;
+}
+
+bool knvr_store_event_open(knvr_store *store, const char *camera, knvr_trigger trigger,
+                           int64_t at, int64_t *event_id)
+{
+    int64_t id = 0;
+    if (!store || !camera || !*camera) return false;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot reserve event writer");
+    if (event_open_locked(store, camera, trigger, at, &id) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        if (event_id) *event_id = id;
+        return true;
+    }
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
 }
 
 bool knvr_store_event_touch(knvr_store *store, int64_t event_id)
@@ -453,22 +472,7 @@ bool knvr_store_add_detection(
         return fail_sqlite(store, "cannot record a detection");
     }
 
-    /* Carried on the event so the common query - "what was probably a
-     * person" - reads one table.  Only ever raised. */
-    if (sqlite3_prepare_v2(
-            store->db,
-            "UPDATE event SET best_score = ?2, best_label = ?3 "
-            "WHERE id = ?1 AND best_score < ?2;",
-            -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot record a detection");
-    }
-    (void)sqlite3_bind_int64(statement, 1, detection->event);
-    (void)sqlite3_bind_double(statement, 2, detection->score);
-    (void)sqlite3_bind_text(statement, 3, detection->label, -1,
-                            SQLITE_TRANSIENT);
-    ok = sqlite3_step(statement) == SQLITE_DONE;
-    sqlite3_finalize(statement);
-    return ok;
+    return true;
 }
 
 bool knvr_store_add_media(
