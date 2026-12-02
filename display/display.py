@@ -2145,21 +2145,25 @@ class Wall:
         """Video playing (a recording, a clip, or one camera live) or the
         person mid-task keeps the screensaver away."""
         playing = bool(self.camera and (self.live or (
-            self.player.row and not self.player.paused and not self.player.ended)))
+            self.player.row and self.player.status != "Footage unavailable"
+            and not self.player.paused and not self.player.ended)))
         return (playing or self.timelapse_job is not None or self.drawing is not None
                 or self.context is not None or self.dragging_camera is not None
                 or self.drag_divider is not None)
 
     def saver_marks_now(self):
-        marks = (tuple(self.subjects[:1]), tuple(self.findings[:1]))
+        marks = (frozenset(self.subjects), frozenset(self.findings))
         if self.saver_settings["wake_on_motion"]:
-            marks += (tuple(self.events[:1]),)
+            marks += (frozenset(self.events),)
         return marks
 
     def check_saver(self):
         now = time.monotonic()
         if self.saver_on:
-            if self.saver_blocked() or self.saver_marks_now() != self.saver_marks:
+            marks = self.saver_marks_now()
+            added = any(current - previous for current, previous in zip(marks, self.saver_marks))
+            self.saver_marks = marks
+            if self.saver_blocked() or added:
                 self.wake()
             return
         if not self.saver_settings["enabled"] or self.saver_blocked():

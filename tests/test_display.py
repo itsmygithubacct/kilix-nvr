@@ -291,6 +291,22 @@ class DisplayTests(unittest.TestCase):
         wall.tick()
         self.assertFalse(any(isinstance(k, tuple) and k[0] == "frame" for k in keys))
 
+    def test_wake_only_for_additions_after_failed_playback(self):
+        wall = display.Wall(Mock())
+        wall.camera = "cam1"
+        wall.player.row = (0, 10, "Recording", "missing", "Kilix")
+        wall.player.status = "Footage unavailable"
+        wall.subjects = [("cam1", 10, "cat"), ("cam1", 9, "dog")]
+        wall.last_activity -= 600
+        wall.check_saver()
+        self.assertTrue(wall.saver_on)
+        wall.subjects.pop(0)
+        wall.check_saver()
+        self.assertTrue(wall.saver_on)
+        wall.subjects.append(("cam1", 8, "person"))
+        wall.check_saver()
+        self.assertFalse(wall.saver_on)
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
