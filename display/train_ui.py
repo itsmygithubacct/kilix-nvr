@@ -175,6 +175,9 @@ class App:
         except Problem as exc:
             return self.error(exc)
         self.project_var.set(name)
+        self.detector_var.set(name)
+        self.selected = self.drag = None
+        self.sight_tree.delete(*self.sight_tree.get_children())
         self.image_id = None
         self.refresh()
 
@@ -332,7 +335,7 @@ class App:
         flt = ttk.Combobox(left, textvariable=self.filter_var, state="readonly", width=12,
                            values=("todo", "review", "labelled", "negative", "all"))
         flt.pack(fill="x")
-        flt.bind("<<ComboboxSelected>>", lambda _: self.refresh_images())
+        flt.bind("<<ComboboxSelected>>", lambda _: self.refresh_label_filter())
         self.image_list = tk.Listbox(left, width=34, exportselection=False)
         self.image_list.pack(fill="y", expand=True)
         self.image_list.bind("<<ListboxSelect>>", lambda _: self.pick_image())
@@ -442,9 +445,15 @@ class App:
         if self.image_id in ids:
             self.image_list.selection_set(ids.index(self.image_id))
             self.image_list.see(ids.index(self.image_id))
-        elif ids and self.image_id is None:
-            self.image_id = ids[0]
-            self.image_list.selection_set(0)
+        else:
+            self.selected = self.drag = None
+            self.image_id = ids[0] if ids else None
+            if ids:
+                self.image_list.selection_set(0)
+
+    def refresh_label_filter(self):
+        self.refresh_images()
+        self.show()
 
     def pick_image(self):
         chosen = self.image_list.curselection()
