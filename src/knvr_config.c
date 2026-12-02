@@ -148,6 +148,7 @@ bool knvr_config_open(knvr_config **out, const char *path)
         free(config);
         return false;
     }
+    sqlite3_busy_timeout(config->db, 5000);
     if (sqlite3_exec(config->db, SCHEMA, NULL, NULL, &message) != SQLITE_OK) {
         (void)snprintf(config->error, sizeof(config->error),
                        "cannot prepare the policy store: %s",
@@ -242,7 +243,21 @@ bool knvr_config_add(knvr_config *config, const char *name)
     return true;
 }
 
-bool knvr_config_remove(knvr_config *config, const char *name)
+bool knvr_config_begin_edit(knvr_config *config)
+{
+    return sqlite3_exec(config->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK ||
+           fail_sqlite(config, "cannot start policy edit");
+}
+
+bool knvr_config_finish_edit(knvr_config *config, bool ok)
+{
+    if (ok && sqlite3_exec(config->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) return true;
+    if (ok) (void)fail_sqlite(config, "cannot commit policy edit");
+    (void)sqlite3_exec(config->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
+static bool remove_camera_rows(knvr_config *config, const char *name)
 {
     sqlite3_stmt *statement = NULL;
     int status;
@@ -273,7 +288,13 @@ bool knvr_config_remove(knvr_config *config, const char *name)
     (void)sqlite3_bind_text(statement, 1, name, -1, SQLITE_TRANSIENT);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
-    return status == SQLITE_DONE;
+    return status == SQLITE_DONE || fail_sqlite(config, "cannot remove detectors");
+}
+
+bool knvr_config_remove(knvr_config *config, const char *name)
+{
+    if (config == NULL || !knvr_config_begin_edit(config)) return false;
+    return knvr_config_finish_edit(config, remove_camera_rows(config, name));
 }
 
 static void read_row(sqlite3_stmt *statement, knvr_camera *out)

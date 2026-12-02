@@ -318,7 +318,6 @@ static int command_set(knvr_config *config, int argc, char **argv)
                           : "cannot save");
         return 1;
     }
-    (void)printf("%s updated\n", camera.name);
     return 0;
 }
 
@@ -628,7 +627,17 @@ int main(int argc, char **argv)
     if (strcmp(command, "add") == 0) {
         status = command_add(config, argc - 2, argv + 2);
     } else if (strcmp(command, "set") == 0) {
-        status = command_set(config, argc - 2, argv + 2);
+        if (!knvr_config_begin_edit(config)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_config_error(config));
+            status = 1;
+        } else {
+            status = command_set(config, argc - 2, argv + 2);
+            if (!knvr_config_finish_edit(config, status == 0) && status == 0) {
+                (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_config_error(config));
+                status = 1;
+            }
+            if (status == 0) (void)printf("%s updated\n", argv[2]);
+        }
     } else if (strcmp(command, "mask-frame") == 0 && argc == 4) {
         knvr_camera camera;
         int width, height;
@@ -724,7 +733,8 @@ int main(int argc, char **argv)
     } else if (strcmp(command, "remove") == 0) {
         status = argc == 3 && knvr_config_remove(config, argv[2]) ? 0 : 1;
         if (status != 0) {
-            (void)fprintf(stderr, "kilix-nvr: no such camera\n");
+            (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_config_error(config) != NULL
+                              ? knvr_config_error(config) : "no such camera");
         }
     } else {
         status = usage(stderr);

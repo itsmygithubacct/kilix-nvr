@@ -232,6 +232,31 @@ for i in range(200):
             self.assertIn("event storage recovered", errors)
             self.assertGreater(db.execute("SELECT count(*) FROM event").fetchone()[0], 0)
 
+    def test_policy_edits_and_camera_removal_are_transactional(self):
+        policy = self.nvr / "state/cameras.db"
+        with sqlite3.connect(policy) as db:
+            db.execute("BEGIN IMMEDIATE")
+            writers = [subprocess.Popen([BINARY, "set", "cam1", setting], env=self.env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                       for setting in ("record=off", "audio=on")]
+            time.sleep(.2)
+            db.commit()
+            for writer in writers:
+                writer.communicate(timeout=6)
+            self.assertEqual([w.returncode for w in writers], [0, 0])
+            self.assertEqual(db.execute("SELECT record,audio FROM camera").fetchone(), (0, 1))
+            self.command("detector", "add", "cam1", "custom", "labels=person")
+            db.execute("CREATE TRIGGER refuse BEFORE DELETE ON detector "
+                       "BEGIN SELECT raise(ABORT,'fixture failure'); END")
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.command("remove", "cam1")
+            self.assertEqual(db.execute("SELECT count(*) FROM camera").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM detector").fetchone()[0], 1)
+            db.execute("DROP TRIGGER refuse")
+            self.command("remove", "cam1")
+            self.command("add", "cam1")
+            self.assertEqual(db.execute("SELECT count(*) FROM detector").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

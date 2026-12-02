@@ -130,6 +130,10 @@ void knvr_config_close(knvr_config *config);
 /* The last failure, as a short phrase for an error message, or NULL. */
 const char *knvr_config_error(const knvr_config *config);
 
+/* Serialize a read-modify-write edit. Finish with false to roll it back. */
+bool knvr_config_begin_edit(knvr_config *config);
+bool knvr_config_finish_edit(knvr_config *config, bool ok);
+
 /* -------------------------------- cameras ------------------------------- */
 
 /*
