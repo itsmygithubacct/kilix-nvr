@@ -33,6 +33,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <poll.h>
 #include <stdio.h>
@@ -733,6 +734,10 @@ static void replay_open(struct view *state, const knvr_event *event)
     options.height = DECODE_H;
     options.letterbox = true;
     options.realtime = !back->fast;
+    options.low_latency = false;
+    /* A local recording ends at EOF. Never apply camera reconnect policy. */
+    options.max_consecutive_failures = 1;
+    options.stable_ms = INT_MAX;
     options.seek_seconds = back->offset;
     if (knvr_paths_state_file(log_path, sizeof(log_path), "ffmpeg.log")) {
         options.log_path = log_path;
@@ -1466,7 +1471,15 @@ int knvr_view(
                     ready = false;
                 }
             }
-            if (ready || (deadline > 0 && time(NULL) + 2 >= deadline)) {
+            if (state.back.active) {
+                ready = state.back.seen > 0 || state.back.segment[0] == '\0';
+                if (!ready && (state.back.ended ||
+                        (deadline > 0 && time(NULL) + 1 >= deadline))) {
+                    status = 1;
+                    break;
+                }
+            }
+            if (ready || (!state.back.active && deadline > 0 && time(NULL) + 2 >= deadline)) {
                 compose(&canvas, &state);
                 status = write_ppm(options->render, &canvas) ? 0 : 1;
                 break;

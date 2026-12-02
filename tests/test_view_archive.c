@@ -31,6 +31,28 @@ static void check_replacement(knvr_store *store)
     feed_stop(&at);
 }
 
+static void check_file_end(knvr_store *store)
+{
+    view state = {.store = store};
+    knvr_event event = {.started = 1704110400, .camera = "cam1"};
+    struct utimbuf stamp = {event.started, event.started + 1};
+    const char *path = "segments/cam1/2024-01-01_12.00.00.mkv";
+    assert(system("ffmpeg -nostdin -loglevel error -f lavfi "
+                  "-i color=size=160x90:rate=5:duration=1 -c:v ffv1 -threads 1 "
+                  "-y segments/cam1/2024-01-01_12.00.00.mkv") == 0);
+    assert(utime(path, &stamp) == 0);
+    state.back.muted = true;
+    replay_open(&state, &event);
+    for (int i = 0; i < 100 && !state.back.ended; i++) {
+        replay_step(&state.back);
+        usleep(50000);
+    }
+    assert(state.back.seen == 5 && state.back.ended);
+    replay_stop(&state.back);
+    assert(unlink(path) == 0);
+}
+
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -63,7 +85,10 @@ int main(void)
     assert(strcmp(state.back.segment, "clip.mkv") == 0);
     replay_stop(&state.back);
     check_replacement(state.store);
+    check_file_end(state.store);
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
+    (void)unlink("state/ffmpeg.log");
+    assert(rmdir("state") == 0 && chdir("/") == 0 && rmdir(root) == 0);
     return 0;
 }
