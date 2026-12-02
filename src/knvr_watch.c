@@ -20,7 +20,7 @@
 
 #include "kilix_mask.h"
 #include "kilix_motion_detect.h"
-#include "kilix_rtsp.h"
+#include "../third_party/kilix-rtsp/src/krtsp_source_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +37,7 @@ struct knvr_watch {
     int scaled_width;
     int scaled_height;
     bool borrowed;
+    uint64_t last_sequence;
     knvr_watch_stats stats;
     char error[ERROR_MAX];
 };
@@ -267,6 +268,7 @@ bool knvr_watch_step(
     kmd_result result;
     const uint8_t *frame;
     int age_ms = 0;
+    uint64_t sequence = 0;
     size_t written;
 
     if (count != NULL) {
@@ -279,10 +281,15 @@ bool knvr_watch_step(
         krtsp_source_release(watch->source);
         watch->borrowed = false;
     }
-    frame = krtsp_source_borrow(watch->source, &age_ms);
+    frame = krtsp_source_borrow_latest(watch->source, &sequence, &age_ms);
     if (frame == NULL) {
         return false;   /* nothing yet; ordinary during startup */
     }
+    if (sequence == watch->last_sequence) {
+        krtsp_source_release(watch->source);
+        return false;
+    }
+    watch->last_sequence = sequence;
     watch->borrowed = true;
     watch->stats.frames++;
     watch->stats.last_age_ms = age_ms;

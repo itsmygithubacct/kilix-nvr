@@ -131,8 +131,8 @@ int knvr_watch_height(const knvr_watch *watch);
 /*
  * Take the newest frame and run motion over it.
  *
- * Returns false when no frame has arrived yet, which is ordinary during
- * startup rather than an error.  On success `rgba` points at the frame for
+ * Returns false until a new source sequence arrives, including during
+ * startup and between decoded frames.  On success `rgba` points at the frame for
  * the caller to draw or present - borrowed until the next call, never
  * freed by the caller - and `boxes` receives the motion regions in frame
  * coordinates.

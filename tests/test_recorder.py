@@ -120,6 +120,14 @@ for i in range(200):
                 run.terminate()
                 run.communicate(timeout=5)
 
+    def test_frozen_decoder_is_processed_and_published_once(self):
+        self.command("set", "cam1", "record=off")
+        script = self.ffmpeg.read_text().replace("range(200)", "range(1)")
+        self.ffmpeg.write_text(script + "\ntime.sleep(10)\n")
+        result = self.command("run", "--seconds", "2")
+        self.assertIn(" published", result.stdout)
+        self.assertIn("cam1: 1 frames, 0 with motion", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
