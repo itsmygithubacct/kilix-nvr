@@ -130,6 +130,7 @@ typedef struct replay {
      * seeks to somewhere you did not point at. */
     int strip_x;
     int strip_w;
+    int strip_y;
     knvr_detection marks[64];
     size_t mark_count;
     float day[720];          /* the day's motion, one bucket per column */
@@ -768,8 +769,11 @@ day:
         parts.tm_hour = 0;
         parts.tm_min = 0;
         parts.tm_sec = 0;
+        parts.tm_isdst = -1;
         back->day_from = (int64_t)mktime(&parts);
-        back->day_to = back->day_from + 86400;
+        parts.tm_mday++;
+        parts.tm_isdst = -1;
+        back->day_to = (int64_t)mktime(&parts);
     } else {
         back->day_from = event->started - 43200;
         back->day_to = back->day_from + 86400;
@@ -1162,6 +1166,7 @@ static void compose_replay(sr_canvas *canvas, view *state)
     }
     knvr_strip_draw(canvas, &strip, 8, 32 + picture_h + 8, stage_w, STRIP_H);
     /* 64 is the strip's own label gutter; the plot starts after it. */
+    back->strip_y = 32 + picture_h + 8;
     back->strip_x = 8 + 64;
     back->strip_w = stage_w - 64;
     strip.label = "sound";
@@ -1533,10 +1538,12 @@ int knvr_view(
                 /* Where it is, whatever it is over and whatever it is
                  * doing: the arrow has to follow the hand even when the
                  * hand is not on anything that responds. */
-                if (mouse->x != state.mouse_x || mouse->y != state.mouse_y ||
+                const int mouse_x = mouse->x - kittyts_origin_x(&session);
+                const int mouse_y = mouse->y - kittyts_origin_y(&session);
+                if (mouse_x != state.mouse_x || mouse_y != state.mouse_y ||
                     !state.mouse_seen) {
-                    state.mouse_x = mouse->x;
-                    state.mouse_y = mouse->y;
+                    state.mouse_x = mouse_x;
+                    state.mouse_y = mouse_y;
                     state.mouse_seen = true;
                     last_draw = 0;
                 }
@@ -1549,10 +1556,12 @@ int knvr_view(
                     (mouse->action == KITTYIN_MOUSE_PRESS ||
                      mouse->action == KITTYIN_MOUSE_MOVE) &&
                     mouse->button == 1 &&
-                    mouse->x >= state.back.strip_x &&
-                    mouse->x < state.back.strip_x + state.back.strip_w) {
+                    mouse_y >= state.back.strip_y &&
+                    mouse_y < state.back.strip_y + 2 * STRIP_H &&
+                    mouse_x >= state.back.strip_x &&
+                    mouse_x < state.back.strip_x + state.back.strip_w) {
                     const double across =
-                        (double)(mouse->x - state.back.strip_x) /
+                        (double)(mouse_x - state.back.strip_x) /
                         (double)state.back.strip_w;
 
                     replay_seek(&state, state.back.day_from +

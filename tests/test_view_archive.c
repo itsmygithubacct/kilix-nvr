@@ -138,6 +138,25 @@ static void check_opening_frame(void)
     sr_canvas_free(&frame);
 }
 
+static void check_civil_day(knvr_store *store)
+{
+    view state = {.store=store};
+    assert(setenv("TZ","America/Los_Angeles",1)==0);
+    tzset();
+    int months[]={2,10}, days[]={8,1}, hours[]={23,25};
+    for(int i=0;i<2;i++) {
+        struct tm noon={.tm_year=126,.tm_mon=months[i],.tm_mday=days[i],.tm_hour=12,.tm_isdst=-1};
+        knvr_event e={.camera="cam2",.started=mktime(&noon)};
+        replay_open(&state,&e);
+        time_t from=state.back.day_from;
+        struct tm local;
+        assert(localtime_r(&from,&local) && local.tm_mday==days[i] && local.tm_hour==0);
+        assert(state.back.day_to-from==hours[i]*3600);
+    }
+    assert(setenv("TZ","UTC",1)==0);
+    tzset();
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -175,6 +194,7 @@ int main(void)
     check_compact_strip();
     check_sidebar();
     check_opening_frame();
+    check_civil_day(state.store);
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");

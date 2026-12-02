@@ -210,3 +210,10 @@ while True:
             os.write(master,b" ")
             frames(master,.3)
             assert len(frames(master,1)) <= 2
+    elif mode=="picture":
+        with terminal([*args,"--replay"],env) as (master,slave,proc):
+            wait_for_frame(master)
+            assert starts.read_text().splitlines()==["replay"]
+            os.write(master,b"\x1b[<0;293;100M")
+            frames(master,.8)
+            assert starts.read_text().splitlines()==["replay"]
