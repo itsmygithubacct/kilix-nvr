@@ -224,3 +224,18 @@ while True:
         run("remove",cam)
         run(*args,"--replay","--render",str(root/"archived.ppm"),"--seconds","5")
         assert starts.read_text().splitlines()==["replay"]
+    elif mode=="soundlogs":
+        fake.write_text(fake.read_text().replace("if '-vn' in sys.argv:\n    sys.exit(1)",
+            "if '-vn' in sys.argv:\n    print('decoder-ready',file=sys.stderr,flush=True)\n    while True:\n        sys.stdout.buffer.write(bytes([0,64])*16000); sys.stdout.buffer.flush(); time.sleep(.05)"))
+        classifier=root/"classifier"
+        classifier.write_text("#!/usr/bin/env python3\nimport struct,sys\nprint('classifier-ready',file=sys.stderr,flush=True)\nwhile len(sys.stdin.buffer.read(32000))==32000:\n    sys.stdout.buffer.write(struct.pack('<120f',2,.99,0,0,0,0,*([0]*114)));sys.stdout.buffer.flush()\n")
+        classifier.chmod(0o700)
+        env["KILIX_SOUND_CLASSIFIER"]=str(classifier)
+        with terminal(args,env) as (master,slave,proc):
+            assert frames(master,2)
+            logs=root/"nvr/state"
+            assert 'decoder-ready' in (logs/'ffmpeg-audio.log').read_text()
+            assert 'classifier-ready' in (logs/'classify.log').read_text()
+            assert 'decoder-ready' not in (logs/'classify.log').read_text()
+        with sqlite3.connect(root/"nvr/state/events.db") as db:
+            assert db.execute("select max(audio) from pulse").fetchone()[0] >= .49

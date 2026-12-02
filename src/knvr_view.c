@@ -95,6 +95,7 @@ typedef struct feed {
     float sound_peak;
     float scores[KSD_CLASS_COUNT];
     bool online;
+    const char *sound_label;
     bool sound_failed;
     bool detector_failed;
 } feed;
@@ -287,16 +288,18 @@ static bool feed_start(feed *at, const char *name, bool listen)
         return false;
     }
     if (listen && at->attached == NULL) {
+        char classifier_log[KNVR_PATH_MAX];
         ksd_options_init(&sound_options);
+        sound_options.nonblocking = true;
         if (knvr_paths_state_file(log_path, sizeof(log_path),
                                   "ffmpeg-audio.log")) {
             sound_options.log_path = log_path;
         }
         /* Both subprocesses muzzled: this program owns the screen, and one
          * line from a model loader corrupts it. */
-        if (knvr_paths_state_file(log_path, sizeof(log_path),
+        if (knvr_paths_state_file(classifier_log, sizeof(classifier_log),
                                   "classify.log")) {
-            sound_options.classifier_log_path = log_path;
+            sound_options.classifier_log_path = classifier_log;
         }
         at->sound_failed = !ksd_open(&at->sound, url, &sound_options);
     }
@@ -407,6 +410,7 @@ static bool feed_step(feed *at, knvr_store *store)
             const float *scores = ksd_scores(at->sound);
             const float level = ksd_level(at->sound);
 
+            at->sound_label = count ? ksd_label(heard[0].class_id) : NULL;
             if (scores != NULL) {
                 (void)memcpy(at->scores, scores, sizeof(at->scores));
             }
@@ -414,6 +418,7 @@ static bool feed_step(feed *at, knvr_store *store)
                 at->sound_peak = level;
             }
         } else if (ksd_error(at->sound) != NULL) {
+            at->sound_label = NULL;
             at->sound_failed = strcmp(ksd_error(at->sound), "the audio ended") != 0;
             (void)memset(at->scores, 0, sizeof(at->scores));
             ksd_close(at->sound);
@@ -886,6 +891,10 @@ static void replay_step(replay *back)
 static void draw_labels(sr_canvas *canvas, const feed *at, int x, int y,
                         int width, int height)
 {
+    if (at->sound_label != NULL) {
+        sr_text(canvas, (float)(x + 8), (float)(y + 8), at->sound_label,
+                SOUND_COLOUR, 1.0f, 1);
+    }
     if (at->sound_failed || at->detector_failed) {
         sr_text(canvas, (float)(x + 8), (float)(y + 28),
                 at->sound_failed && at->detector_failed ? "sound and detector unavailable" :
