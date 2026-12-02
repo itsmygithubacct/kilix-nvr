@@ -12,6 +12,7 @@
 
 #include "kilix_mask.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -625,9 +626,11 @@ bool knvr_mask_paint_polygon(const char *path, uint8_t region,
         const float step = (float)kmask_cell(mask);
 
         for (int cy = 0; cy < grid_h; cy++) {
+            const float top = (float)cy * step;
+            const float y = (top + fminf(top + step, source_h)) / (2.0f * source_h);
             for (int cx = 0; cx < grid_w; cx++) {
-                const float x = ((float)cx + 0.5f) * step / source_w;
-                const float y = ((float)cy + 0.5f) * step / source_h;
+                const float left = (float)cx * step;
+                const float x = (left + fminf(left + step, source_w)) / (2.0f * source_w);
 
                 if (inside(xy, points, x, y)) {
                     kmask_set(mask, cx, cy, region);

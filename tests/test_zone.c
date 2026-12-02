@@ -330,6 +330,26 @@ static bool test_nonsense_is_refused(void)
     return true;
 }
 
+static bool test_partial_edge_cells(void)
+{
+    const float polygon[] = {0,0, 1,0, 1,1, 0,1};
+    knvr_zones *zones = NULL;
+    (void)remove(MAP);
+    CHECK(knvr_mask_paint_polygon(MAP, 1, polygon, 4, true, 17, 13, 4, NULL, NULL));
+    CHECK(knvr_zones_load(&zones, MAP, 17, 13));
+    for (int x = 0; x < 17; ++x) {
+        CHECK(knvr_zones_at_point(zones, x, 0) == 1);
+        CHECK(knvr_zones_at_point(zones, x, 12) == 1);
+    }
+    for (int y = 0; y < 13; ++y) {
+        CHECK(knvr_zones_at_point(zones, 0, y) == 1);
+        CHECK(knvr_zones_at_point(zones, 16, y) == 1);
+    }
+    knvr_zones_free(zones);
+    (void)remove(MAP);
+    return true;
+}
+
 static bool test_zone_capacity(void)
 {
     knvr_zones *zones = NULL;
@@ -359,6 +379,7 @@ int main(void)
         bool (*function)(void);
     } tests[] = {
         {"a point lands in its zone", test_a_point_lands_in_its_zone},
+        {"partial edge cells", test_partial_edge_cells},
         {"zone capacity", test_zone_capacity},
         {"geometry is reconciled", test_geometry_is_reconciled},
         {"the ground point decides", test_the_ground_point_decides},
