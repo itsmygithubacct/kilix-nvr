@@ -216,6 +216,22 @@ for i in range(200):
             self.assertGreaterEqual(len(samples), 3)
             self.assertEqual(samples[-1][0] - samples[0][0], len(samples) - 1)
 
+    def test_event_write_failure_is_visible_and_recovers(self):
+        self.command("events")
+        self.command("set", "cam1", "record=off")
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            db.execute("CREATE TRIGGER unavailable BEFORE INSERT ON event "
+                       "BEGIN SELECT raise(ABORT,'fixture write failure'); END")
+            with subprocess.Popen([BINARY, "run", "--no-publish", "--seconds", "4"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  env=self.env) as run:
+                time.sleep(1.5)
+                db.execute("DROP TRIGGER unavailable")
+                _, errors = run.communicate(timeout=8)
+            self.assertIn("fixture write failure", errors)
+            self.assertIn("event storage recovered", errors)
+            self.assertGreater(db.execute("SELECT count(*) FROM event").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

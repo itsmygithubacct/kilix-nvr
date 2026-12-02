@@ -138,6 +138,7 @@ typedef struct camera_run {
 
     int64_t event_id;
     int64_t event_started;
+    bool event_store_failed;
     /* Which tracks were alive at the last update, so the ones that are no
      * longer can be released from the zone table.  Its slots are finite,
      * and a recorder that never frees one runs for a week and then loses
@@ -930,6 +931,19 @@ static void apply_detections(camera_run *run, knvr_store *store,
     }
 }
 
+static bool event_write(camera_run *run, knvr_store *store, bool ok)
+{
+    if (!ok && !run->event_store_failed) {
+        const char *error = knvr_store_error(store);
+        (void)fprintf(stderr, "kilix-nvr: %s: event storage failed: %s\n",
+                      run->name, error != NULL ? error : "write failed");
+    } else if (ok && run->event_store_failed) {
+        (void)fprintf(stderr, "kilix-nvr: %s: event storage recovered\n", run->name);
+    }
+    run->event_store_failed = !ok;
+    return ok;
+}
+
 static void listen(camera_run *run, knvr_store *store, bool verbose)
 {
     ksd_event heard[KSD_CLASS_COUNT];
@@ -992,8 +1006,8 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
         /* A sound with nothing moving still deserves an event: a noise in
          * the dark is exactly what a motion gate cannot see. */
         if (run->event_id == 0 &&
-            knvr_store_event_open(store, run->name, KNVR_TRIGGER_SOUND, at,
-                                  &run->event_id)) {
+            event_write(run, store, knvr_store_event_open(store, run->name, KNVR_TRIGGER_SOUND, at,
+                                  &run->event_id))) {
             run->event_started = at;
             run->last_motion = (time_t)at;
             run->still_saved = false;
@@ -1167,8 +1181,8 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
     }
     if (count > 0u) {
         if (run->event_id == 0) {
-            if (knvr_store_event_open(store, run->name, KNVR_TRIGGER_MOTION,
-                                      now, &run->event_id)) {
+            if (event_write(run, store, knvr_store_event_open(store, run->name, KNVR_TRIGGER_MOTION,
+                                      now, &run->event_id))) {
                 run->event_started = now;
                 run->still_saved = false;
                 run->snapshot_score = 0.0;
@@ -1178,7 +1192,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
                 }
             }
         } else {
-            (void)knvr_store_event_touch(store, run->event_id);
+            (void)event_write(run, store, knvr_store_event_touch(store, run->event_id));
         }
         if (run->policy.record == KNVR_RECORD_STILLS) {
             save_still(store, run, run->event_id, &run->still_saved, frame);
@@ -1195,7 +1209,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
          * stale pictures, and a detection reported thirty seconds after
          * the car left is worse than no detection.
          */
-        if (offered != NULL && !*offered) {
+        if (run->event_id != 0 && offered != NULL && !*offered) {
             *offered = offer_detections(run, detector, job, frame, boxes, count);
         }
         if (options->render != NULL && !run->rendered) {
@@ -1233,7 +1247,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
         /* Quiet for long enough to call it over.  Closing on the next
          * still frame would split one person walking past into a dozen
          * events. */
-        (void)knvr_store_event_close(store, run->event_id, now);
+        if (!event_write(run, store, knvr_store_event_close(store, run->event_id, now))) return;
         if (options->verbose) {
             (void)printf("  %s: event %lld closed\n", run->name,
                          (long long)run->event_id);
@@ -1270,9 +1284,9 @@ static void finding_event(void *context, knvr_finding *finding)
             continue;
         }
         if (run->event_id == 0) {
-            if (!knvr_store_event_open(where->store, run->name,
+            if (!event_write(run, where->store, knvr_store_event_open(where->store, run->name,
                                        KNVR_TRIGGER_DETECTOR, finding->at,
-                                       &run->event_id)) {
+                                       &run->event_id))) {
                 return;
             }
             run->event_started = finding->at;
@@ -1283,7 +1297,7 @@ static void finding_event(void *context, knvr_finding *finding)
                              (long long)run->event_id, finding->detector);
             }
         } else {
-            (void)knvr_store_event_touch(where->store, run->event_id);
+            (void)event_write(run, where->store, knvr_store_event_touch(where->store, run->event_id));
         }
         run->last_motion = time(NULL);
         /* Linked by finding->event only: a copy in `detection` would be
@@ -1524,8 +1538,8 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         if (runs[i].watch == NULL) continue;
         if (runs[i].event_id != 0) {
             const int64_t ended = (int64_t)time(NULL);
-            (void)knvr_store_event_close(store, runs[i].event_id, ended);
-            enqueue_clip(&runs[i], ended);
+            if (event_write(&runs[i], store, knvr_store_event_close(store, runs[i].event_id, ended)))
+                enqueue_clip(&runs[i], ended);
         }
         knvr_watch_get_stats(runs[i].watch, &stats);
         (void)printf("%s: %llu frames, %llu with motion, %lld object%s%s",
