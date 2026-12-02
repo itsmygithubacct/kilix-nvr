@@ -19,6 +19,8 @@
 #include "knvr_custom.h"
 #include "knvr_detect.h"
 #include "knvr_paths.h"
+#include "knvr_relay.h"
+#include <errno.h>
 #include "knvr_store.h"
 #include "knvr_track.h"
 #include "knvr_watch.h"
@@ -40,6 +42,7 @@
 #include <unistd.h>
 
 #define QUIET_SECONDS 5
+#define BIRDSEYE_ACTIVE_SECONDS 10
 /* A dropped audio stream is retried after this long, doubling to the
  * maximum: short enough that an infrared switch costs seconds of sound,
  * long enough that a camera with none costs nothing to keep asking. */
@@ -176,6 +179,10 @@ typedef struct camera_run {
     char mask_path[KNVR_PATH_MAX];
     char zones_path[KNVR_PATH_MAX];
     char log_path[KNVR_PATH_MAX];
+    knvr_relay *relay;
+    int64_t bird_active_until;
+    int64_t bird_next_frame;
+    char sound_input[KNVR_PATH_MAX];
     char sound_log[KNVR_PATH_MAX];
     char classify_log[KNVR_PATH_MAX];
 } camera_run;
@@ -201,41 +208,9 @@ bool knvr_run_ring_name(const char *camera, char *out, size_t size)
 
 /* --------------------------- starting a camera --------------------------- */
 
-static bool resolve_url(const char *name, bool prefer_sub, char *out,
-                        size_t size)
+static bool is_rtsp(const char *url)
 {
-    krtsp_config *config = NULL;
-    char directory[1024];
-    char path[1088];
-    char error[256];
-    bool found = false;
-
-    if (!krtsp_paths_dir("config", directory, sizeof(directory))) {
-        return false;
-    }
-    if (snprintf(path, sizeof(path), "%s/cameras.conf", directory) < 0) {
-        return false;
-    }
-    if (!krtsp_config_load(&config, path, error, sizeof(error))) {
-        return false;
-    }
-    for (size_t i = 0u; i < krtsp_config_camera_count(config); i++) {
-        const krtsp_camera *camera = krtsp_config_camera_at(config, i);
-        const char *url;
-
-        if (camera == NULL || strcmp(camera->name, name) != 0) {
-            continue;
-        }
-        url = prefer_sub && camera->url_sub[0] != '\0' ? camera->url_sub
-                                                       : camera->url_main;
-        if (url[0] != '\0' && strlen(url) < size) {
-            (void)snprintf(out, size, "%s", url);
-            found = true;
-        }
-        break;
-    }
-    krtsp_config_free(config);
-    return found;
+    return strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0;
 }
 
 /*
@@ -248,7 +223,7 @@ static bool resolve_url(const char *name, bool prefer_sub, char *out,
 static bool start_listener(camera_run *run)
 {
     ksd_options sound_options;
-    char sound_url[KRTSP_URL_MAX];
+    const char *source = run->record_url;
 
     if (run->sound != NULL) {
         return true;
@@ -266,10 +241,19 @@ static bool start_listener(camera_run *run)
     }
     /* The main stream, which is where the audio is: substreams frequently
      * carry none at all. */
-    if (!resolve_url(run->name, false, sound_url, sizeof(sound_url))) {
-        return false;
+    if (is_rtsp(source) && krtsp_url_has_userinfo(source)) {
+        krtsp_args_request request;
+        char leaf[KNVR_NAME_MAX + 24];
+        snprintf(leaf, sizeof(leaf), "%s-audio.ffconcat", run->name);
+        krtsp_args_request_init(&request);
+        request.url = source;
+        request.legacy_timeout_flag = krtsp_ffmpeg_needs_legacy_timeout("ffmpeg");
+        if (!knvr_paths_state_file(run->sound_input, sizeof(run->sound_input), leaf) ||
+            !krtsp_write_input_file(&request, run->sound_input)) return false;
+        source = run->sound_input;
+        sound_options.rtsp_manifest = true;
     }
-    return ksd_open(&run->sound, sound_url, &sound_options);
+    return ksd_open(&run->sound, source, &sound_options);
 }
 
 /*
@@ -328,7 +312,6 @@ static void camera_release(camera_run *run)
 
 static void camera_stop(camera_run *run)
 {
-    camera_release(run);
     knvr_watch_stop(run->watch);
     free(run->offered);
     ksd_close(run->sound);
@@ -337,27 +320,14 @@ static void camera_stop(camera_run *run)
     /* The producer owns the object, so it unlinks it: a ring left behind
      * by a dead recorder is a viewer attaching to frames that stopped. */
     krtsp_frame_free(run->ring);
+    if (run->sound_input[0]) unlink(run->sound_input);
+    camera_release(run);
     (void)memset(run, 0, sizeof(*run));
 }
 
-static bool camera_start(camera_run *run, const knvr_camera *policy,
-                         const knvr_run_options *options)
+static bool camera_start(camera_run *run, const knvr_run_options *options)
 {
-    (void)memset(run, 0, sizeof(*run));
-    run->lock_fd = -1;
-    run->policy = *policy;
-    (void)snprintf(run->name, sizeof(run->name), "%.*s",
-                   (int)sizeof(run->name) - 1, policy->name);
-
-    if (!camera_claim(run)) {
-        return false;
-    }
-    if (!resolve_url(run->name, true, run->url, sizeof(run->url))) {
-        (void)fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n",
-                      run->name);
-        camera_release(run);
-        return false;
-    }
+    const knvr_camera *policy = &run->policy;
     knvr_watch_options_init(&run->options);
     /* A camera told not to watch is decoded and recorded and not
      * differenced, which is what makes `motion=off` cost something less
@@ -380,10 +350,7 @@ static bool camera_start(camera_run *run, const knvr_camera *policy,
 
         /* The main stream for the archive, the substream for motion:
          * full-quality footage without decoding it. */
-        if (resolve_url(run->name, false, run->record_url,
-                        sizeof(run->record_url))) {
-            run->options.record_url = run->record_url;
-        }
+        run->options.record_url = run->record_url;
         if (knvr_paths_subdir(segments, sizeof(segments), "segments") &&
             snprintf(run->record_dir, sizeof(run->record_dir), "%s/%s",
                      segments, run->name) > 0) {
@@ -847,6 +814,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
                          (long long)record.track);
         }
     }
+    if (counted_count > 0u) run->bird_active_until = at + BIRDSEYE_ACTIVE_SECONDS;
     if (counted_count > 0u && run->policy.record != KNVR_RECORD_OFF) {
         save_still(store, run, run->offered);
         save_snapshot(store, run, counted, counted_count, at);
@@ -1089,6 +1057,15 @@ static void camera_step(camera_run *run, kod_detector *detector,
         }
         count = kept;
     }
+    if (count > 0u) run->bird_active_until = now + BIRDSEYE_ACTIVE_SECONDS;
+    if (run->relay && run->relay->birdseye && now < run->bird_active_until) {
+        int64_t ms = monotonic_ms();
+        if (ms >= run->bird_next_frame) {
+            knvr_relay_frame(run->relay, run->name, frame,
+                             knvr_watch_width(run->watch), knvr_watch_height(run->watch));
+            run->bird_next_frame = ms + 200;
+        }
+    }
     if (custom != NULL) {
         /* After the zone filters, so a custom motion detector is spared
          * the same ignored movement the main one is. */
@@ -1226,6 +1203,7 @@ static void finding_event(void *context, knvr_finding *finding)
             (void)knvr_store_event_touch(where->store, run->event_id);
         }
         run->last_motion = time(NULL);
+        run->bird_active_until = finding->at + BIRDSEYE_ACTIVE_SECONDS;
         /* Linked by finding->event only: a copy in `detection` would be
          * drawn twice on the wall and counted as an ordinary object. */
         finding->event = run->event_id;
@@ -1234,6 +1212,55 @@ static void finding_event(void *context, knvr_finding *finding)
 }
 
 /* --------------------------------- running -------------------------------- */
+
+static bool shares_rtsp_input(const camera_run *run, const char *url)
+{
+    return is_rtsp(url) &&
+           (strcmp(url, run->url) == 0 || strcmp(url, run->record_url) == 0);
+}
+
+/* Build the relay from the selected, claimed cameras before starting ffmpeg.
+ * Local files can still feed the recorder and Birdseye directly. */
+static bool prepare_relay(knvr_relay *relay, camera_run *runs, size_t count)
+{
+    char home[KNVR_PATH_MAX], settings[KNVR_PATH_MAX + 16];
+    struct stat st;
+    if (!knvr_paths_home(home, sizeof(home))) return false;
+    snprintf(settings, sizeof(settings), "%s/relay.json", home);
+    bool public = lstat(settings, &st) == 0;
+    if (!public && errno != ENOENT) return false;
+    bool needed = public;
+    for (size_t i = 0; i < count && !needed; i++) {
+        const camera_run *r = &runs[i];
+        needed = r->policy.sound_events && is_rtsp(r->record_url);
+        for (size_t j = 0; j < i && !needed; j++) {
+            const camera_run *other = &runs[j];
+            needed = shares_rtsp_input(other, r->url) ||
+                     shares_rtsp_input(other, r->record_url);
+        }
+    }
+    if (!needed) return true;
+    if (!knvr_relay_open(relay, public ? settings : "-")) return false;
+    for (size_t i = 0; i < count; i++) {
+        camera_run *r = &runs[i];
+        char sub[KNVR_NAME_MAX + 5];
+        snprintf(sub, sizeof(sub), "%s/sub", r->name);
+        if (is_rtsp(r->record_url) && !knvr_relay_path(relay, r->name, r->record_url))
+            return false;
+        if (is_rtsp(r->url) && !knvr_relay_path(relay, sub, r->url)) return false;
+    }
+    if (!knvr_relay_ready(relay)) return false;
+    for (size_t i = 0; i < count; i++) {
+        camera_run *r = &runs[i];
+        bool same = strcmp(r->url, r->record_url) == 0;
+        if (is_rtsp(r->url))
+            snprintf(r->url, sizeof(r->url), "%s/%s%s", relay->base, r->name,
+                     same ? "" : "/sub");
+        if (is_rtsp(r->record_url))
+            snprintf(r->record_url, sizeof(r->record_url), "%s/%s", relay->base, r->name);
+    }
+    return true;
+}
 
 int knvr_run(knvr_config *config, const knvr_run_options *options)
 {
@@ -1247,6 +1274,11 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
      * offer starts looking. */
     camera_run *waiting = NULL;
     size_t turn = 0u;
+    knvr_relay relay = {.fd = -1};
+    krtsp_config *sources = NULL;
+    char error[256];
+    int result = 0;
+    size_t prepared = 0;
     size_t configured = 0u;
     size_t count = 0u;
     time_t deadline;
@@ -1279,6 +1311,12 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         return 1;
     }
 
+    if (!krtsp_config_load(&sources, NULL, error, sizeof(error))) {
+        fprintf(stderr, "kilix-nvr: cannot read cameras.conf: %s\n", error);
+        free(runs);
+        knvr_store_close(store);
+        return 1;
+    }
     for (size_t i = 0u; i < configured && i < KNVR_CAMERA_MAX; i++) {
         bool wanted = options->cameras == NULL;
 
@@ -1288,12 +1326,35 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         if (!wanted) {
             continue;
         }
+        const krtsp_camera *source = krtsp_config_find(sources, cameras[i].name);
+        camera_run *r = &runs[prepared];
+        if (!source) {
+            fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n", cameras[i].name);
+            continue;
+        }
+        r->lock_fd = -1;
+        r->policy = cameras[i];
+        strcpy(r->name, cameras[i].name);
+        if (!camera_claim(r)) continue;
+        strcpy(r->url, krtsp_camera_url(source, KRTSP_TIER_SUB));
+        strcpy(r->record_url, krtsp_camera_url(source, KRTSP_TIER_MAIN));
+        r->relay = &relay;
+        prepared++;
+    }
+    krtsp_config_free(sources);
+    if (prepared && !prepare_relay(&relay, runs, prepared)) {
+        fprintf(stderr, "kilix-nvr: cannot start the stream relay\n");
+        for (size_t i = 0; i < prepared; i++) camera_release(&runs[i]);
+        prepared = 0;
+    }
+    for (size_t i = 0; i < prepared; i++) {
+        if (count != i) runs[count] = runs[i];
         /* Anything this camera left open belongs to a previous run: an
          * event with no end time never appears in a query bounded by when
          * it finished, so a crash must not leave one behind. */
-        (void)knvr_store_close_stale(store, cameras[i].name,
+        (void)knvr_store_close_stale(store, runs[count].name,
                                      (int64_t)time(NULL));
-        if (camera_start(&runs[count], &cameras[i], options)) {
+        if (camera_start(&runs[count], options)) {
             (void)printf("%s at %dx%d%s%s%s%s\n", runs[count].name,
                          knvr_watch_width(runs[count].watch),
                          knvr_watch_height(runs[count].watch),
@@ -1309,6 +1370,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     }
     if (count == 0u) {
         (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
+        knvr_relay_close(&relay);
         free(runs);
         knvr_store_close(store);
         return 1;
@@ -1378,6 +1440,11 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         struct timespec pause = {0, 20 * 1000 * 1000};
         bool offered = detector == NULL || kod_busy(detector);
 
+        if (!knvr_relay_alive(&relay)) {
+            fprintf(stderr, "kilix-nvr: stream relay exited\n");
+            result = 1;
+            break;
+        }
         if (deadline > 0 && time(NULL) >= deadline) {
             break;
         }
@@ -1470,7 +1537,8 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     }
     kod_close(detector);
     knvr_custom_close(custom);
+    knvr_relay_close(&relay);
     free(runs);
     knvr_store_close(store);
-    return 0;
+    return result;
 }

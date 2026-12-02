@@ -72,6 +72,7 @@ OBJECTS := \
 	$(BUILD_DIR)/knvr_command.o \
 	$(BUILD_DIR)/knvr_config.o \
 	$(BUILD_DIR)/knvr_custom.o \
+	$(BUILD_DIR)/knvr_relay.o \
 	$(BUILD_DIR)/knvr_review.o \
 	$(BUILD_DIR)/knvr_run.o \
 	$(BUILD_DIR)/knvr_service.o \
@@ -94,11 +95,11 @@ TESTS := $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
 	$(BUILD_DIR)/test-zone
 
 .DEFAULT_GOAL := all
-.PHONY: all test test-install sanitize install clean
+.PHONY: all test test-relay test-install sanitize install clean
 
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
-	training.py train_ui.py timelapse.py screensaver.py
+	relay.py training.py train_ui.py timelapse.py screensaver.py
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so
 TRAIN_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(TRAIN_TOOLS))
@@ -149,6 +150,9 @@ $(BUILD_DIR)/test-%: tests/test_%.c $(STATIC_LIB) $(VENDOR_OBJECTS) | $(BUILD_DI
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $< \
 		$(STATIC_LIB) $(VENDOR_OBJECTS) $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
+test-relay: $(COMMAND) $(DISPLAY_OUTPUT)
+	python3 tests/test_relay.py "$(COMMAND)"
+
 # The command's own --selftest runs here too: it is the only check available
 # on a machine that has the program installed but not this source tree.
 test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer
@@ -160,6 +164,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	$(COMMAND) --selftest; \
 	printf '\n== command-line boundaries ==\n'; \
 	tests/test_cli.sh "$(COMMAND)"; \
+	if command -v mediamtx >/dev/null; then $(MAKE) --no-print-directory test-relay; fi; \
 	python3 tests/test_check.py "$(COMMAND)"; \
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
