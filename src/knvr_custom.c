@@ -346,6 +346,31 @@ static void spawn_detached(const char *const *argv,
     (void)waitpid(child, NULL, 0);
 }
 
+/* text as the inside of a JSON string, cut short rather than overrun. */
+static void json_escape(const char *text, char *out, size_t size)
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t at = 0u;
+
+    for (const unsigned char *c = (const unsigned char *)text;
+         *c != '\0' && at + 7u < size; c++) {
+        if (*c == '"' || *c == '\\') {
+            out[at++] = '\\';
+            out[at++] = (char)*c;
+        } else if (*c < 0x20u) {
+            out[at++] = '\\';
+            out[at++] = 'u';
+            out[at++] = '0';
+            out[at++] = '0';
+            out[at++] = hex[*c >> 4];
+            out[at++] = hex[*c & 15];
+        } else {
+            out[at++] = (char)*c;
+        }
+    }
+    out[at] = '\0';
+}
+
 static void url_encode(const char *text, char *out, size_t size)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -401,22 +426,24 @@ void knvr_custom_announce(const knvr_finding *finding)
     }
     if (frigate != NULL && frigate[0] != '\0') {
         char label[KNVR_STORE_LABEL_MAX * 3];
-        char detector[KNVR_STORE_LABEL_MAX * 3];
+        char detector[KNVR_STORE_LABEL_MAX * 6];
+        char camera[KNVR_STORE_NAME_MAX * 3];
         char url[1024];
-        char body[256];
+        char body[512];
         const size_t base = strlen(frigate);
         const char *argv[] = {"curl", "-fsS", "-m", "5", "-X", "POST",
                               "-H", "Content-Type: application/json",
                               "--data", body, url, NULL};
 
         url_encode(finding->label, label, sizeof(label));
-        url_encode(finding->detector, detector, sizeof(detector));
+        url_encode(finding->camera, camera, sizeof(camera));
+        json_escape(finding->detector, detector, sizeof(detector));
         /* Frigate's manual event API; the sub label says which detector,
          * and the recording is kept as it would be for its own events. */
         if (snprintf(url, sizeof(url), "%.*s/api/events/%s/%s/create",
                      (int)(base > 0u && frigate[base - 1u] == '/' ? base - 1u
                                                                   : base),
-                     frigate, finding->camera, label) < (int)sizeof(url) &&
+                     frigate, camera, label) < (int)sizeof(url) &&
             snprintf(body, sizeof(body),
                      "{\"sub_label\":\"%s\",\"score\":%s,"
                      "\"duration\":30,\"include_recording\":true}",
@@ -823,12 +850,13 @@ static bool read_frame(int fd, uint8_t *frame, size_t size, bool *ended)
     return true;
 }
 
-/* One segment through one detector.  True when it reached the end. */
-/* One segment through one detector.  True when it reached the end. */
+/* One segment through one detector.  True when it reached the end.
+ * On false, *could_not_start says the segment was never tried (no
+ * memory, no process, or no ffmpeg), so it must not be marked swept. */
 static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
                           kod_detector *detector, const char *path,
                           int64_t start, knvr_sweep_stats *stats,
-                          bool *detector_failed)
+                          bool *detector_failed, bool *could_not_start)
 {
     const sweep_geometry geometry = probe_geometry(path);
     const size_t size = (size_t)geometry.width * (size_t)geometry.height * 4u;
@@ -843,12 +871,15 @@ static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
     pid_t child;
 
     *detector_failed = false;
+    *could_not_start = false;
     if (frame == NULL) {
+        *could_not_start = true;
         return false;
     }
     child = spawn_decoder(path, policy->interval, &geometry, &fd);
     if (child < 0) {
         free(frame);
+        *could_not_start = true;
         return false;
     }
     for (int64_t index = 0; read_frame(fd, frame, size, &ended); index++) {
@@ -873,6 +904,9 @@ static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
     (void)close(fd);
     (void)waitpid(child, &status, 0);
     free(frame);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        *could_not_start = true; /* the child could not exec ffmpeg */
+    }
     return clean && ended && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
@@ -939,6 +973,7 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
             struct stat info;
             bool done = false;
             bool failed = false;
+            bool not_started = false;
 
             if (budget_seconds > 0 && time(NULL) - began >= budget_seconds) {
                 out_of_time = true;
@@ -974,7 +1009,7 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
             }
             if (sweep_segment(store, policy, detector, path,
                               segment_start(names[s], &info), stats,
-                              &failed)) {
+                              &failed, &not_started)) {
                 (void)knvr_store_mark_swept(store, policy->camera,
                                             policy->name, names[s]);
                 stats->segments++;
@@ -990,6 +1025,12 @@ bool knvr_sweep(const knvr_config *config, knvr_store *store,
                                   kod_error(detector) != NULL
                                       ? kod_error(detector)
                                       : "it failed");
+                    break;
+                }
+                if (not_started) {
+                    /* Nothing was read; the next run tries it again. */
+                    (void)fprintf(stderr, "kilix-nvr: could not start "
+                                          "decoding %s\n", names[s]);
                     break;
                 }
                 /* A segment ffmpeg cannot read now will not read later;

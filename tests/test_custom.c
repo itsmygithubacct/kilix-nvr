@@ -497,6 +497,26 @@ static bool test_sweep_segments(void)
     CHECK(knvr_detector_set(&detector, "interval=2", NULL));
     CHECK(knvr_config_detector_add(config, &detector));
 
+    /* A decoder that cannot start leaves the segment for the next run. */
+    {
+        char shim[1024];
+        char path[4096];
+        const char *was = getenv("PATH");
+        char saved[3000];
+
+        (void)snprintf(saved, sizeof(saved), "%s", was != NULL ? was : "");
+        (void)snprintf(shim, sizeof(shim), "%s/build/test-custom-noffmpeg", home);
+        (void)snprintf(make, sizeof(make),
+                       "mkdir -p '%s' && printf '#!/bin/sh\\nexit 127\\n' > "
+                       "'%s/ffmpeg' && chmod +x '%s/ffmpeg'", shim, shim, shim);
+        CHECK(system(make) == 0);
+        (void)snprintf(path, sizeof(path), "%s:%s", shim, saved);
+        CHECK(setenv("PATH", path, 1) == 0);
+        (void)knvr_sweep(config, store, NULL, 0, false, &stats);
+        CHECK(setenv("PATH", saved, 1) == 0);
+        CHECK(stats.segments == 0u);
+    }
+
     CHECK(knvr_sweep(config, store, NULL, 0, false, &stats));
     CHECK(stats.segments == 1u);
     CHECK(stats.frames >= 2u);
