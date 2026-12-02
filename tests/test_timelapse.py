@@ -104,6 +104,22 @@ class RealVideo(unittest.TestCase):
 
 @unittest.skipUnless(COMMAND, "needs the built command")
 class Command(unittest.TestCase):
+    def test_empty_home_matches_recorder_and_archive(self):
+        from unittest.mock import patch
+        import importlib
+
+        binary = Path(COMMAND).resolve()
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(os.environ, HOME=root, KILIX_NVR_HOME="")
+            expected = Path(root) / ".local/gpu_terminal/kilix-nvr"
+            subprocess.run([binary, "events"], env=env, cwd=root, check=True)
+            self.assertTrue((expected / "state/cameras.db").is_file())
+            with patch.dict(os.environ, env):
+                import archive
+                self.assertEqual(importlib.reload(archive).ROOT, expected)
+                self.assertEqual(timelapse.home(), expected)
+            importlib.reload(archive)
+
     def test_the_command_reaches_the_timelapse_module(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "KILIX_NVR_HOME": tmp}

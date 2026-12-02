@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 ROOT = Path(
-    os.environ.get("KILIX_NVR_HOME", "~/.local/gpu_terminal/kilix-nvr")
+    os.environ.get("KILIX_NVR_HOME") or "~/.local/gpu_terminal/kilix-nvr"
 ).expanduser()
 
 
