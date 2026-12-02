@@ -635,6 +635,12 @@ int main(int argc, char **argv)
         (void)usage(stdout);
         return 0;
     }
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            (void)usage(stdout);
+            return 0;
+        }
+    }
     if (strcmp(command, "--selftest") == 0) {
         return selftest();
     }

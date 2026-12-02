@@ -120,3 +120,18 @@ if "$command_path" label nobody plates plate 4,2,10,8 --frame 32x18 < "$scratch/
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
 "$command_path" remove porch
 test -z "$("$command_path" detector list --tsv)"
+
+(
+    export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/units"
+    export KILIX_NVR_HOME="$scratch/help-state"
+    mkdir -p "$HOME" "$scratch/bin"
+    printf '%s\n' '#!/bin/sh' 'touch "$HOME/service-called"' > "$scratch/bin/systemctl"
+    chmod +x "$scratch/bin/systemctl"
+    export PATH="$scratch/bin:$PATH"
+    for action in install remove; do
+        "$command_path" service "$action" --help > "$scratch/help"
+        grep -q 'service' "$scratch/help"
+        test ! -e "$HOME/service-called"
+        test ! -e "$KILIX_NVR_HOME"
+    done
+)
