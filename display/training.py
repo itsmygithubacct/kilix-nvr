@@ -156,8 +156,26 @@ def file_sha256(path):
 
 
 def png_size(data):
-    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
         raise Problem("Frames must be PNG images.")
+    try:
+        from PIL import Image
+    except ImportError:
+        # PNG import also works on headless recorders without Pillow.
+        decoded = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-xerror",
+                                  "-f", "image2pipe", "-c:v", "png", "-i", "pipe:0",
+                                  "-frames:v", "1", "-f", "null", "-"],
+                                 input=data, capture_output=True, timeout=30)
+        if decoded.returncode or decoded.stderr:
+            raise Problem("The PNG frame could not be decoded.")
+    else:
+        try:
+            with Image.open(io.BytesIO(data)) as frame:
+                frame.verify()
+            with Image.open(io.BytesIO(data)) as frame:
+                frame.load()
+        except (OSError, SyntaxError, ValueError, struct.error, Image.DecompressionBombError) as exc:
+            raise Problem("The PNG frame could not be decoded.") from exc
     return struct.unpack(">II", data[16:24])
 
 
@@ -377,8 +395,9 @@ class Project:
             x, w = x + w, -w
         if h < 0:
             y, h = y + h, -h
+        right, bottom = min(x + w, image["width"]), min(y + h, image["height"])
         x, y = max(0.0, x), max(0.0, y)
-        w, h = min(w, image["width"] - x), min(h, image["height"] - y)
+        w, h = right - x, bottom - y
         if w < 2 or h < 2:
             raise Problem("A box must be at least 2 pixels each way inside the frame.")
         return x, y, w, h

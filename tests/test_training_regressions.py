@@ -450,5 +450,26 @@ class Regression(unittest.TestCase):
         self.assertEqual(len(p.images()), 1)
         self.assertEqual(len(q.images()), 0)
 
+    def test_decode_before_import_and_clip_corners(self):
+        p = self.project()
+        path = self.base / "partial.png"
+        path.write_bytes(picture()[:24])
+        with self.assertRaises(training.Problem):
+            p.import_files([path])
+        self.assertFalse(p.images())
+        i, _ = p.add_frame(picture())
+        p.add_box(i, "dog", (-5, -3, 12, 9))
+        self.assertEqual(p.boxes(i)[0]["box"], [0, 0, 7, 6])
+        with self.assertRaises(training.Problem):
+            p.add_box(i, "dog", (-10, 0, 8, 8))
+        p.image_path(i).write_bytes(path.read_bytes())
+        app = train_ui.App.__new__(train_ui.App)
+        app.project, app.image_id = p, i
+        app.canvas, app.frame_info = Mock(), {}
+        app.canvas.winfo_width.return_value = app.canvas.winfo_height.return_value = 64
+        app.show()
+        self.assertIn("Remove frame", app.frame_info["text"])
+        self.assertEqual(app.image_id, i)
+
 if __name__ == "__main__":
     unittest.main()

@@ -513,10 +513,18 @@ class App:
             return
         from PIL import Image, ImageTk
         width, height = max(50, canvas.winfo_width()), max(50, canvas.winfo_height())
-        self.scale = min(width / image["width"], height / image["height"])
-        picture = Image.open(self.project.root / "images" / image["file"])
-        picture = picture.resize((max(1, int(image["width"] * self.scale)),
-                                  max(1, int(image["height"] * self.scale))))
+        try:
+            with Image.open(self.project.root / "images" / image["file"]) as source:
+                if source.size != (image["width"], image["height"]):
+                    raise ValueError("frame dimensions changed")
+                self.scale = min(width / source.width, height / source.height)
+                picture = source.resize((max(1, int(source.width * self.scale)),
+                                         max(1, int(source.height * self.scale))))
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            self.photo = self.selected = self.drag = None
+            self.scale = 0
+            self.frame_info["text"] = "Unreadable project image. Use Remove frame and import it again."
+            return
         self.photo = ImageTk.PhotoImage(picture)
         canvas.create_image(0, 0, anchor="nw", image=self.photo)
         names = self.project.classes()
@@ -554,7 +562,7 @@ class App:
         return min(found)[1:] if found else (None, None)
 
     def press(self, event):
-        if not self.project or self.image_id is None:
+        if not self.project or self.image_id is None or not self.scale:
             return
         x, y = event.x / self.scale, event.y / self.scale
         target, box = self.hit(x, y)
