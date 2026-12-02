@@ -232,6 +232,28 @@ static bool test_a_dry_run_removes_nothing(void)
     return true;
 }
 
+static bool test_segment_names(void)
+{
+    char path[KNVR_PATH_MAX];
+    const char *dir = "build/test-clip-home/segments/cam1/2020-01-01_00.00.30.mkv";
+    knvr_event event = {.camera = "cam1", .ended = 1577836802};
+    CHECK(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    CHECK(segment("cam1", "2020-01-01_00.00.00.mkv", NOW));
+    /* The coverage lookup verifies packet times in its chosen candidate. */
+    CHECK(system("ffmpeg -nostdin -loglevel error -y -f lavfi "
+                 "-i color=size=16x16:rate=1:duration=30 -c:v ffv1 "
+                 "build/test-clip-home/segments/cam1/2020-01-01_00.00.00.mkv") == 0);
+    CHECK(segment("cam1", "2020-01-01_00.00.15.notes", NOW));
+    (void)rmdir(dir);
+    CHECK(mkdir(dir, 0700) == 0);
+    CHECK(knvr_clip_segment_covering("cam1", event.ended + 20, path, sizeof(path)));
+    CHECK(strcmp(strrchr(path, '/'), "/2020-01-01_00.00.00.mkv") == 0);
+    CHECK(!knvr_clip_ready(&event, event.ended + 20, 90));
+    CHECK(rmdir(dir) == 0);
+    return true;
+}
+
 static bool test_rejections(void)
 {
     CHECK(!knvr_clip_prune_segments(NULL, NOW, false, NULL));
@@ -277,6 +299,7 @@ int main(void)
          test_clips_with_video_days_keeps_the_full_video},
         {"what is left alone", test_what_is_left_alone},
         {"a dry run removes nothing", test_a_dry_run_removes_nothing},
+        {"segment candidates", test_segment_names},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

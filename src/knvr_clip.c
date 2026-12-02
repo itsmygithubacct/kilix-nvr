@@ -55,7 +55,7 @@ bool knvr_clip_segment_started(const char *name, time_t *out)
 
     (void)memset(&parts, 0, sizeof(parts));
     rest = strptime(name, "%Y-%m-%d_%H.%M.%S", &parts);
-    if (rest == NULL) {
+    if (rest == NULL || strcmp(rest, ".mkv") != 0) {
         return false;
     }
     /* Written in local time by strftime, so read back the same way. */
@@ -202,7 +202,10 @@ bool knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
         }
         /* A segment that began after the event ended means the one
          * holding it has been closed. */
-        rotated = (int64_t)started > ended;
+        struct stat info;
+        rotated = (int64_t)started > ended &&
+                  fstatat(dirfd(handle), entry->d_name, &info, 0) == 0 &&
+                  S_ISREG(info.st_mode);
     }
     (void)closedir(handle);
     return rotated;
