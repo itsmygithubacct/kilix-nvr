@@ -71,3 +71,7 @@ the camera wall of that machine, in degrees clockwise:
 Values are 90, 180 or 270; anything else is ignored. The wall's right-click
 **Rotate** options write this file. Recording and detection are unaffected:
 only the view turns.
+
+## Archive backup and restore
+
+Take a consistent filesystem snapshot of the full recorder root, or quiesce writers while copying the media and databases. Back up every database under `state/` using SQLite’s online backup API (Python `sqlite3.Connection.backup`) or the sqlite3 shell’s `.backup` command. A plain copy of an open database can omit committed WAL records. Preserve directory layout and private permissions. Restore the database backups and media together under the original absolute recorder path before starting it, since media rows can contain absolute paths. Keep a separate private backup of the stream definitions.

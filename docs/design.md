@@ -71,7 +71,4 @@ with detection off and nobody watching **never decodes at all**, costing only
 I/O. And pre-roll stops being a feature and becomes a query: the seconds before
 a trigger are already on disk, so an event simply names an earlier start time.
 
-**The filesystem is authoritative.** Events are named by camera and timestamp on
-disk, and SQLite is an index over them, rebuildable by walking the tree. A
-recorder whose database and storage can disagree needs a reconciliation job that
-stays expensive forever.
+The media tree contains footage. The database holds event IDs, boxes, tracks and verdicts. Back up both as described in [configuration.md](configuration.md).

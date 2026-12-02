@@ -134,7 +134,7 @@ sound detection are supervised subprocesses on a fixed-size pipe, so the
 command can run locally or on another machine. Detections become tracks, a
 track's ground point is placed in a painted zone, and zone attributes decide
 whether it raises an event or suppresses one. Events live on disk by camera and
-timestamp, and SQLite is a rebuildable index over them. The reasons are in
+timestamp, and SQLite holds the event history and must be backed up with the media. The reasons are in
 [docs/design.md](docs/design.md) and [docs/zones-and-tracking.md](docs/zones-and-tracking.md).
 
 The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yolox run`. These commands verify existing runtimes without installing or changing selection. The recorder accepts all nine sound classes and continued sound refreshes its five-second event quiet interval. Sound can open an event without motion; preclusive motion zones still suppress object requests. Provider outages remain explicit, and the live view marks unavailable providers. Sound strips display PCM amplitude and therefore have no class-probability threshold line.

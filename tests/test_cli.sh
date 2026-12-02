@@ -135,3 +135,26 @@ test -z "$("$command_path" detector list --tsv)"
         test ! -e "$KILIX_NVR_HOME"
     done
 )
+
+# Exercise the documented SQLite backup and restore in a fresh home.
+python3 - "$KILIX_NVR_HOME" "$scratch/restored" <<'PYTEST'
+from pathlib import Path
+import sqlite3, sys, shutil
+root, restored = map(Path, sys.argv[1:])
+assert 'sqlite3.Connection.backup' in Path('docs/configuration.md').read_text()
+(restored / 'state').mkdir(parents=True)
+db = 'state/events.db'
+with sqlite3.connect(root / db) as source, sqlite3.connect(restored / db) as target:
+    event = source.execute("INSERT INTO event(camera,started) VALUES('cam1',100)").lastrowid
+    source.execute("INSERT INTO detection(event,at,label,score,x,y,w,h) VALUES(?,100,'person',1,1,2,3,4)",(event,))
+    source.execute("INSERT INTO object(event,track,camera,label,first_seen,last_seen) VALUES(?,1,'cam1','person',100,101)",(event,))
+    finding = source.execute("INSERT INTO finding(camera,detector,at,label) VALUES('cam1','fixture',100,'person')").lastrowid
+    source.execute("INSERT INTO verdict(finding,verdict,at) VALUES(?,'agree',101)",(finding,))
+    source.commit()
+    source.backup(target)
+    for table in ('event', 'detection', 'object', 'finding', 'verdict'):
+        query = 'SELECT * FROM ' + table + ' ORDER BY rowid'
+        assert list(source.execute(query)) == list(target.execute(query))
+shutil.copytree(root / 'labels', restored / 'labels')
+assert list((restored / 'labels').glob('*.png'))
+PYTEST
