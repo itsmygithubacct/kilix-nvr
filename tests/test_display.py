@@ -85,6 +85,28 @@ class DisplayTests(unittest.TestCase):
                 os.close(master)
                 os.close(slave)
 
+    def test_live_boxes_preserve_empty_camera(self):
+        import sqlite3
+        import archive
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "state").mkdir()
+            db = sqlite3.connect(root / "state/events.db")
+            db.executescript("""CREATE TABLE finding(camera, at, detector, label, score,
+                x, y, w, h, frame_w, frame_h);
+                INSERT INTO finding VALUES('cam1',105,'pets','cat',1,1,1,2,2,10,10);""")
+            db.close()
+            for remote in (False, True):
+                source = display.Sources({"recorder_ssh": "example.invalid"} if remote else {})
+                if remote:
+                    source.ssh = ["sh", "-c"]
+                wall = display.Wall(source)
+                with patch.object(archive, "ROOT", root), patch.dict(os.environ, {
+                        "KILIX_NVR_HOME": tmp, "KILIX_RTSP_HOME": tmp}):
+                    wall.results["Kilix boxes"] = source.archive("boxes", "", "100|110")
+                with patch.object(time, "time", return_value=106):
+                    self.assertEqual(wall.boxes_at("cam1")[0][0], "pets: cat")
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(

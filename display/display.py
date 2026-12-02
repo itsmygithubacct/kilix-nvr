@@ -177,7 +177,7 @@ class Sources:
         return lines[0], int(lines[-1])
 
     def archive(self, action, camera="", stamp=""):
-        args = [action] + ([camera] if camera else [])
+        args = [action] + ([camera] if camera or stamp else [])
         if stamp:
             args.append(str(stamp))
         binary = action in ("snapshot", "thumbnail", "frame", "finding_thumbnail")
