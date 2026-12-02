@@ -156,7 +156,7 @@ $(BUILD_DIR)/clip-queue-fixture: src/main.c tests/clip_queue_fixture.c $(STATIC_
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) $^ \
 		$(foreach f,$(CLIP_FIXTURE_WRAPS),-Xlinker --wrap=$(f)) $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
-test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer
+test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_DIR)/test-view_consumer $(BUILD_DIR)/test-provider_path
 	@set -e; for binary in $(TESTS); do \
 		printf '\n== %s ==\n' "$$binary"; \
 		"$$binary"; \
@@ -169,6 +169,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	python3 tests/test_check.py "$(COMMAND)"; \
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
+	python3 tests/test_provider_path.py $(BUILD_DIR)/test-provider_path; \
 	python3 tests/test_consumer.py; \
 	$(BUILD_DIR)/test-view_consumer; \
 	python3 tests/test_view_resize.py "$(COMMAND)"; \
