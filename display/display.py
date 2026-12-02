@@ -2447,8 +2447,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--inside", action="store_true", help="use the current graphics terminal"
     )
-    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--config", type=Path)
     args = parser.parse_args()
+    if args.config is not None and not args.config.is_file():
+        parser.error(f"wall profile does not exist: {args.config}")
+    explicit = args.config is not None
+    args.config = args.config or CONFIG
     if not args.inside:
         os.execlp(
             "kilix",
@@ -2460,7 +2464,6 @@ if __name__ == "__main__":
             sys.executable,
             str(Path(__file__).resolve()),
             "--inside",
-            "--config",
-            str(args.config.resolve()),
+            *(["--config", str(args.config.resolve())] if explicit else []),
         )
     run(Sources(json.loads(args.config.read_text()) if args.config.exists() else {}), args.config)

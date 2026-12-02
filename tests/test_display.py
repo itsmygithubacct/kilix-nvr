@@ -22,12 +22,21 @@ from PIL import Image, ImageFont
 
 
 class DisplayTests(unittest.TestCase):
+    def test_missing_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = subprocess.run([BINARY, "display", "--inside", "--config", Path(tmp)/"absent.json"],
+                               capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("absent.json", p.stderr)
+
+
     def test_command_opens_new_tab_and_keeps_config_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             tool = Path(tmp) / "kilix"
             tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             tool.chmod(0o700)
             config = Path(tmp) / "camera wall.json"
+            config.write_text("{}")
             args = subprocess.check_output(
                 [BINARY, "display", "--config", config],
                 env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"]},
@@ -49,6 +58,7 @@ class DisplayTests(unittest.TestCase):
             fcntl.ioctl(
                 slave, termios.TIOCSWINSZ, struct.pack("HHHH", 120, 384, 3840, 2160)
             )
+            (Path(tmp) / "empty.json").write_text("{}")
             proc = subprocess.Popen(
                 [
                     BINARY,
