@@ -239,3 +239,14 @@ while True:
             assert 'decoder-ready' not in (logs/'classify.log').read_text()
         with sqlite3.connect(root/"nvr/state/events.db") as db:
             assert db.execute("select max(audio) from pulse").fetchone()[0] >= .49
+    elif mode=="drag":
+        with terminal([*args,"--replay"],env) as (master,slave,proc):
+            frames(master,.8)
+            before=len(starts.read_text().splitlines())
+            os.write(master,b"\x1b[<0;293;412M")
+            for _ in range(3):
+                os.write(master,b"\x1b[<32;293;412M")
+                frames(master,.25)
+            os.write(master,b"\x1b[<0;293;412m")
+            frames(master,.8)
+            assert len(starts.read_text().splitlines())==before+1

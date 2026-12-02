@@ -132,6 +132,9 @@ typedef struct replay {
     int strip_x;
     int strip_w;
     int strip_y;
+    bool dragging;
+    char day_camera[KNVR_NAME_MAX];
+    int64_t loaded_day;
     knvr_store *store;
     int64_t marks_at;
     knvr_detection marks[64];
@@ -787,9 +790,15 @@ day:
     {
         knvr_pulse day[720];
 
+        if (back->loaded_day == back->day_from &&
+            strcmp(back->day_camera, event->camera) == 0 && event->id == 0) {
+            return;
+        }
         if (knvr_store_pulse_series(state->store, event->camera,
                                     back->day_from, back->day_to, day,
                                     720u)) {
+            snprintf(back->day_camera, sizeof(back->day_camera), "%s", event->camera);
+            back->loaded_day = back->day_from;
             for (size_t i = 0u; i < 720u; i++) {
                 back->day[i] = day[i].motion;
                 back->day_audio[i] = day[i].audio;
@@ -1581,14 +1590,17 @@ int knvr_view(
                  * The geometry comes from the drawing rather than being
                  * recomputed here: two places deciding where a widget is
                  * is how a scrubber seeks to somewhere nobody pointed. */
-                if (state.back.active && state.back.strip_w > 0 &&
-                    (mouse->action == KITTYIN_MOUSE_PRESS ||
-                     mouse->action == KITTYIN_MOUSE_MOVE) &&
-                    mouse->button == 1 &&
+                const bool on_strip = state.back.active && state.back.strip_w > 0 &&
                     mouse_y >= state.back.strip_y &&
                     mouse_y < state.back.strip_y + 2 * STRIP_H &&
                     mouse_x >= state.back.strip_x &&
-                    mouse_x < state.back.strip_x + state.back.strip_w) {
+                    mouse_x < state.back.strip_x + state.back.strip_w;
+                if (mouse->action == KITTYIN_MOUSE_PRESS && mouse->button == 1) {
+                    state.back.dragging = on_strip;
+                }
+                if (mouse->action == KITTYIN_MOUSE_RELEASE && state.back.dragging) {
+                    state.back.dragging = false;
+                    if (!on_strip) continue;
                     const double across =
                         (double)(mouse_x - state.back.strip_x) /
                         (double)state.back.strip_w;
