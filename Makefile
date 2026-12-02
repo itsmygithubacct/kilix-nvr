@@ -187,7 +187,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	python3 tests/test_view_terminal.py hangup "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py keys "$(COMMAND)"; \
 	python3 tests/test_manage.py "$(COMMAND)"; \
-	python3 tests/test_display.py "$(COMMAND)"; \
+	$(WALL_TEST_ENV) python3 tests/test_display.py "$(COMMAND)"; \
 	python3 tests/test_archive.py; \
 	python3 tests/test_security.py; \
 	python3 tests/test_sweep.py; \
@@ -224,8 +224,17 @@ test-install: $(COMMAND)
 
 sanitize: CFLAGS += -fsanitize=address,undefined -fno-omit-frame-pointer
 sanitize: LDFLAGS += -fsanitize=address,undefined
-sanitize: clean
-	@$(MAKE) --no-print-directory CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" test
+sanitize:
+	@set -eu; mkdir -p "$(BUILD_DIR)"; \
+	work=$$(mktemp -d "$(abspath $(BUILD_DIR))/sanitize.XXXXXX"); \
+	trap 'rm -rf "$$work"' EXIT; \
+	for path in $(filter-out tests $(firstword $(subst /, ,$(BUILD_DIR))),$(wildcard *)); do \
+		ln -s "$(CURDIR)/$$path" "$$work/$$path"; \
+	done; \
+	cp -R tests "$$work/tests"; \
+	$(MAKE) --no-print-directory -C "$$work" BUILD_DIR=build \
+		CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" \
+		WALL_TEST_ENV="env LD_PRELOAD=$$($(CC) -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0" test
 
 # The object helper enters the installed YOLOX runtime through Kilix's model
 # and runtime checks. It never invokes the legacy model-fetching backend.
