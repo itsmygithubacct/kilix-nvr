@@ -157,5 +157,20 @@ class Retention(unittest.TestCase):
         self.assertFalse(removed.exists())
         self.assertTrue(picture.exists())
 
+
+    def test_history(self):
+        self.run_cli("set", "cam1", "record=clips", "retain_days=0")
+        def name(at):
+            return dt.datetime.fromtimestamp(at, dt.timezone.utc).strftime("%Y-%m-%d_%H.%M.%S.mkv")
+        old, fresh = self.now - 30 * DAY, self.now - 60
+        with self.db:
+            for at in (old, fresh):
+                self.db.execute("INSERT INTO pulse(camera,at) VALUES('cam1',?)", (at,))
+            for at in (self.now - 3 * 3600, fresh):
+                self.db.execute("INSERT INTO swept VALUES('cam1','test',?)", (name(at),))
+        self.run_cli("prune")
+        self.assertEqual(self.db.execute("SELECT at FROM pulse").fetchall(), [(fresh,)])
+        self.assertEqual(self.db.execute("SELECT segment FROM swept").fetchall(), [(name(fresh),)])
+
 if __name__ == "__main__":
     unittest.main()

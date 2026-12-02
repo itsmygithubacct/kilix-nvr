@@ -1032,17 +1032,17 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     if (!dry_run) {
         for (size_t i = 0u; i < count; i++) {
             const knvr_camera *c = &cameras[i];
-            /* Sweep progress lasts as long as the segments it covers: a
-             * clips camera keeps them for video_days. */
-            const int segment_days =
-                c->record == KNVR_RECORD_CLIPS && c->video_days > c->retain_days
-                    ? c->video_days
-                    : c->retain_days;
-
-            (void)knvr_store_prune_findings(store, c->name, c->retain_days,
-                                            (int64_t)time(NULL), NULL);
-            (void)knvr_store_prune_swept(store, c->name, segment_days,
-                                         (int64_t)time(NULL));
+            int64_t now = (int64_t)time(NULL);
+            int pulse_days = c->retain_days > 0 ? c->retain_days : KNVR_DEFAULT_RETAIN_DAYS;
+            int64_t keep = knvr_clip_segment_retention(c);
+            if (!knvr_store_prune_findings(store, c->name, c->retain_days, now, NULL) ||
+                !knvr_store_prune_pulse(store, c->name, now - (int64_t)pulse_days * 86400) ||
+                (keep > 0 && !knvr_store_prune_swept_before(store, c->name, now - keep))) {
+                fprintf(stderr, "kilix-nvr: cannot prune metadata for %s\n", c->name);
+                free(cameras);
+                knvr_store_close(store);
+                return 1;
+            }
         }
     }
     /* Snapshots on their own clock: they outlive the clips on purpose. */

@@ -343,6 +343,15 @@ bool knvr_clip_cut(knvr_store *store, const knvr_event *event, char *out,
 
 /* ------------------------------ the segments ----------------------------- */
 
+int64_t knvr_clip_segment_retention(const knvr_camera *camera)
+{
+    if (camera->record == KNVR_RECORD_CLIPS) {
+        int64_t seconds = (int64_t)camera->video_days * 86400;
+        return seconds > CLIP_SEGMENT_KEEP_SECONDS ? seconds : CLIP_SEGMENT_KEEP_SECONDS;
+    }
+    return camera->record == KNVR_RECORD_CONTINUOUS ? (int64_t)camera->retain_days * 86400 : 0;
+}
+
 static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
                          knvr_prune_result *result)
 {
@@ -350,29 +359,8 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
     char directory[KNVR_PATH_MAX];
     DIR *handle;
     struct dirent *entry;
-    int64_t keep_seconds;
-
-    if (camera->record == KNVR_RECORD_CLIPS) {
-        /* The full video normally goes once clips are cut from it;
-         * video_days keeps it longer, alongside the clips. */
-        keep_seconds = CLIP_SEGMENT_KEEP_SECONDS;
-        if ((int64_t)camera->video_days * 24 * 60 * 60 > keep_seconds) {
-            keep_seconds = (int64_t)camera->video_days * 24 * 60 * 60;
-        }
-    } else if (camera->record == KNVR_RECORD_CONTINUOUS) {
-        if (camera->retain_days <= 0) {
-            /* No age rule for this camera, so the global size cap is the
-             * only limit - which is a choice, and not one to override
-             * here by inventing a default nobody set. */
-            return true;
-        }
-        keep_seconds = (int64_t)camera->retain_days * 24 * 60 * 60;
-    } else {
-        /* Not recording video at all; anything under its directory is
-         * left from a mode it is no longer in, and deleting it because
-         * the setting changed is not this function's decision. */
-        return true;
-    }
+    int64_t keep_seconds = knvr_clip_segment_retention(camera);
+    if (keep_seconds <= 0) return true;
     if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
         snprintf(directory, sizeof(directory), "%s/%s", segments,
                  camera->name) < 0) {

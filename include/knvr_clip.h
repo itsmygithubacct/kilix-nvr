@@ -92,6 +92,8 @@ bool knvr_clip_finish(
  * keeps them only long enough to cut from - the clips are the archive
  * there, and holding both would be paying for continuous twice.
  */
+int64_t knvr_clip_segment_retention(const knvr_camera *camera);
+
 bool knvr_clip_prune_segments(
     knvr_config *config, int64_t now, bool dry_run,
     knvr_prune_result *result);

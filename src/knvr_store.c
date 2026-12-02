@@ -1593,39 +1593,41 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
     return true;
 }
 
+bool knvr_store_prune_pulse(knvr_store *store, const char *camera, int64_t before)
+{
+    sqlite3_stmt *st = NULL;
+    if (!store || !camera || sqlite3_prepare_v2(store->db,
+            "DELETE FROM pulse WHERE camera=?1 AND at<?2", -1, &st, NULL) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, before);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok || fail_sqlite(store, "cannot prune pulse history");
+}
+
+bool knvr_store_prune_swept_before(knvr_store *store, const char *camera, int64_t before)
+{
+    sqlite3_stmt *st = NULL;
+    char cutoff[32];
+    struct tm local;
+    time_t at = (time_t)before;
+    if (!store || !camera || !localtime_r(&at, &local) ||
+        !strftime(cutoff, sizeof(cutoff), "%Y-%m-%d_%H.%M.%S", &local) ||
+        sqlite3_prepare_v2(store->db, "DELETE FROM swept WHERE camera=?1 AND segment<?2",
+                           -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, cutoff, -1, SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok || fail_sqlite(store, "cannot prune sweep markers");
+}
+
 bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
                             int64_t now)
 {
-    sqlite3_stmt *statement = NULL;
-
-    if (store == NULL || camera == NULL) {
-        return false;
-    }
-    if (days <= 0) {
-        return true;
-    }
-    /* Sweep progress for segments retention has already taken.  Segment
-     * names are local start times, so they compare as strings. */
-    {
-        char cutoff[32];
-        const time_t limit = (time_t)(now - (int64_t)days * 86400);
-        struct tm local;
-
-        if (localtime_r(&limit, &local) != NULL &&
-            strftime(cutoff, sizeof(cutoff), "%Y-%m-%d_%H.%M.%S", &local) > 0u &&
-            sqlite3_prepare_v2(store->db,
-                               "DELETE FROM swept WHERE camera = ?1 AND "
-                               "segment < ?2;",
-                               -1, &statement, NULL) == SQLITE_OK) {
-            (void)sqlite3_bind_text(statement, 1, camera, -1,
-                                    SQLITE_TRANSIENT);
-            (void)sqlite3_bind_text(statement, 2, cutoff, -1,
-                                    SQLITE_TRANSIENT);
-            (void)sqlite3_step(statement);
-            sqlite3_finalize(statement);
-        }
-    }
-    return true;
+    return store && camera && (days <= 0 ||
+           knvr_store_prune_swept_before(store, camera, now - (int64_t)days * 86400));
 }
 
 bool knvr_store_swept(const knvr_store *store, const char *camera,

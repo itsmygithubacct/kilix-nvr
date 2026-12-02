@@ -364,6 +364,8 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
 
 /* Forget sweep progress for segments older than `days` (how long the
  * camera's segments are kept, not its findings); 0 keeps it. */
+bool knvr_store_prune_pulse(knvr_store *store, const char *camera, int64_t before);
+bool knvr_store_prune_swept_before(knvr_store *store, const char *camera, int64_t before);
 bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
                             int64_t now);
 

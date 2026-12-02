@@ -58,6 +58,8 @@ is no browser here to have an opinion.
 intent, the cap is the guarantee: a camera that simply gets busier produces more
 bytes for the same number of days, so intent alone does not bound size.
 
+Per-second pulse history follows the camera’s event retention, with a 14-day horizon when event retention is unlimited. Sweep markers follow the source segment horizon.
+
 **Recording never re-encodes.** `continuous` adds a second `-c copy` output sink
 to the same ffmpeg process, taking the camera's own packets to disk without ever
 decoding them, at near-zero CPU — at the same resolution, re-encoding reliably
