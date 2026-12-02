@@ -1264,6 +1264,23 @@ static void finding_event(void *context, knvr_finding *finding)
 
 /* --------------------------------- running -------------------------------- */
 
+static bool open_shared_detector(kod_detector **detector)
+{
+    kod_options options;
+    char log[KNVR_PATH_MAX];
+
+    kod_options_init(&options);
+    options.size = CROP_SIZE;
+    if (knvr_paths_state_file(log, sizeof(log), "detect.log")) options.log_path = log;
+    return kod_open(detector, &options);
+}
+
+static int64_t detector_retry(int *delay)
+{
+    *delay = *delay == 0 ? 1 : (*delay < 30 ? *delay * 2 : 60);
+    return monotonic_ms() + *delay * 1000;
+}
+
 int knvr_run(knvr_config *config, const knvr_run_options *options)
 {
     knvr_run_options defaults;
@@ -1350,29 +1367,11 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
      * caller pretends, and queueing for one process is how that shows up
      * as latency instead of as six processes fighting over eight cores.
      */
-    for (size_t i = 0u; i < count; i++) {
-        kod_options detector_options;
-        char detect_log[KNVR_PATH_MAX];
-
-        /* Opened when any camera could ever want it, including an
-         * on-view one nobody is watching yet: loading the model takes
-         * ninety seconds, and doing that only when a viewer appears would
-         * mean the first minute and a half of watching sees nothing. */
-        if (runs[i].policy.detect == KNVR_DETECT_OFF) {
-            continue;
-        }
-        kod_options_init(&detector_options);
-        detector_options.size = CROP_SIZE;
-        if (knvr_paths_state_file(detect_log, sizeof(detect_log),
-                                  "detect.log")) {
-            detector_options.log_path = detect_log;
-        }
-        if (!kod_open(&detector, &detector_options)) {
-            /* A degradation, not a fault: motion-only still records. */
-            (void)fprintf(stderr, "kilix-nvr: no detector; motion only\n");
-            detector = NULL;
-        }
-        break;
+    bool wants_detector = false;
+    int detector_delay = 0;
+    int64_t detector_retry_ms = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (runs[i].policy.detect != KNVR_DETECT_OFF) wants_detector = true;
     }
 
     {
@@ -1405,6 +1404,13 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     deadline = options->seconds > 0 ? time(NULL) + options->seconds : 0;
     while (!stop_requested) {
         struct timespec pause = {0, 20 * 1000 * 1000};
+        if (wants_detector && detector == NULL && monotonic_ms() >= detector_retry_ms) {
+            if (!open_shared_detector(&detector)) {
+                if (detector_delay == 0)
+                    (void)fprintf(stderr, "kilix-nvr: detector unavailable; retrying\n");
+                detector_retry_ms = detector_retry(&detector_delay);
+            }
+        }
         bool offered = detector == NULL || kod_busy(detector);
 
         if (deadline > 0 && time(NULL) >= deadline) {
@@ -1426,15 +1432,17 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                  * Reported against the one that was using it at the time,
                  * because that is the only camera whose crops are known. */
                 (void)fprintf(stderr,
-                              "kilix-nvr: %s: %s; motion only from here\n",
+                              "kilix-nvr: %s: %s; retrying detector\n",
                               waiting->name,
                               kod_error(detector) != NULL
                                   ? kod_error(detector)
                                   : "the detector failed");
                 kod_close(detector);
                 detector = NULL;
+                detector_retry_ms = detector_retry(&detector_delay);
                 waiting = NULL;
             } else if (done) {
+                detector_delay = 0;
                 apply_detections(waiting, store, seen, detections,
                                  waiting->offered_at, options->verbose);
                 waiting = NULL;
@@ -1471,6 +1479,14 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                 (void)fprintf(stderr, "kilix-nvr: %s: camera started on retry\n", runs[i].name);
             }
             camera_step(&runs[i], detector, custom, store, options, &took);
+            if (!took && detector != NULL && kod_error(detector) != NULL) {
+                (void)fprintf(stderr, "kilix-nvr: %s: %s; retrying detector\n",
+                              runs[i].name, kod_error(detector));
+                kod_close(detector);
+                detector = NULL;
+                detector_retry_ms = detector_retry(&detector_delay);
+                offered = true;
+            }
             if (took && !offered) {
                 offered = true;
                 waiting = &runs[i];

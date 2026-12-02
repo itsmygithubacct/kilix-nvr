@@ -181,6 +181,25 @@ for i in range(200):
                 self.command("watch", "cam1", "--seconds", "1")
             self.assertEqual(db.execute("SELECT ended FROM event").fetchone()[0], 0)
 
+    def test_shared_detector_recovers_after_provider_exit(self):
+        self.command("set", "cam1", "record=stills", "detect=always")
+        model = self.root / "model"
+        script = Path(__file__).with_name("fake_detect.py").read_text()
+        script = script.replace("    geometry =", """    from pathlib import Path
+    marker = Path(os.environ['KILIX_NVR_HOME']) / 'started'
+    if not marker.exists():
+        marker.touch()
+        sys.stdin.buffer.read(320 * 320 * 4)
+        return 1
+    geometry =""", 1)
+        model.write_text(script)
+        model.chmod(0o700)
+        self.env["KILIX_OBJECT_DETECTOR"] = str(model)
+        self.command("run", "--no-publish", "--seconds", "5")
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            self.assertGreater(db.execute("SELECT count(*) FROM detection").fetchone()[0], 0)
+            self.assertGreater(db.execute("SELECT count(*) FROM pulse").fetchone()[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
