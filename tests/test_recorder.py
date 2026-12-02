@@ -163,6 +163,24 @@ for i in range(200):
             self.assertEqual(seen, first)
             self.assertIsNotNone(db.execute("SELECT path FROM snapshot WHERE event=?", first).fetchone())
 
+    def test_competitor_cannot_close_the_owners_event_or_bypass_a_lock_error(self):
+        import fcntl
+        self.command("events")
+        lock = self.nvr / "state/cam1.lock"
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            db.execute("INSERT INTO event(camera,started) VALUES('cam1',1)")
+            db.commit()
+            with lock.open("w") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.command("watch", "cam1", "--seconds", "1")
+                self.assertEqual(db.execute("SELECT ended FROM event").fetchone()[0], 0)
+            lock.unlink()
+            lock.mkdir()
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.command("watch", "cam1", "--seconds", "1")
+            self.assertEqual(db.execute("SELECT ended FROM event").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@
 #include "kilix_rtsp.h"
 #include "kilix_sound_detect.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -303,11 +304,13 @@ static bool camera_claim(camera_run *run)
 
     if (snprintf(leaf, sizeof(leaf), "%s.lock", run->name) < 0 ||
         !knvr_paths_state_file(path, sizeof(path), leaf)) {
-        return true;   /* cannot lock: recording matters more than the guard */
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot resolve camera lock\n", run->name);
+        return false;
     }
     run->lock_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (run->lock_fd < 0) {
-        return true;
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot open camera lock: %s\n", run->name, strerror(errno));
+        return false;
     }
     if (flock(run->lock_fd, LOCK_EX | LOCK_NB) != 0) {
         char holder[64] = "";
@@ -344,7 +347,6 @@ static void camera_release(camera_run *run)
 
 static void camera_stop(camera_run *run)
 {
-    camera_release(run);
     knvr_watch_stop(run->watch);
     free(run->offered);
     ksd_close(run->sound);
@@ -353,6 +355,7 @@ static void camera_stop(camera_run *run)
     /* The producer owns the object, so it unlinks it: a ring left behind
      * by a dead recorder is a viewer attaching to frames that stopped. */
     krtsp_frame_free(run->ring);
+    camera_release(run);
     (void)memset(run, 0, sizeof(*run));
 }
 
@@ -388,7 +391,7 @@ static void archive_step(camera_run *run)
     run->archive_retry_ms = monotonic_ms() + run->archive_delay * 1000;
 }
 
-static bool camera_start(camera_run *run, const knvr_camera *policy,
+static bool camera_start(camera_run *run, knvr_store *store, const knvr_camera *policy,
                          const knvr_run_options *options)
 {
     (void)memset(run, 0, sizeof(*run));
@@ -403,6 +406,11 @@ static bool camera_start(camera_run *run, const knvr_camera *policy,
     if (!resolve_url(run->name, true, run->url, sizeof(run->url))) {
         (void)fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n",
                       run->name);
+        camera_release(run);
+        return false;
+    }
+    if (!knvr_store_close_stale(store, run->name, (int64_t)time(NULL))) {
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot close stale events\n", run->name);
         camera_release(run);
         return false;
     }
@@ -1310,12 +1318,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         if (!wanted) {
             continue;
         }
-        /* Anything this camera left open belongs to a previous run: an
-         * event with no end time never appears in a query bounded by when
-         * it finished, so a crash must not leave one behind. */
-        (void)knvr_store_close_stale(store, cameras[i].name,
-                                     (int64_t)time(NULL));
-        if (camera_start(&runs[count], &cameras[i], options)) {
+        if (camera_start(&runs[count], store, &cameras[i], options)) {
             (void)printf("%s at %dx%d%s%s%s%s\n", runs[count].name,
                          knvr_watch_width(runs[count].watch),
                          knvr_watch_height(runs[count].watch),
@@ -1460,7 +1463,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                 if (monotonic_ms() < runs[i].start_retry_ms) {
                     continue;
                 }
-                if (!camera_start(&runs[i], &policy, options)) {
+                if (!camera_start(&runs[i], store, &policy, options)) {
                     runs[i].start_delay = delay;
                     runs[i].start_retry_ms = monotonic_ms() + delay * 1000;
                     continue;
