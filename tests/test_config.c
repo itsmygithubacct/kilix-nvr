@@ -22,11 +22,6 @@ static bool fresh_store(knvr_config **config)
     return knvr_config_open(config, STORE);
 }
 
-/*
- * The property the whole design leans on: a camera that has just been
- * added does nothing at all.  If this ever becomes false, typing a URL
- * starts filling a disk.
- */
 static bool
 test_a_new_camera_records_continuously(void)
 {
@@ -306,7 +301,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
-        {"a new camera does nothing", test_a_new_camera_records_continuously},
+        {"new cameras record continuously with motion", test_a_new_camera_records_continuously},
         {"names and duplicates", test_names_and_duplicates},
         {"settings parse and refuse", test_settings_parse_and_refuse},
         {"names round trip through their spellings",

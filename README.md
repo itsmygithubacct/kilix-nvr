@@ -91,7 +91,7 @@ when you add the camera, and you can change any of them afterwards:
 
 | capability | values | on a new camera |
 | --- | --- | --- |
-| record | `none` / `stills` / `clips` / `continuous` | **`none`** |
+| record | `off` / `stills` / `clips` / `continuous` | **`continuous`** |
 | pre-roll | seconds, `continuous` only | 10 s |
 | motion detection | on / off (right-click a live tile to toggle) | **on** |
 | object detection | `off` / `always` / `on-view` | off |
@@ -101,10 +101,10 @@ when you add the camera, and you can change any of them afterwards:
 | zone map | a kilix-mask file | — |
 | decode size | W×H | camera's substream |
 | container | `mkv` / `mp4` / `mov` | `mkv` |
-| retain days | days this camera keeps | — |
+| retain days | days this camera keeps | 14 |
 
-**A newly added camera is viewable and records nothing.** Nothing starts
-consuming disk without being asked for.
+**New cameras record continuously with motion enabled and 14 days of retention**
+when the recorder runs. Set `record=off` to disable footage recording.
 
 Object detection implies motion detection, which is its gate. Motion detection
 on its own is a complete configuration — events for movement, without ever
@@ -246,7 +246,7 @@ kilix nvr camera apply
 ```
 
 Add prompts privately for the main and optional secondary RTSP URLs. New
-cameras start in view-only mode. Use `camera streams NAME` to replace URLs,
+policies enable continuous recording and motion with 14 days of retention. Use `camera streams NAME` to replace URLs,
 or `camera add NAME --existing` to adopt a camera already in kilix-rtsp.
 Scripts can supply URLs one per line on standard input with `--stdin`.
 Use `camera list --json` for an inventory without credentials.

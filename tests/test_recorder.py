@@ -389,6 +389,23 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertIn(expected, failure.exception.stderr)
             self.assertNotIn(marker, failure.exception.stderr)
 
+    def test_new_camera_defaults_match_both_onboarding_interfaces(self):
+        native = self.command("add", "cam2")
+        managed = subprocess.run([BINARY, "camera", "add", "cam3", "--stdin"],
+                                 input="rtsp://example.invalid/cam3\n", env=self.env,
+                                 capture_output=True, text=True, check=True)
+        for text in (native.stdout, managed.stdout, self.command("--help").stdout,
+                     self.command("camera", "--help").stdout,
+                     (Path(__file__).resolve().parents[1] / "include/knvr_config.h").read_text()):
+            text = " ".join(text.split())
+            self.assertIn("continuous", text.lower())
+            self.assertIn("motion", text.lower())
+            self.assertIn("14 days", text.lower())
+        with sqlite3.connect(self.nvr / "state/cameras.db") as db:
+            rows = db.execute("SELECT record,motion,retain_days FROM camera "
+                              "WHERE name IN ('cam2','cam3')").fetchall()
+            self.assertEqual(rows, [(3, 1, 14)] * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

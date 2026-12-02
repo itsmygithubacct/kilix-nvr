@@ -137,7 +137,7 @@ bool knvr_config_finish_edit(knvr_config *config, bool ok);
 /* -------------------------------- cameras ------------------------------- */
 
 /*
- * Add a camera with every capability off.  Fails if the name is already
+ * Add a camera with continuous recording, motion on and 14 days of retention.  Fails if the name is already
  * known - changing one is what `set` is for, and silently overwriting a
  * camera's policy because its name was typed twice is how a recording
  * stops without anybody noticing.

@@ -41,7 +41,7 @@ Press `g` to toggle the grid, Tab to cycle cameras, and `q` to quit.
 `--no-detect` disables viewer object detection; it does not change an existing
 recorder's policy or disable the viewer's motion and sound processing.
 
-**Viewing does not record.** New camera policies have recording disabled.
+**Viewing does not record.** New camera policies enable continuous recording and motion, with 14 days of retention.
 Use `set` to select recording and retention, then `run` or the user service to
 execute those policies. The event list and replay read this NVR's own store;
 pointing a camera at another recorder's RTSP relay does not import that

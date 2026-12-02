@@ -263,6 +263,8 @@ class Manager:
             }
             write_private(self.pending, json.dumps(intent))
             self.finish(intent)
+        if action == "add" and not policy:
+            return "Continuous recording and motion enabled, kept 14 days. " + CONFIG_MESSAGE
         return CONFIG_MESSAGE
 
     def configure(self, name, settings):

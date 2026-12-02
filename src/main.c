@@ -2,8 +2,8 @@
  * kilix-nvr — a terminal-native network video recorder.
  *
  * What a camera does is its configuration, not an invocation: there is no
- * `record` command and no `detect` command.  `add` onboards one with every
- * capability off, `set` turns them on, `cameras` says what each is doing,
+ * `record` command and no `detect` command.  `add` onboards one with continuous recording
+ * and motion, `set` changes its policy, `cameras` says what each is doing,
  * and `run` honours it.
  */
 
@@ -64,7 +64,7 @@ static int usage(FILE *stream)
         "  train [project]         label frames and train, review and install custom\n"
         "                          detector models (docs/custom-detectors.md)\n"
         "  add <name>              onboard a camera; records continuously,\n"
-        "                          kept 14 days; everything else off\n"
+        "                          kept 14 days, motion enabled\n"
         "  set <name> <k=v>...     change what it does\n"
         "  cameras                 what exists and what each one is doing\n"
         "  check <name> [--seconds N]\n"
@@ -299,7 +299,7 @@ static int command_add(knvr_config *config, int argc, char **argv)
                       "cameras.conf yet\n",
                       argv[0]);
     }
-    (void)printf("%s added; recording continuously, kept %d days; everything else off\n", argv[0], KNVR_DEFAULT_RETAIN_DAYS);
+    (void)printf("%s added; recording continuously with motion, kept %d days\n", argv[0], KNVR_DEFAULT_RETAIN_DAYS);
     return 0;
 }
 
