@@ -13,6 +13,7 @@
 #include "knvr_paths.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -217,10 +218,30 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
     if (child == 0) {
         /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
          * and discarding everything up to the offset. */
-        (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
-                     "-nostdin", "-ss", start, "-i", segment, "-t", duration,
-                     "-c", "copy", "-y", output, (char *)NULL);
-        _exit(127);
+        char temporary[KNVR_PATH_MAX];
+        int n = snprintf(temporary, sizeof(temporary), "%s.part.XXXXXX", output);
+        if (n < 0 || (size_t)n >= sizeof(temporary)) _exit(1);
+        int fd = mkstemp(temporary);
+        if (fd < 0) _exit(1);
+        close(fd);
+        pid_t encoder = fork();
+        if (encoder == 0) {
+            (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
+                         "-nostdin", "-ss", start, "-i", segment, "-t", duration,
+                         "-c", "copy", "-f", "matroska", "-y", temporary, (char *)NULL);
+            _exit(127);
+        }
+        int status;
+        pid_t waited = -1;
+        if (encoder > 0) {
+            do {
+                waited = waitpid(encoder, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+        }
+        if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+            rename(temporary, output) == 0) _exit(0);
+        unlink(temporary);
+        _exit(1);
     }
     if (out != NULL) {
         (void)snprintf(out, size, "%s", output);
@@ -252,10 +273,6 @@ bool knvr_clip_finish(knvr_store *store, pid_t child, int64_t event_id,
         if (ok != NULL) {
             *ok = true;
         }
-    } else if (path != NULL) {
-        /* A half-written clip is worse than none: it indexes as footage
-         * and plays as nothing. */
-        (void)remove(path);
     }
     return true;
 }

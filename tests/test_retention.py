@@ -1,5 +1,7 @@
 """Recorder storage integration tests using an isolated archive."""
+import datetime as dt
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -49,6 +51,29 @@ class Retention(unittest.TestCase):
         self.run_cli("prune")
         self.assertEqual([p.exists() for p in (expired, recent, active)], [False, True, True])
         self.assertEqual(self.db.execute("SELECT count(*) FROM event").fetchone(), (2,))
+
+
+    def segment(self, start, color="red", seconds=20):
+        directory = self.home / "segments/cam1"
+        directory.mkdir(parents=True, exist_ok=True)
+        name = dt.datetime.fromtimestamp(start, dt.timezone.utc).strftime("%Y-%m-%d_%H.%M.%S.mkv")
+        path = directory / name
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        f"color={color}:size=32x32:rate=1", "-t", str(seconds),
+                        "-threads", "1", "-c:v", "ffv1", "-g", "1", str(path)], check=True)
+        return path
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_failed_recut(self):
+        source = self.segment(self.now)
+        event = self.event(self.now + 4, self.now + 8)
+        path = Path(self.run_cli("clip", event).stdout.strip())
+        before = path.read_bytes()
+        rows = self.db.execute("SELECT * FROM media").fetchall()
+        source.write_bytes(b"")
+        self.assertNotEqual(self.run_cli("clip", event, check=False).returncode, 0)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.db.execute("SELECT * FROM media").fetchall(), rows)
 
 if __name__ == "__main__":
     unittest.main()
