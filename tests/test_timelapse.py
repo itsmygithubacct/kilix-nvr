@@ -24,6 +24,26 @@ def segment(root, camera, start):
 
 
 class Schedule(unittest.TestCase):
+    def test_timer_status_and_relative_root(self):
+        timer = self.root / "systemctl"
+        timer.write_text('#!/bin/sh\ntest -f "$HOME/active"\n')
+        timer.chmod(0o700)
+        binary = str(Path(COMMAND).resolve())
+        env = dict(os.environ, PATH=str(self.root)+":"+os.environ["PATH"], HOME=str(self.root),
+                   KILIX_NVR_HOME=str(self.root))
+        for active in (False, True):
+            if active:
+                (self.root / "active").touch()
+            text = subprocess.check_output([binary,"timelapse","status"], env=env, text=True)
+            self.assertIn("timer active" if active else "install-timer", text)
+        env["KILIX_NVR_HOME"] = "relative"
+        for cwd in (self.root, self.root.parent):
+            p = subprocess.run([binary,"timelapse","set","default","--at","10:00"],env=env,
+                               cwd=cwd,capture_output=True,text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("absolute",p.stderr)
+
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

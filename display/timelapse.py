@@ -34,6 +34,8 @@ MAX_SEGMENT_SECONDS = 15 * 60
 
 def home():
     env = os.environ.get("KILIX_NVR_HOME")
+    if env and not Path(env).is_absolute():
+        raise Problem("KILIX_NVR_HOME must be absolute")
     return Path(env) if env else Path.home() / ".local/gpu_terminal/kilix-nvr"
 
 
@@ -339,9 +341,17 @@ def main(argv=None):
         p.add_argument("--until", help="last day, YYYY-MM-DD")
     sub.add_parser("install-timer", help="take pictures every 10 minutes via a systemd user timer")
     args = parser.parse_args(argv)
-    tl = Timelapse()
     try:
+        tl = Timelapse()
         if args.command in (None, "status"):
+            try:
+                active = subprocess.run(["systemctl", "--user", "is-active", "--quiet",
+                                         "kilix-nvr-timelapse.timer"], capture_output=True,
+                                        timeout=3).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                active = False
+            print("Capture timer active" if active else
+                  "Capture timer inactive or unavailable; enable with kilix-nvr timelapse install-timer")
             print(f"{'CAMERA':<16} {'TIMES':<40} PICTURES  LATEST")
             for cam in tl.cameras():
                 times = ",".join(tl.times(cam)) or "off"
