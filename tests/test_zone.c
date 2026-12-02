@@ -330,6 +330,28 @@ static bool test_nonsense_is_refused(void)
     return true;
 }
 
+static bool test_zone_capacity(void)
+{
+    knvr_zones *zones = NULL;
+    uint8_t region = 0;
+    const char *reason = NULL;
+    char name[16];
+
+    (void)remove(MAP);
+    for (unsigned i = 1; i <= KMASK_REGION_MAX; ++i) {
+        (void)snprintf(name, sizeof(name), "zone%u", i);
+        CHECK(knvr_zones_define(MAP, name, 16, 16, 2, true, 0, &region, &reason));
+    }
+    CHECK(knvr_zones_load(&zones, MAP, 16, 16));
+    CHECK(knvr_zones_count(zones) == KMASK_REGION_MAX);
+    CHECK(knvr_zone_is_preclusive(zones, region));
+    CHECK(!knvr_zones_define(MAP, "extra", 16, 16, 1, false, 0, &region, &reason));
+    CHECK(reason != NULL);
+    knvr_zones_free(zones);
+    (void)remove(MAP);
+    return true;
+}
+
 int main(void)
 {
     const struct {
@@ -337,6 +359,7 @@ int main(void)
         bool (*function)(void);
     } tests[] = {
         {"a point lands in its zone", test_a_point_lands_in_its_zone},
+        {"zone capacity", test_zone_capacity},
         {"geometry is reconciled", test_geometry_is_reconciled},
         {"the ground point decides", test_the_ground_point_decides},
         {"inertia holds it back", test_inertia_holds_it_back},

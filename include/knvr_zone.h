@@ -41,7 +41,7 @@
 extern "C" {
 #endif
 
-#define KNVR_ZONE_MAX 32
+#define KNVR_ZONE_MAX UINT8_MAX
 #define KNVR_ZONE_NAME_MAX 48
 
 typedef struct knvr_zone {
