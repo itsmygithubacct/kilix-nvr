@@ -317,7 +317,7 @@ size_t knvr_custom_record(knvr_store *store, const knvr_detector *detector,
 
 /* Detached: the grandchild is reparented, so nothing waits on it. */
 static void spawn_detached(const char *const *argv,
-                           const char *const *environment)
+                           const char *const *environment, int input)
 {
     pid_t child = fork();
 
@@ -328,11 +328,15 @@ static void spawn_detached(const char *const *argv,
         if (fork() == 0) {
             const int quiet = open("/dev/null", O_RDWR);
 
-            if (quiet >= 0) {
-                (void)dup2(quiet, STDIN_FILENO);
-                (void)dup2(quiet, STDOUT_FILENO);
-                (void)dup2(quiet, STDERR_FILENO);
+            if (quiet < 0) {
+                _exit(127);
             }
+            if (dup2(input >= 0 ? input : quiet, STDIN_FILENO) < 0 ||
+                dup2(quiet, STDOUT_FILENO) < 0 || dup2(quiet, STDERR_FILENO) < 0) {
+                _exit(127);
+            }
+            if (quiet > STDERR_FILENO) close(quiet);
+            if (input > STDERR_FILENO) close(input);
             for (size_t i = 0u; environment != NULL &&
                                 environment[i] != NULL;
                  i += 2u) {
@@ -389,6 +393,18 @@ static void url_encode(const char *text, char *out, size_t size)
     out[at] = '\0';
 }
 
+/* curl --config reads double-quoted values with backslash escapes. */
+static bool write_curl_field(FILE *file, const char *key, const char *value)
+{
+    if (fprintf(file, "%s = \"", key) < 0) return false;
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        if (*p < 32 || *p == 127) return false;
+        if ((*p == '"' || *p == '\\') && fputc('\\', file) == EOF) return false;
+        if (fputc(*p, file) == EOF) return false;
+    }
+    return fputs("\"\n", file) >= 0;
+}
+
 void knvr_custom_announce(const knvr_finding *finding)
 {
     const char *notify = getenv("KILIX_NVR_NOTIFY");
@@ -420,7 +436,7 @@ void knvr_custom_announce(const knvr_finding *finding)
             }
             argv[count] = NULL;
             if (count > 0u) {
-                spawn_detached(argv, environment);
+                spawn_detached(argv, environment, -1);
             }
         }
     }
@@ -433,7 +449,7 @@ void knvr_custom_announce(const knvr_finding *finding)
         const size_t base = strlen(frigate);
         const char *argv[] = {"curl", "-fsS", "-m", "5", "-X", "POST",
                               "-H", "Content-Type: application/json",
-                              "--data", body, url, NULL};
+                              "--config", "-", NULL};
 
         url_encode(finding->label, label, sizeof(label));
         url_encode(finding->camera, camera, sizeof(camera));
@@ -448,7 +464,15 @@ void knvr_custom_announce(const knvr_finding *finding)
                      "{\"sub_label\":\"%s\",\"score\":%s,"
                      "\"duration\":30,\"include_recording\":true}",
                      detector, score) < (int)sizeof(body)) {
-            spawn_detached(argv, NULL);
+            FILE *input = tmpfile();
+            if (input != NULL) {
+                if (write_curl_field(input, "url", url) &&
+                    write_curl_field(input, "data", body) &&
+                    fflush(input) == 0 && fseek(input, 0, SEEK_SET) == 0) {
+                    spawn_detached(argv, NULL, fileno(input));
+                }
+                fclose(input);
+            }
         }
     }
 }

@@ -550,6 +550,44 @@ static bool test_sweep_segments(void)
     return true;
 }
 
+static bool test_private_announcement(void)
+{
+    char directory[] = "/tmp/knvr-announce-XXXXXX";
+    char program[128], result[160], line[2048];
+    char *saved = strdup(getenv("PATH"));
+    knvr_finding finding = {.camera = "cam1", .label = "parcel",
+                            .detector = "fixture", .score = 0.75f};
+    FILE *file;
+
+    CHECK(saved != NULL && mkdtemp(directory) != NULL);
+    snprintf(program, sizeof(program), "%s/curl", directory);
+    snprintf(result, sizeof(result), "%s.out", program);
+    file = fopen(program, "w");
+    CHECK(file != NULL);
+    fputs("#!/bin/sh\n{ echo \"$*\"; /bin/cat; } > \"$0.part\"\n"
+          "/bin/mv \"$0.part\" \"$0.out\"\n", file);
+    CHECK(fclose(file) == 0 && chmod(program, 0700) == 0);
+    CHECK(setenv("KILIX_NVR_FRIGATE_URL", "https://example.invalid", 1) == 0);
+    CHECK(setenv("PATH", directory, 1) == 0);
+    knvr_custom_announce(&finding);
+    CHECK(setenv("PATH", saved, 1) == 0 && unsetenv("KILIX_NVR_FRIGATE_URL") == 0);
+    free(saved);
+    for (int i = 0; i < 200 && access(result, R_OK) != 0; i++) {
+        struct timespec delay = {0, 10000000};
+        nanosleep(&delay, NULL);
+    }
+    file = fopen(result, "r");
+    CHECK(file != NULL && fgets(line, sizeof(line), file) != NULL);
+    CHECK(strstr(line, "cam1") == NULL && strstr(line, "fixture") == NULL);
+    CHECK(fgets(line, sizeof(line), file) && strstr(line, "/api/events/cam1/parcel/create"));
+    CHECK(fgets(line, sizeof(line), file) && strstr(line, "fixture") && strstr(line, "0.75"));
+    fclose(file);
+    unlink(program);
+    unlink(result);
+    rmdir(directory);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -560,6 +598,7 @@ typedef struct test_case {
 int main(void)
 {
     static const test_case tests[] = {
+        {"private Frigate announcement", test_private_announcement},
         {"attachments round trip", test_attachments_round_trip},
         {"settings refuse", test_settings_refuse},
         {"command resolution", test_command_resolution},
