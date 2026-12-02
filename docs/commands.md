@@ -13,7 +13,7 @@ kilix-nvr service   install         # install the user recorder service and prun
 kilix-nvr watch     <name>          # run one camera, honouring its config
 kilix-nvr events    [--since ...]   # query what happened
 kilix-nvr review                    # review interface
-kilix-nvr play      <event|time>    # playback
+kilix-nvr play      <event-id>      # print the footage path; use view --replay to browse by time
 kilix-nvr reanalyze <event>         # re-run detection over stored footage
 kilix-nvr clip      <event>         # cut it out of the segments, -c copy
 kilix-nvr objects   <event>         # the things it was, not the frames

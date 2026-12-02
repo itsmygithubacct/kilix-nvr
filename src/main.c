@@ -1205,7 +1205,13 @@ static int command_play(int argc, char **argv)
     if (argc != 1) {
         return usage(stderr);
     }
-    wanted = atoll(argv[0]);
+    char *end;
+    errno = 0;
+    wanted = strtoll(argv[0], &end, 10);
+    if (errno || argv[0][0] < '0' || argv[0][0] > '9' || *end || wanted <= 0) {
+        fprintf(stderr, "kilix-nvr: play requires a positive event ID; use view --replay to browse by time\n");
+        return 2;
+    }
     if (!open_event_store(&store)) {
         return 1;
     }

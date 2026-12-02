@@ -167,3 +167,14 @@ PYTEST
 "$command_path" objects 80001 | grep -q 'tracked nothing'
 if "$command_path" objects 80002 2>"$scratch/err"; then exit 1; fi
 grep -q 'no event 80002' "$scratch/err"
+
+printf "test footage" > "$scratch/fixture.mkv"
+python3 - "$KILIX_NVR_HOME/state/events.db" "$scratch/fixture.mkv" <<'PYTEST'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO event(id,camera,started) VALUES(2026,'cam1',2000000000)")
+    db.execute("INSERT INTO media(event,kind,path) VALUES(2026,'clip',?)",(sys.argv[2],))
+PYTEST
+if "$command_path" play 2026-12-01 >"$scratch/out" 2>"$scratch/err"; then exit 1; fi
+grep -q 'event ID' "$scratch/err"
+"$command_path" play 2026 | grep -Fxq "$scratch/fixture.mkv"
