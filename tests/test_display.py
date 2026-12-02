@@ -187,6 +187,25 @@ class DisplayTests(unittest.TestCase):
             display.run(sources)
         manager.poll.assert_called()
 
+    def test_private_preview_in_spaced_directory(self):
+        import gc
+        source = display.Sources({})
+        with tempfile.TemporaryDirectory(prefix="runtime space ") as tmp:
+            def render(args, **kwargs):
+                if "export" in args:
+                    Path(args[4]).write_bytes(b"movie")
+                return subprocess.CompletedProcess(args, 0, "one\n" if kwargs.get("text") else b"one\n", "")
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}), patch.object(subprocess, "run", render):
+                preview, count = source.timelapse("cam1")
+                path = Path(preview)
+                self.assertEqual(path.read_bytes(), b"movie")
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotEqual(path.parent, Path(tmp))
+                self.assertEqual(count, 1)
+                del preview
+                gc.collect()
+                self.assertFalse(path.exists())
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(

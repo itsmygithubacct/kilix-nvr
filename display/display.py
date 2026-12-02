@@ -134,6 +134,17 @@ ROTATE_ACTIONS = {"↻ Rotate clockwise": 90, "↺ Rotate counter-clockwise": 27
 SEEK_KEYS = {0xE006: -5, 0xE007: 5}  # Left / Right arrow
 
 
+class PreviewFile:
+    """Keep a private local preview alive while a player or export uses it."""
+    def __init__(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="kilix-preview-",
+            dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+        self.path = Path(self.directory.name) / "preview.mp4"
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+
 class Sources:
     def __init__(self, settings):
         self.api = settings.get("frigate_url", "").rstrip("/")
@@ -150,31 +161,33 @@ class Sources:
 
     def timelapse(self, camera, fps=TIMELAPSE_FPS):
         """Render a camera's timelapse where its pictures are (the recorder,
-        over SSH when remote) and return (path there, picture count)."""
-        name = "kilix-nvr-timelapse-" + "".join(c if c.isalnum() or c in "-_" else "_" for c in camera) + ".mp4"
-        if self.host:
-            # Non-interactive SSH has no ~/.local/bin on PATH, where the
-            # recorder's kilix-nvr usually is (as in nvr() below).
-            script = ('PATH="$HOME/.local/bin:$PATH"; d="${XDG_RUNTIME_DIR:-/tmp}"; '
-                      f'kilix-nvr timelapse export {shlex.quote(camera)} "$d/{name}" --fps {int(fps)}'
-                      ' >/dev/null && printf "%s\\n" "$d/' + name + '"; '
-                      f'kilix-nvr timelapse list {shlex.quote(camera)} | wc -l')
-            done = subprocess.run(self.ssh + [script], capture_output=True, text=True, timeout=180)
-        else:
-            binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
-            path = str(Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / name)
-            done = subprocess.run([binary, "timelapse", "export", camera, path, "--fps", str(int(fps))],
-                                  capture_output=True, text=True, timeout=180)
-            if done.returncode == 0:
-                count = subprocess.run([binary, "timelapse", "list", camera],
-                                       capture_output=True, text=True, timeout=30)
-                done = subprocess.CompletedProcess(done.args, 0, path + "\n" + str(
-                    len(count.stdout.splitlines())) + "\n", done.stderr)
-        lines = done.stdout.split()
-        if done.returncode or len(lines) < 2 or not lines[-1].isdigit():
-            raise ValueError((done.stderr.strip().rpartition("timelapse: ")[2]
-                              or "no timelapse pictures yet"))
-        return lines[0], int(lines[-1])
+        over SSH when remote) and return (private local preview, picture count)."""
+        preview = PreviewFile()
+        try:
+            if self.host:
+                # Stream the movie out of a private directory. The remote
+                # shell owns cleanup even when the client disconnects.
+                script = ('set -e; umask 077; PATH="$HOME/.local/bin:$PATH"; '
+                          'd=$(mktemp -d) || exit 1; '
+                          "trap 'rm -f \"$d/preview.mp4\"; rmdir \"$d\"' EXIT; "
+                          f'kilix-nvr timelapse export {shlex.quote(camera)} '
+                          f'"$d/preview.mp4" --fps {int(fps)} >/dev/null; '
+                          'cat -- "$d/preview.mp4"')
+                with preview.path.open("wb") as out:
+                    subprocess.run(self.ssh + [script], stdout=out, stderr=subprocess.PIPE,
+                                   timeout=180, check=True)
+                listing = self.ssh + ['PATH="$HOME/.local/bin:$PATH" ' +
+                                      shlex.join(["kilix-nvr", "timelapse", "list", camera])]
+            else:
+                binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
+                subprocess.run([binary, "timelapse", "export", camera, preview.path,
+                                "--fps", str(int(fps))], capture_output=True, timeout=180, check=True)
+                listing = [binary, "timelapse", "list", camera]
+            count = subprocess.run(listing, capture_output=True, timeout=30, check=True)
+            return preview, len(count.stdout.splitlines())
+        except BaseException:
+            preview.directory.cleanup()
+            raise
 
     def archive(self, action, camera="", stamp=""):
         args = [action] + ([camera] if camera or stamp else [])
@@ -424,7 +437,7 @@ class Player:
         _, _, _, path, origin = row
         with tempfile.TemporaryDirectory(prefix="kilix-replay-") as temp:
             try:
-                if origin in ("Kilix", "Timelapse") and self.sources.host:
+                if origin == "Kilix" and self.sources.host:
                     dest = Path(temp) / "clip.mkv"
                     with dest.open("wb") as f:
                         subprocess.run(
