@@ -158,3 +158,12 @@ with sqlite3.connect(root / db) as source, sqlite3.connect(restored / db) as tar
 shutil.copytree(root / 'labels', restored / 'labels')
 assert list((restored / 'labels').glob('*.png'))
 PYTEST
+
+python3 - "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO event(id,camera,started) VALUES(80001,'cam1',1)")
+PYTEST
+"$command_path" objects 80001 | grep -q 'tracked nothing'
+if "$command_path" objects 80002 2>"$scratch/err"; then exit 1; fi
+grep -q 'no event 80002' "$scratch/err"

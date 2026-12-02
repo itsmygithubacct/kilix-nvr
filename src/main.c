@@ -1401,6 +1401,12 @@ static int command_objects(int argc, char **argv)
         return 1;
     }
     if (count == 0u) {
+        knvr_event event;
+        if (!knvr_store_get_event(store, wanted, &event)) {
+            fprintf(stderr, "kilix-nvr: no event %lld or lookup failed\n", (long long)wanted);
+            knvr_store_close(store);
+            return 1;
+        }
         (void)printf("event %lld tracked nothing\n", (long long)wanted);
         knvr_store_close(store);
         return 0;
