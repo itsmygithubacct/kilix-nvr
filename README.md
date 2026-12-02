@@ -113,7 +113,7 @@ asking a model what caused it.
 ## How it works
 
 ```
-camera --RTSP, one session--> ffmpeg decode (kilix-rtsp) --> shared-memory frame ring
+stream --RTSP, one upstream pull--> ffmpeg decode (kilix-rtsp) --> shared-memory frame ring
    |                                                  |            |           |
    | -c copy packets                       motion gate (luma)   live view   review
    v                                       kilix-motion-detect
@@ -126,10 +126,11 @@ camera audio --ffmpeg -vn--> sound classifier, same 480-byte contract (YAMNet)
                  tracks -> zones (kilix-mask maps) -> events: files + SQLite index
 ```
 
-Each camera has exactly one RTSP session and one decode; motion detection, the
-object detector, the live view and the recorder all read the same frames from a
-shared-memory ring, and continuous recording copies the camera's own packets
-without decoding them. Inference never links into the recorder: object and
+The recorder pulls each distinct RTSP stream once. It copies main-stream
+packets to disk and uses the substream, when available, for motion, detection
+and the wall. An optional RTSP relay shares both tiers with other clients and
+can serve a Birdseye mosaic of recently active cameras. See
+[relay configuration](docs/configuration.md#rtsp-relay-and-birdseye). Inference never links into the recorder: object and
 sound detection are supervised subprocesses on a fixed-size pipe, so the
 command can run locally or on another machine. Detections become tracks, a
 track's ground point is placed in a painted zone, and zone attributes decide

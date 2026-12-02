@@ -578,8 +578,9 @@ int main(int argc, char **argv)
         krtsp_config_free(sources);
         return 0;
     }
-    if (strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
-        strcmp(command, "train") == 0 || strcmp(command, "timelapse") == 0) {
+    if (strcmp(command, "relay-worker") == 0 || strcmp(command, "display") == 0 ||
+        strcmp(command, "camera") == 0 || strcmp(command, "train") == 0 ||
+        strcmp(command, "timelapse") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
         if (n <= 0 || (size_t)n >= sizeof(binary) - 1) return 1;
@@ -593,7 +594,8 @@ int main(int argc, char **argv)
          * cost nothing measurable here. An explicit setting still wins. */
         (void)setenv("MALLOC_ARENA_MAX", "2", 0);
         *slash = 0;
-        const char *module = strcmp(command, "camera") == 0  ? "manage.py"
+        const char *module = strcmp(command, "relay-worker") == 0 ? "relay.py"
+                             : strcmp(command, "camera") == 0  ? "manage.py"
                              : strcmp(command, "train") == 0 ? "train_ui.py"
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
                                                              : "display.py";

@@ -71,3 +71,49 @@ the camera wall of that machine, in degrees clockwise:
 Values are 90, 180 or 270; anything else is ignored. The wall's right-click
 **Rotate** options write this file. Recording and detection are unaffected:
 only the view turns.
+
+## RTSP relay and Birdseye
+
+To serve camera feeds, create `relay.json` under `KILIX_NVR_HOME` (the
+recorder root described above). Use mode `0600` and restart the recorder.
+An empty JSON object enables anonymous RTSP over TCP on `127.0.0.1:8554`.
+Removing the file disables client access on the next start.
+
+```json
+{
+  "address": "127.0.0.1",
+  "port": 8554,
+  "birdseye": true
+}
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `address` | IPv4 or IPv6 listener address. Use a LAN interface address to allow clients on that network. |
+| `port` | TCP port, 1–65535. Default 8554. |
+| `user`, `password` | Optional pair of strings for read access to every published path. Choose a username other than `any`. |
+| `birdseye` | Publish the activity mosaic at `/birdseye`. Defaults to false. Reserve that camera name when enabled. |
+
+For a camera named `front`, open `rtsp://127.0.0.1:8554/front` (main)
+or `rtsp://127.0.0.1:8554/front/sub` in a TCP-capable client such as VLC
+or Frigate. Enter relay credentials in the client when configured. Each
+path carries the camera's encoded tracks, including available audio.
+A single configured tier serves both paths. Only cameras selected for the
+current recorder run are published.
+
+Birdseye uses the recorder's decoded frames and stays black while idle.
+Motion that passes the camera's zone filters and accepted object detections
+keep the camera visible for ten seconds. Active tiles share a 640×360
+H.264 stream at five frames per second. The layout updates as cameras
+enter or leave, including when shared-memory publishing is disabled.
+
+Install the `mediamtx` binary on the recorder service's PATH for the relay
+(tested with MediaMTX v1.12.3). Birdseye also requires Python Pillow and
+an FFmpeg build with the libx264 encoder. The recorder starts and stops
+its own MediaMTX process. With client access disabled, RTSP sound detection
+and URLs shared across camera definitions use a private, authenticated
+loopback listener on an ephemeral port and also require MediaMTX. A single
+camera with video recording and motion detection can use FFmpeg directly.
+
+Run `make test-relay` with those dependencies installed to exercise the
+relay using local synthetic camera feeds.

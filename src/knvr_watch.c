@@ -185,11 +185,14 @@ bool knvr_watch_start(
     source_options.letterbox = true;
     source_options.low_latency = true;
     source_options.log_path = options->log_path;
+    bool separate_archive = options->record_url && options->record_url[0] &&
+                            strcmp(options->record_url, url) != 0;
     if (options->record_dir != NULL && options->record_dir[0] != '\0' &&
-        (options->record_url == NULL || options->record_url[0] == '\0')) {
+        !separate_archive) {
         /* No separate archive stream: both roles on this process, which
          * means the archive is whatever this decodes. */
         source_options.roles = KRTSP_ROLE_DECODE | KRTSP_ROLE_RECORD;
+        source_options.low_latency = false;
         source_options.record_dir = options->record_dir;
         source_options.segment_seconds = options->segment_seconds;
         source_options.record_audio = options->record_audio;
@@ -201,7 +204,7 @@ bool knvr_watch_start(
     }
 
     if (options->record_dir != NULL && options->record_dir[0] != '\0' &&
-        options->record_url != NULL && options->record_url[0] != '\0') {
+        separate_archive) {
         krtsp_source_options archive;
 
         /* RECORD without DECODE: the segmenter copies the camera's own

@@ -2,16 +2,15 @@
 
 Why the recorder is shaped the way it is: one decode per camera, models outside the core, motion-gated crops, Matroska segments, retention and the filesystem as the record. Moved from the README.
 
-**One RTSP session and one decode per camera, ever.** Decoded frames are
-published into a shared-memory ring, and everything that wants pixels — motion
-detection, the object detector, the live view, the recorder — reads the same
-frames out of it. Nothing else connects to the camera and nothing else decodes.
-
-The reason is cost, not capability: decoding is the most expensive thing in the
-system, and a second decode produces bytes that are already in memory. Cameras
-generally do tolerate concurrent sessions — two sustained readers on one camera
-were verified running for 14 hours — so `kilix-nvr` can coexist with another
-recorder. It simply never needs to.
+**One camera connection per distinct stream.** When recording and decoding
+use the same URL, one FFmpeg process writes both outputs. A separate main
+stream can supply full-quality archive packets while motion and object
+detection use decoded substream frames. The recorder publishes those frames
+to the wall through a shared-memory ring. With RTSP restreaming enabled,
+MediaMTX owns the upstream connections and serves encoded tracks to local
+consumers and network clients. Birdseye receives small RGB copies of active
+frames over a nonblocking socket so a slow mosaic encoder cannot stall the
+recorder.
 
 **It hears as well as sees.** Sound events are a second subprocess on the same
 480-byte contract, with its own ffmpeg pulling `-vn` audio: different models,
