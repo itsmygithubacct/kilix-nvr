@@ -148,5 +148,36 @@ class Regression(unittest.TestCase):
             self.assertEqual(auto.round({"pending": 1}), "kept")
         self.assertEqual(p.selected(), "m001")
 
+    def test_import_ownership_survives_reuse_and_shared_frames(self):
+        project = self.project()
+        def finding(n, moment):
+            return dict(id=n, camera="cam1", detector="pets", at=moment, label="dog", score=1,
+                        x=1, y=1, w=8, h=8, frame_w=32, frame_h=32, mode="motion",
+                        verdict="disagree", correct="", decided=1)
+        a, b = finding(1, 100), finding(2, 100)
+        rows, unjudged = [a, b], []
+        def read(action, *args):
+            return {"verdicts": rows, "unjudged": unjudged, "finding_frame": picture()}[action]
+        recorder = SimpleNamespace(archive=read, host="")
+        project.import_verdicts(recorder)
+        rows.remove(a)
+        unjudged.append(a)
+        project.import_verdicts(recorder)
+        self.assertEqual(project.image(1)["negative"], 1)
+        rows.clear()
+        unjudged[:] = [finding(2, 200)]
+        project.import_verdicts(recorder)
+        self.assertEqual(len(project.proposals(1, "rejected")), 1)
+        a.update(verdict="agree", decided=2)
+        rows.append(a)
+        project.import_verdicts(recorder)
+        imported = project.boxes(1)[0]["id"]
+        project.remove_box(imported)
+        project.add_box(1, "dog", (4, 4, 8, 8))
+        rows.clear()
+        unjudged[:] = [a]
+        project.import_verdicts(recorder)
+        self.assertEqual([b["origin"] for b in project.boxes(1)], ["drawn"])
+
 if __name__ == "__main__":
     unittest.main()

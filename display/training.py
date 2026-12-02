@@ -189,6 +189,12 @@ CREATE TABLE IF NOT EXISTS verdict_import (
   box INTEGER NOT NULL DEFAULT 0,
   proposal INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS source_verdict (
+  identity TEXT PRIMARY KEY, decided REAL NOT NULL,
+  image INTEGER NOT NULL REFERENCES image(id) ON DELETE CASCADE,
+  box INTEGER REFERENCES box(id) ON DELETE SET NULL,
+  proposal INTEGER REFERENCES proposal(id) ON DELETE SET NULL
+);
 """
 
 
@@ -481,12 +487,43 @@ class Project:
         return done
 
     def forget_import(self, image_id, box, proposal):
-        """Undo what one imported verdict added to the labels."""
+        """Undo only annotations still owned by this verdict."""
         with self.lock, self.db:
-            self.db.execute("DELETE FROM box WHERE id=?", (box,))
-            self.db.execute("DELETE FROM proposal WHERE id=?", (proposal,))
-            if not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
-                self.db.execute("UPDATE image SET done=0, negative=0 WHERE id=?", (image_id,))
+            removed = self.db.execute("DELETE FROM box WHERE id=? AND image=?",
+                                      (box, image_id)).rowcount
+            removed += self.db.execute("DELETE FROM proposal WHERE id=? AND image=?",
+                                       (proposal, image_id)).rowcount
+            if removed and not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
+                rejected = self.db.execute(
+                    "SELECT 1 FROM proposal WHERE image=? AND state='rejected'", (image_id,)).fetchone()
+                pending = self.db.execute(
+                    "SELECT 1 FROM proposal WHERE image=? AND state='pending'", (image_id,)).fetchone()
+                negative = int(bool(rejected and not pending))
+                self.db.execute("UPDATE image SET done=?, negative=? WHERE id=?",
+                                (negative, negative, image_id))
+
+    @staticmethod
+    def verdict_identity(recorder, row):
+        fields = ("id", "camera", "detector", "at", "mode", "label", "x", "y", "w", "h")
+        return json.dumps([getattr(recorder, "host", ""), *[row[key] for key in fields]])
+
+    def migrate_verdict(self, row, identity):
+        # Historical imports predate source identities. Only claim an annotation
+        # when both its frame provenance and its recorded origin still agree.
+        with self.lock, self.db:
+            old = self.db.execute("""
+                SELECT v.decided, i.id, b.id, p.id FROM verdict_import v
+                JOIN image i ON i.id=v.image
+                LEFT JOIN box b ON b.id=v.box AND b.image=i.id AND b.origin IN ('agreed','corrected')
+                LEFT JOIN proposal p ON p.id=v.proposal AND p.image=i.id AND p.model='wall'
+                WHERE v.finding=? AND i.camera=? AND i.captured=? AND i.source='verdict'
+                AND substr(i.hint,1,?)=?""", (row["id"], row["camera"], row["at"],
+                    len(row["detector"]) + 2, row["detector"] + ": ")).fetchone()
+            if old:
+                self.db.execute("INSERT OR IGNORE INTO source_verdict VALUES (?,?,?,?,?)",
+                                (identity, *old))
+                self.db.execute("DELETE FROM verdict_import WHERE finding=?", (row["id"],))
+            return old
 
     def import_verdicts(self, recorder, detector=None, progress=None, cancel=None):
         """Turn verdicts given on the camera wall into labels.
@@ -500,23 +537,35 @@ class Project:
         outcome = Counter()
         with self.lock:
             done = {f: (d, i, b, p) for f, d, i, b, p in
-                    self.db.execute("SELECT finding, decided, image, box, proposal FROM verdict_import")}
+                    self.db.execute("SELECT identity, decided, image, box, proposal FROM source_verdict")}
         # A verdict cleared on the wall takes back what it added.  Only
         # findings that still exist without a verdict count: one that aged
         # out of retention keeps its label, since the label is the point.
         try:
-            cleared = set(recorder.archive("unjudged", detector or self.name) or []) & set(done)
+            unjudged = recorder.archive("unjudged", detector or self.name) or []
+            cleared = set()
+            for row in unjudged:
+                if not isinstance(row, dict):
+                    continue  # bare legacy IDs cannot safely identify a retraction
+                key = self.verdict_identity(recorder, row)
+                if key not in done:
+                    old = self.migrate_verdict(row, key)
+                    if old:
+                        done[key] = old
+                if key in done:
+                    cleared.add(key)
         except Problem:
             cleared = set()             # an older recorder: nothing to take back
         for finding in cleared:
             self.forget_import(*done.pop(finding)[1:])
             with self.lock, self.db:
-                self.db.execute("DELETE FROM verdict_import WHERE finding=?", (finding,))
+                self.db.execute("DELETE FROM source_verdict WHERE identity=?", (finding,))
             outcome["cleared"] += 1
         for index, row in enumerate(rows):
             if cancel and cancel.is_set():
                 break
-            previous = done.get(row["id"])
+            identity = self.verdict_identity(recorder, row)
+            previous = done.get(identity) or self.migrate_verdict(row, identity)
             if previous and previous[0] == row["decided"]:
                 outcome["unchanged"] += 1
                 continue
@@ -537,7 +586,7 @@ class Project:
             if row.get("frame_w") and row.get("frame_h") and row["w"] > 0 and row["h"] > 0:
                 sx, sy = image["width"] / row["frame_w"], image["height"] / row["frame_h"]
                 box = (row["x"] * sx, row["y"] * sy, row["w"] * sx, row["h"] * sy)
-            box_id = proposal_id = 0
+            box_id = proposal_id = None
             if box is None:
                 outcome["needs a box drawn"] += 1     # the frame waits in Label
             elif row["verdict"] == "agree" or row["correct"]:
@@ -556,8 +605,8 @@ class Project:
                 self.reject(proposal_id)
                 outcome["rejected"] += 1
             with self.lock, self.db:
-                self.db.execute("INSERT OR REPLACE INTO verdict_import VALUES (?,?,?,?,?)",
-                                (row["id"], row["decided"], image_id, box_id, proposal_id))
+                self.db.execute("INSERT OR REPLACE INTO source_verdict VALUES (?,?,?,?,?)",
+                                (identity, row["decided"], image_id, box_id, proposal_id))
             if progress:
                 progress((index + 1) / max(1, len(rows)), f"{index + 1}/{len(rows)} verdicts")
         return dict(outcome)

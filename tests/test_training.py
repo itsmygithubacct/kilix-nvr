@@ -419,7 +419,7 @@ assert wrong["negative"] == 0 and [b["label"] for b in project.boxes(wrong["id"]
 assert not project.proposals(wrong["id"], "")
 # Clearing a verdict on the wall takes its label back...
 wall.rows = [r for r in wall.rows if r["id"] != 1]
-wall.unjudged = [1]
+wall.unjudged = [verdict_row(1, "agree")]
 assert project.import_verdicts(wall, "pets")["cleared"] == 1
 assert project.boxes(agreed["id"]) == [] and project.image(agreed["id"])["done"] == 0
 # ...but a finding retention removed (no verdict, no finding) keeps its label.

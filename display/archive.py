@@ -507,8 +507,10 @@ def read_archive(action, camera="", stamp=""):
                 # verdict was cleared on the wall (a pruned finding is gone
                 # altogether and is not listed).
                 try:
-                    return [row[0] for row in con.execute(
-                        """SELECT f.id FROM finding f LEFT JOIN verdict v
+                    keys = ("id", "camera", "detector", "at", "mode", "label", "x", "y", "w", "h")
+                    return [dict(zip(keys, row)) for row in con.execute(
+                        """SELECT f.id,f.camera,f.detector,f.at,f.mode,f.label,f.x,f.y,f.w,f.h
+                        FROM finding f LEFT JOIN verdict v
                         ON v.finding = f.id WHERE v.finding IS NULL
                         AND (? = '' OR f.detector = ?)""", (camera, camera))]
                 except sqlite3.OperationalError:
