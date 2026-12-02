@@ -128,6 +128,8 @@ class Regression(unittest.TestCase):
             model = p.root / "models" / version
             model.mkdir()
             (model / "model.onnx").write_text(version)
+            (model / "manifest.json").write_text(json.dumps({
+                "onnx_sha256": training.file_sha256(model / "model.onnx")}))
             (model / "labels.txt").write_text("dog")
             (model / "evaluation.json").write_text('{"AP50": 1}')
         old = p.model_dir("m001")

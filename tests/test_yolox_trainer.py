@@ -2,12 +2,15 @@
 import importlib.machinery
 import importlib.util
 import io
+import json
+import sys
+from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +24,75 @@ def load(name):
 
 
 class TrainerTests(unittest.TestCase):
+    def test_failed_graph_validation_preserves_the_export_picker(self):
+        trainer = load("kilix-train-yolox")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            model = root / "models/m001"
+            model.mkdir(parents=True)
+            (root / "labels.txt").write_text("parcel\n")
+            args = SimpleNamespace(dataset=root, model=model)
+            class Module:
+                def eval(self):
+                    return self
+            def write_graph(heads, tensor, path, **kwargs):
+                Path(path).write_bytes(b"rejected")
+            torch = SimpleNamespace(nn=SimpleNamespace(Module=Module), inference_mode=nullcontext,
+                                    full=Mock(), onnx=SimpleNamespace(export=write_graph))
+            onnx = SimpleNamespace(load=Mock(), checker=SimpleNamespace(
+                check_model=Mock(side_effect=ValueError("rejected graph"))))
+            modules = {"torch":torch, "onnx":onnx, "onnxruntime":Mock(),
+                       "yolox.data.data_augment":SimpleNamespace(preproc=Mock())}
+            with patch.dict(sys.modules, modules), patch.object(trainer, "load", return_value=Mock()), \
+                 patch.object(sys, "path", [str(ROOT/"display"), *sys.path]):
+                import training
+                project = SimpleNamespace(root=root, model_dir=lambda version:model)
+                for previous in (False, True):
+                    if previous:
+                        (model/"model.onnx").write_bytes(b"accepted")
+                        (model/"manifest.json").write_text(json.dumps({"onnx_sha256":trainer.sha256(model/"model.onnx")}))
+                    with self.assertRaisesRegex(ValueError, "rejected graph"):
+                        trainer.export(args)
+                    self.assertEqual(training.Project.models(project)[0]["onnx"], previous)
+                    if previous:
+                        self.assertEqual((model/"model.onnx").read_bytes(), b"accepted")
+
+                (model / "model.onnx").write_bytes(b"partial replacement")
+                self.assertFalse(training.Project.models(project)[0]["onnx"])
+                with self.assertRaisesRegex(training.Problem, "Export the model"):
+                    training.Project.select(project, "m001", "fixture")
+                with self.assertRaisesRegex(training.Problem, "Export the model"):
+                    training.Project.install(project, "m001", "fixture", {}, {"recorder_python":"python3"})
+
+    def test_coral_export_requires_measured_validation(self):
+        coral = load("kilix-coral-export")
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            model = Path(folder)
+            (model/"manifest.json").write_text(json.dumps({"input_shape":[1,3,32,32]}))
+            (model/"model.onnx").touch()
+            (model/"annotations").mkdir()
+            (model/"annotations/instances_val.json").write_text('{"images": [], "annotations": []}')
+            def converted(argv, **kwargs):
+                directory = Path(argv[argv.index("-o")+1])
+                directory.mkdir()
+                (directory/"model_full_integer_quant.tflite").touch()
+                return SimpleNamespace(returncode=0)
+            for name, value in {
+                "find_compiler":Mock(return_value="compiler"), "detector_module":Mock(return_value=Mock()),
+                "rewrite":Mock(return_value=True), "parity":Mock(return_value=0.0),
+                "calibration":Mock(return_value=[1]), "untranspose":lambda src,dst:dst.touch(),
+                "compile_tpu":lambda compiler,path,target:(path, {"subgraphs":1,"cpu_operations":[]}),
+                "Int8Runner":Mock(), "subprocess":SimpleNamespace(run=converted),
+            }.items():
+                stack.enter_context(patch.object(coral, name, value))
+            stack.enter_context(patch.dict(sys.modules, {"pycocotools.coco":SimpleNamespace(COCO=Mock()),
+                                        "pycocotools.cocoeval":SimpleNamespace(COCOeval=Mock())}))
+            stack.enter_context(patch.object(sys, "argv", ["export", folder, folder]))
+            coral.main()
+            report = json.loads((model/"coral.json").read_text())
+            self.assertIsNone(report["ap50"]["int8"])
+            self.assertFalse(report["usable"])
+
     def test_mismatching_release_weights_never_start_training(self):
         trainer = load("kilix-train-yolox")
         for cached in (True, False):

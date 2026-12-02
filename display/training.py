@@ -25,6 +25,7 @@ This module holds no GUI code: train_ui.py drives it, and so do the tests.
 import datetime
 import fcntl
 import hashlib
+from functools import lru_cache
 import io
 import json
 import os
@@ -51,6 +52,27 @@ IMAGE_FIELDS = ("id", "file", "width", "height", "camera", "captured", "source",
 JOB_KINDS = ("train", "evaluate", "export", "review")
 # What kilix-coral-export adds to a model that the recorder needs.
 CORAL_FILES = ("model_edgetpu.tflite", "coral.json")
+
+
+@lru_cache(maxsize=32)
+def export_digest(path, inode, size, changed):
+    # Keyed by file identity and change time so refreshing the picker does
+    # not rehash every checkpoint.
+    return file_sha256(path)
+
+
+def ready_export(directory):
+    graph = directory / "model.onnx"
+    try:
+        info = graph.stat()
+        manifest = json.loads((directory / "manifest.json").read_text())
+        if not graph.is_file() or not isinstance(manifest, dict):
+            return False
+        expected = manifest.get("onnx_sha256")
+        # Other trainer implementations can omit this optional digest.
+        return expected is None or expected == export_digest(graph, info.st_ino, info.st_size, info.st_ctime_ns)
+    except (OSError, ValueError):
+        return False
 
 
 class Problem(Exception):
@@ -953,7 +975,7 @@ class Project:
                     info[name.split(".")[0]] = json.loads((path / name).read_text())
                 except (OSError, ValueError):
                     pass
-            info["onnx"] = (path / "model.onnx").is_file()
+            info["onnx"] = ready_export(path)
             rows.append(info)
         return rows
 
@@ -962,7 +984,7 @@ class Project:
         if not note.strip():
             raise Problem("Say why this model was selected; it is the record later versions are judged against.")
         path = self.model_dir(version)
-        if not (path / "model.onnx").is_file():
+        if not ready_export(path):
             raise Problem("Export the model before selecting it.")
         selection = {"selected": datetime.datetime.now().isoformat(timespec="seconds"),
                      "reason": note.strip(), "onnx_sha256": file_sha256(path / "model.onnx")}
@@ -1065,7 +1087,7 @@ class Project:
         if not NAME.fullmatch(detector):
             raise Problem("Detector names are lower-case letters, digits, - and _.")
         source = self.model_dir(version)
-        if not (source / "model.onnx").is_file():
+        if not ready_export(source):
             raise Problem("Export the model before installing it.")
         staging = Path(tempfile.mkdtemp(prefix="kilix-detector-"))
         try:
@@ -1074,6 +1096,8 @@ class Project:
             for name in ("model.onnx", "labels.txt", "manifest.json", "selection.json") + CORAL_FILES:
                 if (source / name).is_file():
                     shutil.copyfile(source / name, package / name)
+            if not ready_export(package):
+                raise Problem("The exported graph and manifest changed during packaging.")
             if not (package / "labels.txt").is_file():
                 (package / "labels.txt").write_text("\n".join(self.classes()) + "\n")
             shutil.copyfile(runtime_script(), package / "kilix-yolox-detect")
