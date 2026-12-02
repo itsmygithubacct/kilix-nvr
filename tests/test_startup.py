@@ -236,6 +236,23 @@ sys.exit(0 if valid else 1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_service_carries_custom_detectors_and_notification_hooks(self):
+        self.prepare_existing_directories()
+        settings = {"KILIX_DETECTOR_CUSTOM_1": "/bin/true --custom",
+                    "KILIX_NVR_NOTIFY": "/bin/true --notify",
+                    "KILIX_NVR_FRIGATE_URL": "https://example.invalid"}
+        self.env.update(settings)
+        config = self.home / ".local/gpu_terminal/kilix/config"
+        config.mkdir(parents=True)
+        (config / "kilix.env").touch()
+        self.assertEqual(self.run_nvr("service", "install").returncode, 0)
+        snapshot = self.home / ".local/gpu_terminal/kilix-nvr/state/service.env"
+        values = dict(word.split("=", 1) for word in shlex.split(snapshot.read_text()))
+        for key, value in settings.items():
+            self.assertEqual(values.get(key), value)
+        sweep = self.home / ".config/systemd/user/kilix-nvr-prune.service"
+        self.assertIn("EnvironmentFile=-" + str(config / "kilix.env"), sweep.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

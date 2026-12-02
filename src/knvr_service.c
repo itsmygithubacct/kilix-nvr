@@ -31,6 +31,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern char **environ;
+
 #define UNIT_RECORD "kilix-nvr.service"
 #define UNIT_PRUNE "kilix-nvr-prune.service"
 #define UNIT_TIMER "kilix-nvr-prune.timer"
@@ -173,7 +175,8 @@ static bool write_environment(char *path, size_t size)
         "GPU_TERMINAL_HOME", "KILIX_HOME", "KILIX_STORAGE_HOME",
         "KILIX_DATA_HOME", "KILIX_LICENSE_RECEIPTS",
         "KILIX_YOLOX_DIR", "KILIX_YOLOX_SRC", "KILIX_YOLOX_MODEL",
-        "KILIX_YOLOX_SIZE", "KILIX_YOLOX_REF"
+        "KILIX_YOLOX_SIZE", "KILIX_YOLOX_REF",
+        "KILIX_NVR_NOTIFY", "KILIX_NVR_FRIGATE_URL"
     };
     char root[KNVR_PATH_MAX];
     char camera_root[KNVR_PATH_MAX];
@@ -225,6 +228,18 @@ static bool write_environment(char *path, size_t size)
              fprintf(file, "%s=%s\n", names[i], quoted) < 0)) {
             ok = false;
             break;
+        }
+    }
+    const char prefix[] = "KILIX_DETECTOR_";
+    for (char **entry = environ; ok && *entry != NULL; entry++) {
+        if (strncmp(*entry, prefix, sizeof(prefix) - 1u) != 0) continue;
+        const char *suffix = *entry + sizeof(prefix) - 1u;
+        const size_t length = strspn(suffix, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+        if (length == 0u || length >= 32u || suffix[length] != '=') continue;
+        const char *value = suffix + length + 1u;
+        if (*value != '\0') {
+            ok = quote_value(quoted, sizeof(quoted), value, false) &&
+                 fprintf(file, "%s%.*s=%s\n", prefix, (int)length, suffix, quoted) >= 0;
         }
     }
     if (fclose(file) != 0) {
@@ -401,9 +416,13 @@ static int install(void)
                  /* After pruning, so nothing about to be deleted is
                   * swept; budgeted, so a backlog spreads over hours. */
                  "ExecStart=%s sweep --budget 3000\n"
+                 "%s%s%s"
                  "EnvironmentFile=%s\n"
                  "NoNewPrivileges=true\n",
-                 quoted_exe, quoted_exe, unit_environment) < 0) {
+                 quoted_exe, quoted_exe,
+                 env_file != NULL ? "EnvironmentFile=-" : "",
+                 env_file != NULL ? env_file : "",
+                 env_file != NULL ? "\n" : "", unit_environment) < 0) {
         return 1;
     }
     if (!write_unit(directory, UNIT_PRUNE, body)) {
