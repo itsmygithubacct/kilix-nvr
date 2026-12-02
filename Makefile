@@ -106,7 +106,9 @@ all: $(COMMAND) $(DISPLAY_OUTPUT) $(TRAIN_OUTPUT) $(MASK_EDITOR)
 
 $(MASK_EDITOR): $(MASK)/Makefile $(wildcard $(MASK)/src/* $(MASK)/include/*)
 	$(MAKE) -C $(MASK) BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor) $(abspath $(BUILD_DIR)/mask-editor/kilix-mask)
-	$(INSTALL) -D -m 755 $(BUILD_DIR)/mask-editor/kilix-mask $@
+	$(INSTALL) -d $(@D)
+	@set -eu; target="$@"; tmp=$$(mktemp "$$target.XXXXXX"); \
+		trap 'rm -f "$$tmp"' EXIT; $(INSTALL) -m 755 $(BUILD_DIR)/mask-editor/kilix-mask "$$tmp"; mv -f "$$tmp" "$$target"
 
 $(DISPLAY_DIR)/%.py: display/%.py
 	mkdir -p $(@D)
@@ -234,7 +236,8 @@ INSTALL_TOOLS := tools/kilix-listen-classify \
 
 install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
-	$(INSTALL) -m 755 $(MASK_EDITOR) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	@set -eu; target="$(DESTDIR)$(PREFIX)/libexec/kilix-nvr/kilix-mask"; tmp=$$(mktemp "$$target.XXXXXX"); \
+		trap 'rm -f "$$tmp"' EXIT; $(INSTALL) -m 755 $(MASK_EDITOR) "$$tmp"; mv -f "$$tmp" "$$target"
 	$(INSTALL) -m 644 $(DISPLAY_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 644 tools/kilix-coral-detect tools/kilix-coral-serve $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 755 tools/kilix-coral-export $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
