@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 make all
-file=third_party/kilix-mask/third_party/soft-raster/src/soft_raster.c
+file=third_party/kilix-rtsp/third_party/soft-raster/src/soft_raster.c
 build=${BUILD_DIR:-build}
 stage=$(mktemp -d)
 stamp=$(mktemp)
