@@ -1820,3 +1820,23 @@ bool knvr_store_sweep_origin(knvr_store *store, const char *camera,
     sqlite3_finalize(stmt);
     return rc == SQLITE_ROW;
 }
+
+bool knvr_store_add_manual_finding(knvr_store *store, const knvr_finding *finding,
+                                   int64_t *id)
+{
+    if (store == NULL || finding == NULL || id == NULL) return false;
+    *id = 0;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot begin manual finding");
+    bool ok = knvr_store_add_finding(store, finding, 0, NULL);
+    int64_t row = knvr_store_last_id(store);
+    if (ok) ok = knvr_store_set_verdict(store, row, "agree", "", finding->at);
+    if (ok && sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        ok = fail_sqlite(store, "cannot commit manual finding");
+    if (!ok) {
+        (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    *id = row;
+    return true;
+}

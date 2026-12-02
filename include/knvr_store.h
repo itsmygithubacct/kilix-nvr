@@ -367,6 +367,10 @@ bool knvr_store_finding_repeats(const knvr_store *store,
 
 /* Store one finding.  `stored` (may be NULL) says false when it fell
  * inside the repeat window of an earlier one. */
+/* Insert a manual finding and its agreement in the same transaction. */
+bool knvr_store_add_manual_finding(knvr_store *store, const knvr_finding *finding,
+                                   int64_t *id);
+
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
                             int repeat, bool *stored);
 

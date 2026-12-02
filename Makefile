@@ -18,7 +18,7 @@ WARNINGS := \
 	-Wstrict-prototypes -Wmissing-prototypes -Wformat=2
 CFLAGS ?= -O2 -g
 override CFLAGS += -std=c11 -fPIC $(WARNINGS)
-LDLIBS += -lsqlite3 -lpthread -lm
+LDLIBS += -lsqlite3 -lpthread -lm -lpng
 
 # Vendored and pinned.  The terminal stack is reached through kilix-rtsp's
 # own closure rather than pinned again here: both it and kilix-mask already

@@ -80,7 +80,7 @@ kilix-nvr service install
 | `kilix-nvr prune` | Apply retention. |
 | `kilix-nvr detector add\|set\|remove\|list` / `findings` / `sweep` | Attach custom detectors per camera (live, motion or sweep) and read what they found. |
 | `kilix-coral-install` | Optional USB Coral detector, downloaded and verified from upstream. |
-| `make && make test` | Build and run the C, shell and Python tests. |
+| `make && make test` | Build and run the C, shell and Python tests. The C build requires SQLite, zlib and libpng development headers. |
 
 Every option and the viewer details are in [docs/commands.md](docs/commands.md).
 

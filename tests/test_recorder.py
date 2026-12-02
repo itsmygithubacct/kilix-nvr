@@ -478,6 +478,34 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         for i in range(0, 6, 3):
             self.assertEqual(len(set(offers[i:i+3])), 3)
 
+    def test_manual_label_requires_a_complete_matching_image_and_index(self):
+        import io
+        from PIL import Image
+        stream = io.BytesIO()
+        Image.new("RGB", (32, 32)).save(stream, format="PNG")
+        image = stream.getvalue()
+        def label(data, frame="32x32"):
+            return subprocess.run([BINARY, "label", "cam1", "model", "person", "1,1,8,8",
+                                   "--frame", frame, "--at", "1700000000"], env=self.env,
+                                  input=data, capture_output=True, timeout=5)
+        self.command("events")
+        labels = self.nvr / "labels"
+        for data, frame in ((image[:8], "32x32"), (image[:-12], "32x32"), (image, "64x64")):
+            self.assertNotEqual(label(data, frame).returncode, 0)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            for table in ("finding", "verdict"):
+                db.execute(f"CREATE TRIGGER refuse BEFORE INSERT ON {table} "
+                           "BEGIN SELECT raise(ABORT,'index unavailable'); END")
+                db.commit()
+                self.assertNotEqual(label(image).returncode, 0)
+                self.assertFalse(list(labels.glob("*")))
+                self.assertEqual(db.execute("SELECT count(*) FROM finding").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT count(*) FROM verdict").fetchone()[0], 0)
+                db.execute("DROP TRIGGER refuse")
+                db.commit()
+        self.assertEqual(label(image).returncode, 0)
+        self.assertEqual((labels / "cam1-1700000000.png").read_bytes(), image)
+
 
 if __name__ == "__main__":
     unittest.main()

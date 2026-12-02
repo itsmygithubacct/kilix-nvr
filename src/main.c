@@ -27,6 +27,7 @@
 #include "kilix_rtsp.h"
 
 #include <errno.h>
+#include <png.h>
 #include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
@@ -2224,6 +2225,49 @@ static bool parse_ints(const char *text, int *out, int count, char separator)
     return true;
 }
 
+typedef struct label_input {
+    const unsigned char *next;
+    size_t remaining;
+} label_input;
+
+static void read_label_bytes(png_structp png, png_bytep destination, png_size_t size)
+{
+    label_input *input = png_get_io_ptr(png);
+    if (size > input->remaining) png_error(png, "incomplete frame");
+    memcpy(destination, input->next, size);
+    input->next += size;
+    input->remaining -= size;
+}
+
+/* Decode through IEND without allocating a second full-size image. */
+static bool valid_label_png(const unsigned char *data, size_t length, const int frame[2])
+{
+    label_input input = {data, length};
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (png == NULL) return false;
+    png_infop info = png_create_info_struct(png);
+    if (info == NULL || setjmp(png_jmpbuf(png)) != 0) {
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
+    png_set_read_fn(png, &input, read_label_bytes);
+    png_set_crc_action(png, PNG_CRC_ERROR_QUIT, PNG_CRC_ERROR_QUIT);
+    png_read_info(png, info);
+    bool ok = png_get_image_width(png, info) == (unsigned)frame[0] &&
+              png_get_image_height(png, info) == (unsigned)frame[1];
+    if (ok) {
+        int passes = png_set_interlace_handling(png);
+        png_read_update_info(png, info);
+        for (int pass = 0; pass < passes; pass++)
+            for (int row = 0; row < frame[1]; row++)
+                png_read_row(png, NULL, NULL);
+        png_read_end(png, info);
+        ok = input.remaining == 0;
+    }
+    png_destroy_read_struct(&png, &info, NULL);
+    return ok;
+}
+
 static int command_label(knvr_config *config, int argc, char **argv)
 {
     knvr_camera camera;
@@ -2281,8 +2325,7 @@ static int command_label(knvr_config *config, int argc, char **argv)
         return 2;
     }
     length = fread(image, 1u, sizeof(image), stdin);
-    if (length < 8u || memcmp(image, "\x89PNG\r\n\x1a\n", 8u) != 0 ||
-        !feof(stdin)) {
+    if (!feof(stdin) || ferror(stdin) || !valid_label_png(image, length, frame)) {
         (void)fprintf(stderr, "kilix-nvr: the frame (a PNG under 32 MB) "
                               "goes on standard input\n");
         return 2;
@@ -2295,33 +2338,34 @@ static int command_label(knvr_config *config, int argc, char **argv)
     }
     /* One frame per camera and second: a label in a second already taken
      * moves to the next free one rather than replacing that frame. */
-    for (int step = 0;; step++) {
-        struct stat taken;
-
+    (void)snprintf(partial, sizeof(partial), "%s/.label-XXXXXX", directory);
+    int fd = mkstemp(partial);
+    if (fd < 0) return 1;
+    out = fdopen(fd, "wb");
+    if (out == NULL) {
+        (void)close(fd);
+        (void)unlink(partial);
+        return 1;
+    }
+    ok = fwrite(image, 1u, length, out) == length;
+    if (fclose(out) != 0) ok = false;
+    bool published = false;
+    for (int step = 0; ok && step < 60; step++) {
         (void)snprintf(path, sizeof(path), "%s/%s-%lld.png", directory,
                        argv[0], (long long)(at + step));
-        if (stat(path, &taken) != 0) {
-            if (step > 0) {
-                (void)fprintf(stderr, "kilix-nvr: a label is already stored "
-                                      "at %lld; this one is at %lld\n",
-                              (long long)at, (long long)(at + step));
-            }
+        if (link(partial, path) == 0) {
+            published = true;
+            if (step > 0) (void)fprintf(stderr, "kilix-nvr: a label is already stored "
+                                        "at %lld; this one is at %lld\n",
+                                        (long long)at, (long long)(at + step));
             at += step;
             break;
         }
-        if (step == 59) {
-            (void)fprintf(stderr, "kilix-nvr: every second of the minute "
-                                  "from --at is labelled already\n");
-            return 2;
-        }
+        if (errno != EEXIST) break;
     }
-    (void)snprintf(partial, sizeof(partial), "%s.part", path);
-    out = fopen(partial, "wb");
-    if (out == NULL || fwrite(image, 1u, length, out) != length ||
-        fclose(out) != 0 || chmod(partial, 0600) != 0 ||
-        rename(partial, path) != 0) {
-        (void)fprintf(stderr, "kilix-nvr: cannot store the frame\n");
-        (void)remove(partial);
+    (void)unlink(partial);
+    if (!published) {
+        (void)fprintf(stderr, "kilix-nvr: cannot reserve a frame in that minute\n");
         return 1;
     }
     (void)memset(&finding, 0, sizeof(finding));
@@ -2339,19 +2383,15 @@ static int command_label(knvr_config *config, int argc, char **argv)
     finding.frame_h = frame[1];
     if (!knvr_store_open(&store, NULL)) {
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        (void)unlink(path);
         return 1;
     }
-    ok = knvr_store_add_finding(store, &finding, 0, NULL);
+    int64_t id;
+    ok = knvr_store_add_manual_finding(store, &finding, &id);
     if (ok) {
-        const int64_t id = knvr_store_last_id(store);
-
-        ok = id > 0 && knvr_store_set_verdict(store, id, "agree", "", at);
-        if (ok) {
-            (void)printf("finding %lld: %s, drawn by hand\n", (long long)id,
-                         argv[2]);
-        }
-    }
-    if (!ok) {
+        (void)printf("finding %lld: %s, drawn by hand\n", (long long)id, argv[2]);
+    } else {
+        (void)unlink(path);
         (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_store_error(store));
     }
     knvr_store_close(store);
