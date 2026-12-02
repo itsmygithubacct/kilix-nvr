@@ -332,5 +332,19 @@ class Regression(unittest.TestCase):
         self.assertEqual(job.status["state"], "done")
         self.assertTrue((self.base / ".cache/kilix-nvr-train/pets/models/m001/checkpoint.pth").exists())
 
+    def test_native_stream_sections_in_archive(self):
+        from camera_config import Manager
+        path = Manager().path
+        path.parent.mkdir(parents=True)
+        path.write_text('[ camera  "cam1" ]\nmain = rtsp://example.invalid/a\n'
+                        '[camera "cam2"]\nmain = rtsp://example.invalid/b\n'
+                        '[group "pair"]\ncameras=cam1\ncameras=cam2\n')
+        path.chmod(0o600)
+        subprocess.run([ROOT / "build/kilix-nvr", "validate-streams", path], check=True)
+        self.assertEqual(archive.read_archive("cameras"), ["cam1", "cam2"])
+        with patch.object(archive, "ROOT", self.base), patch.object(
+                archive, "cameras", side_effect=AssertionError("unrelated config access")):
+            self.assertEqual(archive.read_archive("verdicts", "pets"), [])
+
 if __name__ == "__main__":
     unittest.main()

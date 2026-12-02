@@ -349,6 +349,20 @@ def frame(spec):
     sys.stdout.buffer.flush()
 
 
+def camera_lines(stream):
+    # Native groups may append members with several cameras= lines.
+    # The archive needs only stream fields. Preserve line numbers and
+    # strict duplicate detection for the camera sections themselves.
+    group = False
+    for line in stream:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            group = re.fullmatch(r'\[\s*group\s+"[^"]+"\s*\]', stripped) is not None
+            yield line
+        else:
+            yield "\n" if group else line
+
+
 def cameras():
     root = Path(
         os.environ.get("KILIX_RTSP_HOME", "~/.local/gpu_terminal/kilix-rtsp")
@@ -364,7 +378,7 @@ def cameras():
                 "camera definitions must be private and owned by the viewer"
             )
         try:
-            config.read_file(stream)
+            config.read_file(camera_lines(stream), source=str(path))
         except (configparser.Error, UnicodeError) as exc:
             line = getattr(exc, "lineno", None)
             where = f" at line {line}" if line else ""
@@ -372,7 +386,7 @@ def cameras():
     return {
         m[1]: config[s].get("sub") or config[s].get("main")
         for s in config.sections()
-        if (m := re.fullmatch(r'camera "([^"]+)"', s))
+        if (m := re.fullmatch(r'\s*camera\s+"([^"]+)"\s*', s))
     }
 
 
@@ -402,11 +416,10 @@ def private_input(url):
 
 
 def read_archive(action, camera="", stamp=""):
-    urls = cameras()
     if action == "cameras":
-        return list(urls)
+        return list(cameras())
     if action == "snapshot":
-        source, manifest = private_input(urls[camera])
+        source, manifest = private_input(cameras()[camera])
         try:
             subprocess.run(
                 [
@@ -600,7 +613,7 @@ def read_archive(action, camera="", stamp=""):
     if action in ("events", "subjects", "findings", "verdicts", "unjudged", "retrain",
                   "boxes", "detector_labels"):
         return []
-    if camera not in urls or Path(camera).name != camera:
+    if Path(camera).name != camera or camera not in cameras():
         return rows
     for path in (ROOT / "segments" / camera).glob("*.mkv"):
         try:
