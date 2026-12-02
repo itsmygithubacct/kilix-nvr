@@ -83,7 +83,46 @@ def request(url, params=None, raw=False):
 
 
 TIMELAPSE_FPS = 8
+BACKGROUND = (0x10, 0x17, 0x1C, 255)
 NOTHING = ()  # one shared empty result, so unchanged inputs compare equal by id
+
+
+_text_font_class = None
+
+
+def text_font(font):
+    """`font` with its rendered text kept: the wall draws the same labels
+    every frame, and rendering glyphs was the largest part of a frame."""
+    global _text_font_class
+    if _text_font_class is None:
+        from PIL import ImageFont
+
+        class TextFont(ImageFont.FreeTypeFont):
+            LIMIT = 4096
+
+            def getmask2(self, text, mode="", *args, **kwargs):
+                key = (text, mode, args, tuple(sorted(kwargs.items(), key=lambda kv: kv[0])))
+                try:
+                    return self.rendered[key]
+                except (AttributeError, TypeError, KeyError):
+                    pass
+                result = super().getmask2(text, mode, *args, **kwargs)
+                try:
+                    cache = self.__dict__.setdefault("rendered", {})
+                    if len(cache) >= self.LIMIT:
+                        cache.clear()  # clocks and timestamps keep changing
+                    cache[key] = result
+                except TypeError:  # an unhashable argument: draw uncached
+                    pass
+                return result
+
+            def font_variant(self, **kwargs):
+                return text_font(super().font_variant(**kwargs))
+
+        _text_font_class = TextFont
+    if not isinstance(font, _text_font_class):
+        font.__class__ = _text_font_class
+    return font
 LOOP_WHOLE_CLIP = 120  # seconds; shorter clips loop from their start
 LOOP_LEAD_IN = 10
 ROTATE_ACTIONS = {"↻ Rotate clockwise": 90, "↺ Rotate counter-clockwise": 270}
@@ -547,6 +586,8 @@ class Wall:
         self.maximized = None
         self.fitted = {}         # scaled pictures kept from the last frame
         self.variants = {}       # fonts at other sizes
+        self.canvas_image = None # the frame, reused (see canvas())
+        self.pixels = None
         self.event_signature = self.clip_signature = None
         # How each camera's picture is turned (rotation.json, right-click).
         self.rotation_file = rotation_path() if layout_path else None
@@ -1115,6 +1156,23 @@ class Wall:
         second = math.floor(at)
         return [r[2:8] for r in rows or [] if r[0] == camera and second - 1 <= r[1] <= second]
 
+    def canvas(self, w, h):
+        """The frame to draw on, cleared, kept from frame to frame. Its
+        pixels are `self.pixels`, which the terminal is given directly."""
+        from PIL import Image
+
+        if self.canvas_image is None or self.canvas_image.size != (w, h):
+            buffer = bytearray(w * h * 4)
+            image = Image.frombuffer("RGBA", (w, h), buffer, "raw", "RGBA", 0, 1)
+            image.readonly = 0  # draw into `buffer` itself
+            image.putpixel((0, 0), (1, 2, 3, 4))
+            if buffer[:4] != b"\x01\x02\x03\x04":  # a Pillow that copied it
+                image, buffer = Image.new("RGBA", (w, h)), None
+            self.canvas_image = image
+            self.pixels = None if buffer is None else (C.c_ubyte * len(buffer)).from_buffer(buffer)
+        self.canvas_image.paste(BACKGROUND, (0, 0, w, h))
+        return self.canvas_image
+
     def variant(self, font, size):
         """`font` at another size, made once (a font load is not cheap)."""
         key = (font.path, font.size, size)
@@ -1339,8 +1397,10 @@ class Wall:
 
         if self.saver_on:
             return self.draw_saver(w, h, font)
-        # Drawn straight in the terminal's RGBA: no conversion per frame.
-        im = Image.new("RGBA", (w, h), "#10171c")
+        font = text_font(font)
+        # Drawn straight in the terminal's RGBA, into memory the terminal
+        # reads as it is: no conversion and no copy per frame.
+        im = self.canvas(w, h)
         d = ImageDraw.Draw(im)
         unit = font.size
         line = unit + 12
@@ -2245,7 +2305,7 @@ def run(sources, config_path=CONFIG):
             # Opening a font by name searches the font folders: once per size.
             font = fonts.get(size) or fonts.setdefault(size, ImageFont.truetype("DejaVuSans.ttf", size))
             frame = wall.draw(w.value, h.value, font)
-            pixels = frame.tobytes()
+            pixels = wall.pixels if frame is wall.canvas_image and wall.pixels else frame.tobytes()
             del frame
             if not t.display_frame(pixels, w.value, h.value):
                 break

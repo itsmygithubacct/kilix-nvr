@@ -652,6 +652,28 @@ class DisplayTests(unittest.TestCase):
             finally:
                 wall.pool.shutdown()
 
+    def test_frame_reuses_its_canvas_and_rendered_text(self):
+        src = Mock(api="")
+        src.archive.side_effect = {"cameras": ["gate"], "events": [], "subjects": [],
+                                   "findings": []}.__getitem__
+        wall = display.Wall(src)
+        try:
+            wall.results["Kilix cameras"] = ["gate"]
+            wall.tick()
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            first = wall.draw(640, 480, font)
+            self.assertIsNotNone(wall.pixels)  # the terminal reads the canvas itself
+            self.assertEqual(bytes(wall.pixels), first.tobytes())
+            drawn = first.tobytes()
+            again = wall.draw(640, 480, font)
+            self.assertIs(again, first)
+            self.assertEqual(again.tobytes(), drawn)  # cleared, then the same frame
+            self.assertTrue(font.rendered)  # labels rendered once, then reused
+            self.assertEqual(wall.draw(320, 240, font).size, (320, 240))
+            self.assertEqual(len(wall.pixels), 320 * 240 * 4)
+        finally:
+            wall.pool.shutdown()
+
     def test_screensaver_choice_and_settings(self):
         import screensaver
         findings = [("a", 9, "rat", "pestbook"), ("b", 8, "rat", "pestbook"),
