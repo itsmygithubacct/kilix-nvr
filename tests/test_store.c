@@ -212,8 +212,9 @@ test_queries_filter(void)
 
     /* Reports what exists, not what fitted. */
     knvr_query_init(&query);
-    CHECK(knvr_store_events(store, &query, events, 2u, &count));
-    CHECK(count == 5u);
+    size_t matches;
+    CHECK(knvr_store_events_counted(store, &query, events, 2u, &count, &matches));
+    CHECK(count == 2u && matches == 5u);
     knvr_store_close(store);
     return true;
 }
@@ -688,12 +689,55 @@ static bool test_retained_identity(void)
     return true;
 }
 
+static bool stop_listing;
+
+static int interrupt_listing(unsigned kind, void *ctx, void *statement, void *unused)
+{
+    (void)kind;
+    (void)unused;
+    if (stop_listing && strstr(sqlite3_sql(statement), "SELECT id, camera, started")) {
+        stop_listing = false;
+        sqlite3_interrupt(ctx);
+    }
+    return 0;
+}
+
+static int install_interrupt(sqlite3 *db, char **message, const sqlite3_api_routines *api)
+{
+    (void)message;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_ROW, interrupt_listing, db);
+}
+
+static bool test_read_status(void)
+{
+    knvr_store *store;
+    CHECK(sqlite3_auto_extension((void (*)(void))install_interrupt) == SQLITE_OK);
+    CHECK(fresh(&store));
+    sqlite3_cancel_auto_extension((void (*)(void))install_interrupt);
+    for (int i = 0; i < 3; i++) {
+        int64_t id;
+        CHECK(knvr_store_event_open(store, "cam1", KNVR_TRIGGER_MOTION, NOW+i, &id));
+        CHECK(knvr_store_event_close(store, id, NOW+i+1));
+    }
+    size_t count;
+    knvr_event event;
+    stop_listing = true;
+    CHECK(!knvr_store_events(store, NULL, &event, 1, &count));
+    CHECK(count == 0);
+    CHECK(knvr_store_events(store, NULL, &event, 1, &count));
+    CHECK(count == 1);
+    knvr_store_close(store);
+    return true;
+}
+
 int
 main(void)
 {
     static const test_case tests[] = {
         {"test_concurrent_cap", test_concurrent_cap},
         {"test_retained_identity", test_retained_identity},
+        {"test_read_status", test_read_status},
         {"an event opens once", test_an_event_opens_once},
         {"stale events are closed", test_stale_events_are_closed},
         {"the best detection rides on the event",

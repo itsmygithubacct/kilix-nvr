@@ -654,7 +654,8 @@ bool knvr_store_objects(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading objects");
     if (count != NULL) {
         *count = total;
     }
@@ -738,7 +739,8 @@ bool knvr_store_pulse_series(
         if (motion > out[bucket].motion) { out[bucket].motion = motion; }
         if (audio > out[bucket].audio) { out[bucket].audio = audio; }
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading pulse series");
     return true;
 }
 
@@ -770,15 +772,16 @@ static void read_event(sqlite3_stmt *statement, knvr_event *out)
                    label != NULL ? (const char *)label : "");
 }
 
-bool knvr_store_events(
+bool knvr_store_events_counted(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
-    size_t capacity, size_t *count)
+    size_t capacity, size_t *count, size_t *matches)
 {
     knvr_store *mutable_store = (knvr_store *)store;
     knvr_query defaults;
     sqlite3_stmt *statement = NULL;
     size_t total = 0u;
 
+    if (matches) *matches = 0u;
     if (count != NULL) {
         *count = 0u;
     }
@@ -818,11 +821,20 @@ bool knvr_store_events(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading events");
     if (count != NULL) {
-        *count = total;
+        *count = out == NULL ? 0u : (total < capacity ? total : capacity);
     }
+    if (matches) *matches = total;
     return true;
+}
+
+bool knvr_store_events(
+    const knvr_store *store, const knvr_query *query, knvr_event *out,
+    size_t capacity, size_t *count)
+{
+    return knvr_store_events_counted(store, query, out, capacity, count, NULL);
 }
 
 bool knvr_store_recent_detections(
@@ -873,7 +885,8 @@ bool knvr_store_recent_detections(
                        zone != NULL ? (const char *)zone : "");
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading recent detections");
     if (count != NULL) {
         *count = total;
     }
@@ -923,7 +936,8 @@ bool knvr_store_detections(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading detections");
     if (count != NULL) {
         *count = total;
     }
@@ -965,7 +979,8 @@ bool knvr_store_media(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading media");
     if (count != NULL) {
         *count = total;
     }
@@ -1259,7 +1274,8 @@ bool knvr_store_snapshots(
     while (found < capacity && sqlite3_step(statement) == SQLITE_ROW) {
         read_snapshot(statement, &out[found++]);
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading snapshots");
     if (count != NULL) {
         *count = found;
     }
@@ -1303,7 +1319,8 @@ bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
         (void)snprintf(out[found++], 64, "%s",
                        name != NULL ? (const char *)name : "");
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading snapshot cameras");
     if (count != NULL) {
         *count = found;
     }
@@ -1345,7 +1362,8 @@ bool knvr_store_finding_repeats(const knvr_store *store,
     (void)sqlite3_bind_int64(statement, 4, finding->at - repeat);
     (void)sqlite3_bind_int64(statement, 5, finding->at + repeat);
     *repeats = sqlite3_step(statement) == SQLITE_ROW;
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading finding repeats");
     return true;
 }
 
@@ -1463,7 +1481,8 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading findings");
     if (count != NULL) {
         *count = total;
     }
@@ -1651,7 +1670,8 @@ bool knvr_store_swept(const knvr_store *store, const char *camera,
     (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
     *done = sqlite3_step(statement) == SQLITE_ROW;
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading swept");
     return true;
 }
 

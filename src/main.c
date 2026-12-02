@@ -918,7 +918,8 @@ static int command_events(int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
-    if (!knvr_store_events(store, &query, events, 256u, &count)) {
+    size_t matches = 0;
+    if (!knvr_store_events_counted(store, &query, events, 256u, &count, &matches)) {
         (void)fprintf(stderr, "kilix-nvr: cannot query events\n");
         knvr_store_close(store);
         return 1;
@@ -953,8 +954,8 @@ static int command_events(int argc, char **argv)
                      (long long)event->id, event->camera, started, lasted,
                      (long long)event->motion_frames, best);
     }
-    if (count > 256u) {
-        (void)printf("... and %zu more\n", count - 256u);
+    if (matches > count) {
+        (void)printf("... and %zu more\n", matches - count);
     }
     knvr_store_close(store);
     return 0;

@@ -181,6 +181,11 @@ bool knvr_store_events(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
     size_t capacity, size_t *count);
 
+/* Also report total matches within the query limit for paged displays. */
+bool knvr_store_events_counted(
+    const knvr_store *store, const knvr_query *query, knvr_event *out,
+    size_t capacity, size_t *count, size_t *matches);
+
 typedef struct knvr_media {
     char kind[KNVR_STORE_LABEL_MAX];
     char path[KNVR_STORE_PATH_MAX];
