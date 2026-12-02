@@ -206,6 +206,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	python3 tests/test_view_terminal.py resize "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py hangup "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py keys "$(COMMAND)"; \
+	python3 tests/test_lifecycle.py "$(COMMAND)"; \
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	$(WALL_TEST_ENV) python3 tests/test_display.py "$(COMMAND)"; \
 	sh tests/test_wall_module_objects.sh "$(DISPLAY_DIR)/terminal.so"; \
