@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,22 @@ print(json.dumps([os.getcwd() in map(os.path.abspath, sys.path),
                 with self.subTest(dataset=unexpected), self.assertRaises(training.Problem):
                     job.trainer()
                 job.sync.assert_not_called()
+
+
+    def test_frigate_response_budget(self):
+        class Oversized(io.BytesIO):
+            def read(self, size=-1):
+                if size <= 0 or size > 32 * 1024 * 1024 + 1:
+                    raise AssertionError("unbounded response read")
+                return b"x" * size
+
+        for raw in (False, True):
+            with self.subTest(raw=raw), patch.object(display.urllib.request, "urlopen",
+                    side_effect=[Oversized(), io.BytesIO(b"{}")]):
+                with self.assertRaisesRegex(ValueError, "too large"):
+                    display.request("https://example.invalid", raw=raw)
+                self.assertEqual(display.request("https://example.invalid", raw=raw),
+                                 b"{}" if raw else {})
 
 
 if __name__ == "__main__":

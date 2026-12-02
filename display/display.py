@@ -78,8 +78,13 @@ def rotate_box(degrees, x, y, w, h):
 def request(url, params=None, raw=False):
     if params:
         url += "?" + urllib.parse.urlencode(params)
+    # Full-resolution previews and recording inventories have different bounds.
+    limit = 8 * 1024 * 1024 if raw else 32 * 1024 * 1024
     with urllib.request.urlopen(url, timeout=10) as response:
-        return response.read() if raw else json.load(response)
+        body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("Frigate response too large")
+    return body if raw else json.loads(body)
 
 
 TIMELAPSE_FPS = 8
