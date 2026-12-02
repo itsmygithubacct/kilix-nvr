@@ -1540,8 +1540,9 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
          * it has motion, and a busy driveway starves a quiet doorway of
          * the one thing that would say a person was at it.
          */
+        const size_t first = turn;
         for (size_t n = 0u; n < count; n++) {
-            const size_t i = (turn + n) % count;
+            const size_t i = (first + n) % count;
             bool took = offered;
 
             if (runs[i].watch == NULL) {

@@ -461,6 +461,23 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                              [(1700000001, 1700000006)])
             self.assertEqual(db.execute("SELECT count(*) FROM detection").fetchone()[0], 1)
 
+    def test_shared_detector_visits_each_of_three_cameras_once_per_pass(self):
+        for name in ("cam2", "cam3"):
+            with self.sources.open("a") as stream:
+                stream.write(f'[camera "{name}"]\nmain = rtsp://example.invalid/{name}\n')
+            self.command("add", name)
+        for name in ("cam1", "cam2", "cam3"):
+            self.command("set", name, "record=off", "detect=always")
+        self.env["KILIX_OBJECT_DETECTOR"] = str(Path(__file__).with_name("fake_detect.py").resolve())
+        run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
+                              "--seconds", "15"], env={**self.env, "FIXTURE_FAIRNESS": "1"},
+                             text=True, capture_output=True, check=True, timeout=10)
+        self.assertNotIn("duplicate camera visit", run.stderr)
+        offers = [line for line in run.stderr.splitlines() if line.startswith("offered ")]
+        self.assertGreaterEqual(len(offers), 6)
+        for i in range(0, 6, 3):
+            self.assertEqual(len(set(offers[i:i+3])), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

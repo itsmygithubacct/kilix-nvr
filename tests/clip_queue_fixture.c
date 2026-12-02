@@ -1,5 +1,6 @@
 /* Advance one recorder second per loop, keeping rotation pending throughout. */
 #include "knvr_watch.h"
+#include "kilix_object_detect.h"
 #include "knvr_clip.h"
 #include <time.h>
 #include <stdio.h>
@@ -47,6 +48,8 @@ time_t __wrap_time(time_t *out)
 int __wrap_nanosleep(const struct timespec *req, struct timespec *remaining)
 {
     if (req->tv_sec == 0 && req->tv_nsec == 20000000) {
+        if (getenv("FIXTURE_FAIRNESS") != NULL)
+            (void)__real_nanosleep(&(struct timespec){0, 5000000}, NULL);
         tick++;
         return 0;
     }
@@ -58,6 +61,22 @@ bool __wrap_knvr_watch_step(knvr_watch *watch, const uint8_t **frame,
     static const uint8_t pixels[640 * 360 * 4];
     (void)watch;
     if (getenv("FIXTURE_STALLED_VIDEO") != NULL) return false;
+    if (getenv("FIXTURE_FAIRNESS") != NULL) {
+        static const knvr_watch *known[3];
+        static uint8_t pictures[3][640 * 360 * 4];
+        static time_t visited[3] = {-1, -1, -1};
+        size_t i = 0;
+        while (i < 3 && known[i] && known[i] != watch) i++;
+        if (i == 3 || !capacity) return false;
+        known[i] = watch;
+        if (visited[i] == tick) fputs("duplicate camera visit\n", stderr);
+        visited[i] = tick;
+        pictures[i][0] = (uint8_t)i;
+        *frame = pictures[i];
+        *count = 1;
+        boxes[0] = (knvr_box){100,100,40,40};
+        return true;
+    }
     *frame = pixels;
     *count = (tick % 7 == 0 && capacity > 0) ? 1u : 0u;
     if (getenv("FIXTURE_POLL_RATE") != NULL) *count = tick == 0 ? 1u : 0u;
@@ -146,4 +165,18 @@ void __wrap_knvr_watch_stop(knvr_watch *watch)
     __real_knvr_watch_stop(watch);
     if (phase != NULL && waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD)
         fputs("writers reaped\n", stderr);
+}
+
+bool __wrap_kod_detect_regions(kod_detector *detector, const uint8_t *frame,
+    int width, int height, const kod_rect *regions, size_t region_count,
+    kod_box *out, size_t capacity, size_t *count);
+bool __wrap_kod_detect_regions(kod_detector *detector, const uint8_t *frame,
+    int width, int height, const kod_rect *regions, size_t region_count,
+    kod_box *out, size_t capacity, size_t *count)
+{
+    (void)detector; (void)width; (void)height; (void)regions; (void)region_count;
+    (void)out; (void)capacity;
+    fprintf(stderr, "offered %u\n", (unsigned)frame[0]);
+    *count = 0;
+    return true;
 }
