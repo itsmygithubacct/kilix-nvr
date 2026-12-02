@@ -198,5 +198,18 @@ class Retention(unittest.TestCase):
         self.assertIn("1.0 MB", self.run_cli("prune").stdout)
         self.assertFalse(path.exists())
 
+
+    def test_identity(self):
+        old = self.now - 20 * DAY
+        first = self.event(old, old + 5)
+        with self.db:
+            self.db.execute("INSERT INTO snapshot(event,camera,at,path) VALUES(?,?,?,?)",
+                            (first, "cam1", old, "original.png"))
+        self.run_cli("prune")
+        second = self.event(self.now, self.now + 5, "cam2")
+        self.assertGreater(second, first)
+        self.assertNotEqual(self.run_cli("snapshot", second, check=False).returncode, 0)
+        self.assertEqual(self.run_cli("snapshot", first).stdout.strip(), "original.png")
+
 if __name__ == "__main__":
     unittest.main()

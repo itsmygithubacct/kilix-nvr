@@ -668,11 +668,32 @@ static bool test_concurrent_cap(void)
     return true;
 }
 
+static bool test_retained_identity(void)
+{
+    knvr_store *store = NULL;
+    sqlite3 *db = NULL;
+    CHECK(fresh(&store));
+    knvr_store_close(store);
+    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
+    /* Simulate an upgrade from a store whose last event already expired. */
+    CHECK(sqlite3_exec(db, "DROP TABLE IF EXISTS event_serial;"
+        "INSERT INTO snapshot(event,camera,at,path) VALUES(41,'cam1',1,'original.png')",
+        NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    CHECK(knvr_store_open(&store, STORE));
+    int64_t next;
+    CHECK(knvr_store_event_open(store, "cam2", KNVR_TRIGGER_MOTION, NOW, &next));
+    CHECK(next > 41);
+    knvr_store_close(store);
+    return true;
+}
+
 int
 main(void)
 {
     static const test_case tests[] = {
         {"test_concurrent_cap", test_concurrent_cap},
+        {"test_retained_identity", test_retained_identity},
         {"an event opens once", test_an_event_opens_once},
         {"stale events are closed", test_stale_events_are_closed},
         {"the best detection rides on the event",

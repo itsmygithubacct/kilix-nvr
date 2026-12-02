@@ -55,7 +55,7 @@ static const char SCHEMA[] =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA foreign_keys=ON;"
     "CREATE TABLE IF NOT EXISTS event ("
-    "  id INTEGER PRIMARY KEY,"
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  camera TEXT NOT NULL,"
     "  started INTEGER NOT NULL,"
     "  ended INTEGER NOT NULL DEFAULT 0,"
@@ -259,6 +259,22 @@ bool knvr_store_open(knvr_store **out, const char *path)
         free(store);
         return false;
     }
+    /* Older databases used a reusable rowid. Preserve the high-water mark
+     * without rebuilding live tables or disturbing their foreign keys. */
+    if (sqlite3_exec(store->db,
+        "CREATE TABLE IF NOT EXISTS event_serial(slot INTEGER PRIMARY KEY, value INTEGER NOT NULL);"
+        "INSERT OR IGNORE INTO event_serial SELECT 1,MAX("
+        " COALESCE((SELECT MAX(id) FROM event),0),"
+        " COALESCE((SELECT MAX(event) FROM snapshot),0),"
+        " COALESCE((SELECT MAX(event) FROM finding),0)) "
+        "WHERE NOT EXISTS(SELECT 1 FROM event_serial WHERE slot=1);"
+        "CREATE TRIGGER IF NOT EXISTS advance_event_serial AFTER INSERT ON event BEGIN "
+        " UPDATE event_serial SET value=MAX(value,NEW.id) WHERE slot=1; END;",
+        NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(store->db);
+        free(store);
+        return false;
+    }
     *out = store;
     return true;
 }
@@ -315,8 +331,8 @@ bool knvr_store_event_open(
     }
     if (sqlite3_prepare_v2(
             store->db,
-            "INSERT INTO event (camera, started, trigger, motion_frames) "
-            "VALUES (?1, ?2, ?3, 1);",
+            "INSERT INTO event (id, camera, started, trigger, motion_frames) "
+            "SELECT value+1, ?1, ?2, ?3, 1 FROM event_serial WHERE slot=1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot open an event");
     }
