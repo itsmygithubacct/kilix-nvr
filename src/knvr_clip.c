@@ -168,8 +168,10 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
     char clips[KNVR_PATH_MAX];
 
     if (event == NULL ||
-        !knvr_clip_segment_covering(event->camera, event->started, segment,
-                                    segment_size)) {
+        (!knvr_clip_segment_covering(event->camera, event->started - PREROLL_SECONDS,
+                                     segment, segment_size) &&
+         !knvr_clip_segment_covering(event->camera, event->started, segment,
+                                     segment_size))) {
         return false;
     }
     if (!knvr_paths_subdir(clips, sizeof(clips), "clips") ||
@@ -177,29 +179,60 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
                  (long long)event->id) < 0) {
         return false;
     }
-    *offset = 0;
-    {
-        const char *slash = strrchr(segment, '/');
-        time_t started = 0;
-
-        if (slash != NULL && segment_started(slash + 1, &started)) {
-            const long into = (long)(event->started - started);
-
-            *offset = into > PREROLL_SECONDS ? into - PREROLL_SECONDS : 0;
-        }
-    }
-    *duration = (long long)((event->ended > event->started
-                                 ? event->ended - event->started
-                                 : PREROLL_SECONDS) +
-                            PREROLL_SECONDS);
+    time_t first;
+    const char *name = strrchr(segment, '/');
+    if (name == NULL || !segment_started(name + 1, &first)) return false;
+    int64_t from = event->started - PREROLL_SECONDS;
+    if (from < (int64_t)first) from = (int64_t)first;
+    *offset = (long)(from - first);
+    *duration = (event->ended > event->started ? event->ended :
+                 event->started + PREROLL_SECONDS) - from;
     return true;
+}
+
+/* The concat demuxer resolves each source explicitly, including the first
+ * segment's keyframe-aligned seek. Its manifest is private to the encoder. */
+static bool clip_manifest(FILE *list, const char *first, long offset, int64_t end)
+{
+    char directory[KNVR_PATH_MAX];
+    const char *slash = strrchr(first, '/');
+    if (slash == NULL || strchr(first, '\n') || strchr(first, '\r')) return false;
+    size_t length = (size_t)(slash - first);
+    memcpy(directory, first, length);
+    directory[length] = '\0';
+    struct dirent **entries = NULL;
+    int count = scandir(directory, &entries, NULL, alphasort);
+    if (count < 0) return false;
+    bool started = false;
+    for (int i = 0; i < count; i++) {
+        const char *name = entries[i]->d_name;
+        time_t at;
+        if (strcmp(name, slash + 1) == 0) started = true;
+        if (started && segment_started(name, &at) && (int64_t)at < end &&
+            !strchr(name, '\n') && !strchr(name, '\r')) {
+            char path[KNVR_PATH_MAX];
+            int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
+            if (n >= 0 && (size_t)n < sizeof(path)) {
+                fputs("file 'file:", list);
+                for (const char *c = path; *c; c++) {
+                    if (*c == '\'') fputs("'\\''", list);
+                    else fputc(*c, list);
+                }
+                fputs("'\n", list);
+                if (strcmp(name, slash + 1) == 0 && offset > 0)
+                    fprintf(list, "inpoint %ld\n", offset);
+            }
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    return started && !ferror(list) && fseek(list, 0, SEEK_SET) == 0;
 }
 
 pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
 {
     char segment[KNVR_PATH_MAX];
     char output[KNVR_PATH_MAX];
-    char start[32];
     char duration[32];
     long offset = 0;
     long long seconds = 0;
@@ -209,7 +242,6 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
                   &offset, &seconds)) {
         return -1;
     }
-    (void)snprintf(start, sizeof(start), "%ld", offset);
     (void)snprintf(duration, sizeof(duration), "%lld", seconds);
     child = fork();
     if (child < 0) {
@@ -226,8 +258,14 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
         close(fd);
         pid_t encoder = fork();
         if (encoder == 0) {
+            FILE *list = tmpfile();
+            int64_t end = event->ended > event->started ? event->ended :
+                          event->started + PREROLL_SECONDS;
+            if (list == NULL || !clip_manifest(list, segment, offset, end) ||
+                dup2(fileno(list), STDIN_FILENO) < 0) _exit(1);
             (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
-                         "-nostdin", "-ss", start, "-i", segment, "-t", duration,
+                         "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",
+                         "file,pipe", "-i", "pipe:0", "-t", duration,
                          "-c", "copy", "-f", "matroska", "-y", temporary, (char *)NULL);
             _exit(127);
         }

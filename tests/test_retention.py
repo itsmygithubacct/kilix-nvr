@@ -75,5 +75,19 @@ class Retention(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(self.db.execute("SELECT * FROM media").fetchall(), rows)
 
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_rotation(self):
+        self.segment(self.now, "red")
+        self.segment(self.now + 20, "blue")
+        event = self.event(self.now + 15, self.now + 28)
+        clip = self.run_cli("clip", event).stdout.strip()
+        frames = subprocess.check_output(["ffmpeg", "-v", "error", "-i", clip,
+                                          "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                                          "-f", "rawvideo", "-threads", "1", "-"])
+        self.assertEqual(len(frames), 23 * 3)
+        self.assertGreater(frames[0], frames[2])
+        self.assertGreater(frames[-1], frames[-3])
+
 if __name__ == "__main__":
     unittest.main()
