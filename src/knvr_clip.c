@@ -307,10 +307,12 @@ bool knvr_clip_finish(knvr_store *store, pid_t child, int64_t event_id,
         return true;    /* gone, and not ours to mourn */
     }
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && path != NULL) {
-        (void)knvr_store_add_media(store, event_id, "clip", path);
-        if (ok != NULL) {
-            *ok = true;
+        bool registered = knvr_store_add_media(store, event_id, "clip", path);
+        if (!registered) {
+            fprintf(stderr, "kilix-nvr: clip saved at %s, registration failed: %s\n",
+                    path, knvr_store_error(store) ? knvr_store_error(store) : "store unavailable");
         }
+        if (ok != NULL) *ok = registered;
     }
     return true;
 }

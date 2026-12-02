@@ -484,7 +484,7 @@ bool knvr_store_add_media(
     (void)sqlite3_bind_int64(statement, 4, bytes);
     ok = sqlite3_step(statement) == SQLITE_DONE;
     sqlite3_finalize(statement);
-    return ok;
+    return ok || fail_sqlite(store, "cannot register media");
 }
 
 /* -------------------------------- objects ------------------------------- */

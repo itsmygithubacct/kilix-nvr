@@ -107,5 +107,22 @@ class Retention(unittest.TestCase):
         self.assertTrue(old.exists())
         self.assertEqual(accounting(), (2, 1024**2))
 
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_registration(self):
+        self.segment(self.now)
+        event = self.event(self.now + 2, self.now + 8)
+        with self.db:
+            self.db.execute("CREATE TRIGGER reject_media BEFORE INSERT ON media BEGIN "
+                            "SELECT RAISE(ABORT,'registration refused'); END")
+        result = self.run_cli("clip", event, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("registration refused", result.stderr)
+        self.assertTrue((self.home / "clips" / f"cam1-{event}.mkv").stat().st_size)
+        with self.db:
+            self.db.execute("DROP TRIGGER reject_media")
+        self.run_cli("clip", event)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM media").fetchone(), (1,))
+
 if __name__ == "__main__":
     unittest.main()
