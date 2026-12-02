@@ -2354,6 +2354,13 @@ def box_guide(t, wall, pixels):
         time.sleep(max(0, 1 / 120 - (time.monotonic() - started)))
 
 
+def manager_command(host, binary, args):
+    if host:
+        return ["ssh", "-t", "-oBatchMode=yes", "--", host,
+                'PATH="$HOME/.local/bin:$PATH" ' + shlex.join(["kilix-nvr", *args])]
+    return [binary, *args]
+
+
 def run(sources, config_path=CONFIG):
     from PIL import ImageFont
 
@@ -2394,18 +2401,7 @@ def run(sources, config_path=CONFIG):
                             wall.save_as(command[1], command[2])
                             continue
                         args = ["camera", "tui"] + ([command[1], "--action", command[0]] if command else [])
-                        cmd = (
-                            [
-                                "ssh",
-                                "-t",
-                                "-oBatchMode=yes",
-                                "--",
-                                sources.host,
-                                shlex.join(["kilix", "nvr", *args]),
-                            ]
-                            if sources.host
-                            else [binary, *args]
-                        )
+                        cmd = manager_command(sources.host, binary, args)
                         if subprocess.run(cmd).returncode:
                             wall.message("Camera action could not be completed.")
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:

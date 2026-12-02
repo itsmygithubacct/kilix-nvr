@@ -22,6 +22,18 @@ from PIL import Image, ImageFont
 
 
 class DisplayTests(unittest.TestCase):
+    def test_remote_manager_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / ".local/bin"
+            bindir.mkdir(parents=True)
+            (bindir / "kilix-nvr").symlink_to(BINARY)
+            args = display.manager_command("example.invalid", str(BINARY), ["camera", "tui", "--help"])
+            self.assertEqual(args[:5], ["ssh", "-t", "-oBatchMode=yes", "--", "example.invalid"])
+            result = subprocess.run(["sh", "-c", args[-1]], env={"HOME": tmp, "PATH": "/usr/bin:/bin"},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
     def test_missing_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = subprocess.run([BINARY, "display", "--inside", "--config", Path(tmp)/"absent.json"],
