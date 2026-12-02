@@ -107,6 +107,20 @@ class DisplayTests(unittest.TestCase):
                 with patch.object(time, "time", return_value=106):
                     self.assertEqual(wall.boxes_at("cam1")[0][0], "pets: cat")
 
+    def test_maximize_during_playback(self):
+        wall = display.Wall(Mock())
+        wall.names = ["cam1"]
+        wall.events = []
+        wall.local_events = set()
+        row = (100, 110, "Recording", "sample.mkv", "Kilix")
+        wall.player.play = Mock()
+        wall.open_recording("cam1", row)
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+        for _ in range(2):
+            wall.toggle_maximized("recordings")
+            wall.draw(1000, 800, font)
+            self.assertEqual(wall.selected, row)
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(

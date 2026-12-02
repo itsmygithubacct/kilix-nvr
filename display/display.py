@@ -1495,7 +1495,9 @@ class Wall:
                 del self.media_targets[saved[3]:]
 
         begin("camera")
-        if self.camera:
+        if self.maximized not in (None, "camera"):
+            self.camera_labels = []
+        elif self.camera:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
