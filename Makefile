@@ -69,7 +69,6 @@ OBJECTS := \
 	$(BUILD_DIR)/knvr_paths.o \
 	$(BUILD_DIR)/knvr_png.o \
 	$(BUILD_DIR)/knvr_clip.o \
-	$(BUILD_DIR)/knvr_command.o \
 	$(BUILD_DIR)/knvr_config.o \
 	$(BUILD_DIR)/knvr_custom.o \
 	$(BUILD_DIR)/knvr_review.o \
@@ -128,8 +127,9 @@ $(BUILD_DIR) $(BUILD_DIR)/vendor:
 $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(DEPFLAGS) $(CFLAGS) -c $< -o $@
 
-$(STATIC_LIB): $(OBJECTS)
-	$(AR) rcs $@ $^
+$(STATIC_LIB): $(OBJECTS) Makefile
+	rm -f $@
+	$(AR) rcs $@ $(OBJECTS)
 
 # vpath lets one rule cover vendored sources from several trees.
 vpath %.c $(sort $(dir $(VENDOR_SOURCES)))

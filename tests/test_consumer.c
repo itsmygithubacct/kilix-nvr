@@ -35,10 +35,11 @@ static time_t replay_time(time_t *out)
 static void pause_step(void) { const struct timespec t = {0, 10000000}; nanosleep(&t, NULL); }
 static bool open_sound(camera_run *run, const char *mode, float fallback)
 {
-    const char *args[] = {"python3", "tests/fixture_providers.py", mode, NULL};
+    char command[128];
+    snprintf(command, sizeof(command), "python3 tests/fixture_providers.py %s", mode);
+    CHECK(setenv("KILIX_SOUND_CLASSIFIER", command, 1) == 0);
     ksd_options opts;
     ksd_options_init(&opts);
-    opts.argv = args;
     opts.min_score = fallback;
     opts.timeout_seconds = 1;
     opts.log_path = "build/integration-audio.log";
@@ -78,12 +79,12 @@ static bool shared_consumers(void)
     knvr_object objects[4];
     size_t count = 0;
     bool offered = false;
-    const char *args[] = {"python3", "tests/fixture_providers.py", "object", NULL};
+    CHECK(setenv("KILIX_OBJECT_DETECTOR", "python3 tests/fixture_providers.py object", 1) == 0);
     kmask *mask = NULL;
     init_run(&run);
     CHECK(knvr_store_open(&store, ":memory:"));
     CHECK(knvr_tracker_create(&run.tracker, NULL));
-    kod_options_init(&opts); opts.argv = args; opts.timeout_seconds = 2;
+    kod_options_init(&opts); opts.timeout_seconds = 2;
     CHECK(kod_open(&detector, &opts));
     knvr_run_options_init(&runopts);
     camera_step(&run, detector, &job, NULL, store, &runopts, &offered);
