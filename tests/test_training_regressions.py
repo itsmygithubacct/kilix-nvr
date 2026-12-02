@@ -417,5 +417,38 @@ class Regression(unittest.TestCase):
             mgr.apply()
         self.assertTrue(mgr.list()["cam1"]["stream"])
 
+    def test_switch_waits_for_active_pull(self):
+        p = self.project()
+        q = self.project("second")
+        app = train_ui.App.__new__(train_ui.App)
+        app.project = training.Project(p.name)
+        app.project_var, app.detector_var, app.sight_tree = Mock(), Mock(), Mock()
+        app.sight_tree.get_children.return_value = ()
+        app.mode_vars, app.refresh_install, app.refresh = {}, Mock(), Mock()
+        app.root = Mock()
+        captured = app.project
+        entered, release = threading.Event(), threading.Event()
+        def fetch(action, *args):
+            if action == "candidates":
+                return [dict(offset=0, path="sample", at=1, kind="motion")]
+            entered.set()
+            release.wait(5)
+            return picture()
+        worker = threading.Thread(target=captured.pull, args=(SimpleNamespace(archive=fetch), "cam1", 0, 2))
+        app.task = (worker, threading.Event(), "pull")
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            app.open(q.name)
+            self.assertIs(app.project, captured)
+        finally:
+            release.set()
+            worker.join()
+        app.root.after.call_args.args[1]()
+        self.addCleanup(app.project.close)
+        self.assertEqual(app.project.name, q.name)
+        self.assertEqual(len(p.images()), 1)
+        self.assertEqual(len(q.images()), 0)
+
 if __name__ == "__main__":
     unittest.main()

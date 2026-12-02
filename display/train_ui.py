@@ -168,10 +168,18 @@ class App:
         self.root.after(700, self.poll)
 
     def open(self, name):
+        if self.task and self.task[0].is_alive():
+            self.project_var.set(self.project.name if self.project else "")
+            if getattr(self, "pending_project", None) is None:
+                self.root.after(100, self.open_pending)
+            self.pending_project = name
+            return
+        self.pending_project = None
         try:
+            project = training.Project(name)
             if self.project:
                 self.project.close()
-            self.project = training.Project(name)
+            self.project = project
         except Problem as exc:
             return self.error(exc)
         self.project_var.set(name)
@@ -182,6 +190,12 @@ class App:
         self.sight_tree.delete(*self.sight_tree.get_children())
         self.image_id = None
         self.refresh()
+
+    def open_pending(self):
+        name = self.pending_project
+        self.pending_project = None
+        if name:
+            self.open(name)
 
     def new_project(self):
         from tkinter import simpledialog
