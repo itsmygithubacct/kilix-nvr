@@ -22,7 +22,7 @@ LDLIBS += -lsqlite3 -lpthread -lm -lpng
 
 # Vendored and pinned.  The terminal stack is reached through kilix-rtsp's
 # own closure rather than pinned again here: both it and kilix-mask already
-# pin the same session, framebuffer, input and soft-raster commits, and a
+# use the same session, framebuffer, input and soft-raster commits, and a
 # second pin of the same module is a second thing to keep in step.
 RTSP := third_party/kilix-rtsp
 MOTION := third_party/kilix-motion-detect
@@ -106,8 +106,8 @@ all: $(COMMAND) $(DISPLAY_OUTPUT) $(TRAIN_OUTPUT) $(MASK_EDITOR)
 
 .PHONY: check-mask-editor
 $(MASK_EDITOR): check-mask-editor
-	$(MAKE) -C $(MASK) BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor) $(abspath $(BUILD_DIR)/mask-editor/kilix-mask)
-	@set -eu; target="$@"; built=$(BUILD_DIR)/mask-editor/kilix-mask; \
+	$(MAKE) -C $(MASK) KTS="$(abspath $(KTS))" SR="$(abspath $(SR))" BUILD_DIR=$(abspath $(BUILD_DIR)/mask-editor-canonical) $(abspath $(BUILD_DIR)/mask-editor-canonical/kilix-mask)
+	@set -eu; target="$@"; built=$(BUILD_DIR)/mask-editor-canonical/kilix-mask; \
 	if test ! -f "$$target" || test "$$built" -nt "$$target"; then \
 		$(INSTALL) -d $(@D); tmp=$$(mktemp "$$target.XXXXXX"); \
 		trap 'rm -f "$$tmp"' EXIT; $(INSTALL) -m 755 "$$built" "$$tmp"; mv -f "$$tmp" "$$target"; \
