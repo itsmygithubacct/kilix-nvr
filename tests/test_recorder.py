@@ -96,6 +96,30 @@ for i in range(200):
                 run.terminate()
                 run.communicate(timeout=5)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_skipped_camera_joins_after_source_appears(self):
+        self.command("add", "cam2")
+        with subprocess.Popen([BINARY, "run", "--no-publish"], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+            try:
+                first = self.nvr / "segments/cam1"
+                deadline = time.monotonic() + 8
+                while not any(first.glob("*.mkv")) and time.monotonic() < deadline:
+                    time.sleep(.1)
+                self.assertTrue(any(first.glob("*.mkv")))
+                with self.sources.open("a") as file:
+                    file.write('[camera "cam2"]\nmain = rtsp://example.invalid/cam2\n')
+                second = self.nvr / "segments/cam2"
+                deadline = time.monotonic() + 6
+                while not any(second.glob("*.mkv")) and time.monotonic() < deadline:
+                    time.sleep(.1)
+                self.assertTrue(any(second.glob("*.mkv")))
+                with sqlite3.connect(self.nvr / "state/events.db") as db:
+                    self.assertGreater(db.execute("SELECT count(*) FROM pulse WHERE camera='cam1'").fetchone()[0], 0)
+            finally:
+                run.terminate()
+                run.communicate(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

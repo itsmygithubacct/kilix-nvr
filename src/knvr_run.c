@@ -171,6 +171,8 @@ typedef struct camera_run {
     /* Held for the lifetime of the watch: knvr_watch_options keeps the
      * pointers rather than copying them. */
     char url[KRTSP_URL_MAX];
+    int start_delay;
+    int64_t start_retry_ms;
     bool archive_pending;
     int archive_delay;
     int64_t archive_retry_ms;
@@ -1277,6 +1279,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     camera_run *waiting = NULL;
     size_t turn = 0u;
     size_t configured = 0u;
+    size_t started = 0u;
     size_t count = 0u;
     time_t deadline;
     struct sigaction action;
@@ -1333,10 +1336,14 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                              : (runs[count].on_view ? " detecting on view"
                                                     : ""),
                          runs[count].ring != NULL ? " published" : "");
-            count++;
+            started++;
+        } else {
+            runs[count].start_delay = 1;
+            runs[count].start_retry_ms = monotonic_ms() + 1000;
         }
+        count++;
     }
-    if (count == 0u) {
+    if (started == 0u) {
         (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
         free(runs);
         knvr_store_close(store);
@@ -1358,7 +1365,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
          * on-view one nobody is watching yet: loading the model takes
          * ninety seconds, and doing that only when a viewer appears would
          * mean the first minute and a half of watching sees nothing. */
-        if (!runs[i].detects && !runs[i].on_view) {
+        if (runs[i].policy.detect == KNVR_DETECT_OFF) {
             continue;
         }
         kod_options_init(&detector_options);
@@ -1456,6 +1463,20 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
             const size_t i = (turn + n) % count;
             bool took = offered;
 
+            if (runs[i].watch == NULL) {
+                const knvr_camera policy = runs[i].policy;
+                const int delay = runs[i].start_delay < 30 ? runs[i].start_delay * 2 : 60;
+
+                if (monotonic_ms() < runs[i].start_retry_ms) {
+                    continue;
+                }
+                if (!camera_start(&runs[i], &policy, options)) {
+                    runs[i].start_delay = delay;
+                    runs[i].start_retry_ms = monotonic_ms() + delay * 1000;
+                    continue;
+                }
+                (void)fprintf(stderr, "kilix-nvr: %s: camera started on retry\n", runs[i].name);
+            }
             camera_step(&runs[i], detector, custom, store, options, &took);
             if (took && !offered) {
                 offered = true;
@@ -1472,6 +1493,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     for (size_t i = 0u; i < count; i++) {
         knvr_watch_stats stats;
 
+        if (runs[i].watch == NULL) continue;
         if (runs[i].event_id != 0) {
             (void)knvr_store_event_close(store, runs[i].event_id,
                                          (int64_t)time(NULL));
