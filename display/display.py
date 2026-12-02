@@ -788,10 +788,15 @@ class Wall:
         rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
         # (id, verdict, the label a person gave) for each finding; verdicts
         # given since the last read stay until the recorder reports them.
-        info = {tuple(row[:4]): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
-        self.finding_boxes = {tuple(row[:4]): row[7:11] for row in rows if len(row) >= 11}
-        for key, pending in self.pending_verdicts.items():
-            if key in info and info[key][1:] != pending[1:]:
+        def key_for(row):
+            return tuple(row[:5] if len(row) > 4 and row[4] else row[:4])
+        info = {key_for(row): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
+        self.finding_boxes = {key_for(row): row[7:11] for row in rows if len(row) >= 11}
+        for fid, pending in self.pending_verdicts.copy().items():
+            key = next((key for key in info if info[key][0] == fid), None)
+            if key is None or info[key] == pending:
+                self.pending_verdicts.pop(fid, None)
+            else:
                 info[key] = pending
         self.finding_info = info
         self.findings = sorted(info, key=lambda r: (-r[1], r[3], r[0], r[2]))
@@ -991,7 +996,7 @@ class Wall:
         self.expanded_detectors.symmetric_difference_update({name})
 
     def open_finding(self, finding):
-        cam, stamp, _label, _detector = finding
+        cam, stamp, _label, _detector = finding[:4]
         self.open(cam, stamp, keep_motion_list=True)
         self.player.loop = True
 
@@ -1010,15 +1015,15 @@ class Wall:
             verdict = "disagree"
         else:
             verdict = "clear"
-        self.pending_verdicts[finding] = (info[0], "" if verdict == "clear" else verdict, label)
-        self.finding_info[finding] = self.pending_verdicts[finding]
+        self.pending_verdicts[info[0]] = (info[0], "" if verdict == "clear" else verdict, label)
+        self.finding_info[finding] = self.pending_verdicts[info[0]]
 
         def send():
             try:
                 self.sources.verdict(info[0], verdict, label)
                 self.message(f"Saved for {finding[3]}: {action} — kept for training")
             except (OSError, subprocess.SubprocessError) as exc:
-                self.pending_verdicts.pop(finding, None)
+                self.pending_verdicts.pop(info[0], None)
                 self.finding_info[finding] = info
                 self.message("Could not save the verdict: " + str(exc))
             self.next["Kilix findings"] = 0
@@ -1780,7 +1785,7 @@ class Wall:
         if not self.custom_rows:
             text(split + pad, custom_top + line + pad, "No custom detections", muted)
         for i, finding in enumerate(self.custom_rows[self.custom_offset:self.custom_offset + self.custom_page]):
-            cam, stamp, label, detector = finding
+            cam, stamp, label, detector = finding[:4]
             y = custom_top + line + pad + (i // card_cols) * custom_step
             left = split + (i % card_cols) * (w - split) // card_cols
             right = split + ((i % card_cols) + 1) * (w - split) // card_cols
@@ -2152,7 +2157,7 @@ def verdict_text(info, label):
 def verdict_options(finding, info, findings):
     """Right-click entries for a custom detection: right, wrong, or another
     of the detector's classes; and undo."""
-    cam, stamp, label, detector = finding
+    cam, stamp, label, detector = finding[:4]
     others = sorted({f[2] for f in findings if f[3] == detector and f[2] != label})
     options = [f"✓ Right: {label}", f"✗ Wrong: not {label}"]
     options += [f"✗ It is {other}" for other in others]

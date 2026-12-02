@@ -50,7 +50,7 @@ def choose(findings, detections, count):
     its last field."""
     latest = {}
     for finding in findings:
-        latest.setdefault(finding[-1], finding)
+        latest.setdefault(finding[3], finding)
     chosen = [("finding", f) for f in list(latest.values())[:count]]
     chosen += [("detection", d) for d in detections[:max(0, count - len(chosen))]]
     return chosen

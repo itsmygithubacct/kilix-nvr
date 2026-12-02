@@ -134,6 +134,23 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_distinct_finding_ids_and_acknowledgment(self):
+        wall = display.Wall(Mock(api=""))
+        key = ("cam1", 100, "cat", "pets")
+        rows = [[*key, i, "", ""] for i in (1, 2)]
+        data = {"Kilix cameras": ["cam1"], "Kilix findings": rows}
+        wall.update = lambda k, *a: data.get(k)
+        wall.tick()
+        self.assertEqual(len(wall.findings), 2)
+        first = next(k for k in wall.findings if wall.finding_info[k][0] == 1)
+        wall.give_verdict("✓ Right: cat", first)
+        wall.pool.shutdown()
+        rows[0][5] = "agree"
+        wall.tick()
+        rows[0][5] = "disagree"
+        wall.tick()
+        self.assertEqual(wall.finding_info[first][1], "disagree")
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
@@ -355,7 +372,10 @@ class DisplayTests(unittest.TestCase):
             self.assertNotIn(finding, [a[0] for _, act, a in wall.targets if act == wall.open_finding])
             self.assertEqual(sum(wall.custom_groups.values()), len(wall.findings) - 1)
             # Until the recorder reports it, the wall keeps showing the verdict.
-            wall.results["Kilix findings"] = [["side", now-5, "plate", "plates", 41, "", ""]]
+            wall.jobs.pop("Kilix findings", None)
+            wall.results["Kilix findings"] = [list(row) + ([41, "", ""] if tuple(row) == finding else [])
+                                              for row in values["findings"]]
+            finding = (*finding, 41)
             wall.tick()
             self.assertEqual(wall.finding_info[finding][1], "disagree")
             # An old recorder gives no ids: say so rather than fail.
