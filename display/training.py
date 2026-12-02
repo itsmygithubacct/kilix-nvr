@@ -898,18 +898,30 @@ class Project:
                 "installed": datetime.datetime.now().isoformat(timespec="seconds")}, indent=2))
             host = settings.get("recorder_ssh") or ""
             python = settings.get("recorder_python") or settings.get("runtime_python") or "python3"
-            script = (
-                "set -e; umask 077; D=\"$HOME/.local/share/kilix-nvr/detectors\"; mkdir -p \"$D\"; "
-                f"rm -rf \"$D/{detector}.new\"; tar -C \"$D\" -xf - --transform 's,^{detector},{detector}.new,'; "
-                f"rm -rf \"$D/{detector}.old\"; [ ! -d \"$D/{detector}\" ] || mv \"$D/{detector}\" \"$D/{detector}.old\"; "
-                f"mv \"$D/{detector}.new\" \"$D/{detector}\"; rm -rf \"$D/{detector}.old\"; "
-                "mkdir -p \"$HOME/.local/bin\"; "
-                f"printf '#!/bin/sh\\nexec %s -I \"%s\" --model \"%s\" \"$@\"\\n' "
-                f"{shlex.quote(shlex.quote(python))} \"$D/{detector}/kilix-yolox-detect\" \"$D/{detector}\" "
-                f"> \"$HOME/.local/bin/kilix-detect-{detector}\"; "
-                f"chmod 700 \"$HOME/.local/bin/kilix-detect-{detector}\"; "
-                f"\"$HOME/.local/bin/kilix-detect-{detector}\" --labels"
-            )
+            interpreter = shlex.join(shlex.split(python))
+            script = f"""
+set -eu
+umask 077
+D="$HOME/.local/share/kilix-nvr/detectors"
+B="$HOME/.local/bin"
+mkdir -p "$D" "$B"
+exec 9<"$D"
+flock -x 9
+stage=$(mktemp -d "$D/.install.XXXXXX")
+launcher=$(mktemp "$B/.launcher.XXXXXX")
+target="$D/{detector}"
+trap 'rm -rf "$stage"; rm -f "$launcher"' EXIT
+tar -C "$stage" -xf -
+{interpreter} -I "$stage/{detector}/kilix-yolox-detect" --model "$stage/{detector}" --labels
+printf '%s\\n' '#!/bin/sh' {shlex.quote('exec ' + interpreter + ' -I "$HOME/.local/share/kilix-nvr/detectors/' + detector + '/kilix-yolox-detect" --model "$HOME/.local/share/kilix-nvr/detectors/' + detector + '" "$@"')} > "$launcher"
+chmod 700 "$launcher"
+[ ! -d "$target" ] || mv "$target" "$stage/previous"
+if ! mv "$stage/{detector}" "$target" || ! mv -f "$launcher" "$B/kilix-detect-{detector}"; then
+    rm -rf "$target"
+    [ ! -d "$stage/previous" ] || mv "$stage/previous" "$target"
+    exit 1
+fi
+"""
             tar = subprocess.run(["tar", "-C", str(staging), "-cf", "-", detector],
                                  capture_output=True, check=True).stdout
             cmd = (["ssh", "-oBatchMode=yes", "--", host, script] if host else ["sh", "-c", script])
@@ -1104,9 +1116,9 @@ class Auto:
             ok, why = better_or_equal(new, old)
             result["accepted"], result["reason"] = ok, why
             if ok:
-                project.select(candidate, f"auto round on {version}: {why}")
                 result["installed"] = project.install(candidate, self.detector, {}, self.settings,
                                                       self.recorder)
+                project.select(candidate, f"auto round on {version}: {why}")
                 if self.settings.get("restart_recorder", True):
                     self.recorder.restart(self.settings.get("after_restart") or "")
                     result["recorder"] = "restarted"

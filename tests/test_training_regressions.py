@@ -122,5 +122,31 @@ class Regression(unittest.TestCase):
             self.assertFalse(job.running())
         self.assertLessEqual(len(list(Path("/proc/self/fd").iterdir())), before + 1)
 
+    def test_failed_upgrades_preserve_the_installed_selection(self):
+        p = self.project()
+        for version in ("m001", "m002"):
+            model = p.root / "models" / version
+            model.mkdir()
+            (model / "model.onnx").write_text(version)
+            (model / "labels.txt").write_text("dog")
+            (model / "evaluation.json").write_text('{"AP50": 1}')
+        old = p.model_dir("m001")
+        (old / "evaluation-d002.json").write_text('{"AP50": 1}')
+        p.select("m001", "existing")
+        settings = dict(training.DEFAULT_SETTINGS, recorder_ssh="")
+        p.install("m001", "pets", {}, settings)
+        bad = dict(settings, recorder_python="missing-fixture-interpreter")
+        with self.assertRaises(training.Problem):
+            p.install("m002", "pets", {}, bad)
+        package = Path.home() / ".local/share/kilix-nvr/detectors/pets"
+        self.assertEqual((package / "model.onnx").read_text(), "m001")
+        launcher = Path.home() / ".local/bin/kilix-detect-pets"
+        self.assertEqual(subprocess.check_output([launcher, "--labels"], text=True).strip(), "dog")
+        auto = training.Auto(p, bad, recorder=Mock(), log=lambda text: None)
+        with patch.object(p, "freeze", return_value=("d002", {})), patch.object(
+                auto, "run_job", return_value=SimpleNamespace(args={"model": "m002"})):
+            self.assertEqual(auto.round({"pending": 1}), "kept")
+        self.assertEqual(p.selected(), "m001")
+
 if __name__ == "__main__":
     unittest.main()
