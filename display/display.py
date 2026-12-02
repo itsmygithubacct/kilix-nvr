@@ -178,9 +178,9 @@ class Sources:
         binary = action in ("snapshot", "thumbnail", "frame", "finding_thumbnail")
         if self.host or binary:
             cmd = (
-                self.ssh + [shlex.join(["python3", "-", *args])]
+                self.ssh + [shlex.join(["python3", "-I", "-", *args])]
                 if self.host
-                else ["python3", "-", *args]
+                else ["python3", "-I", "-", *args]
             )
             data = subprocess.run(
                 cmd,

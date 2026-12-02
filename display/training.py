@@ -953,8 +953,8 @@ class Recorder:
 
     def archive(self, action, camera="", stamp=""):
         args = [action] + ([camera] if camera else []) + ([str(stamp)] if stamp else [])
-        cmd = self.ssh + [shlex.join(["python3", "-", *args])] if self.host else \
-            [sys.executable, "-", *args]
+        cmd = self.ssh + [shlex.join(["python3", "-I", "-", *args])] if self.host else \
+            [sys.executable, "-I", "-", *args]
         done = subprocess.run(cmd, input=self.script, capture_output=True, timeout=60)
         if done.returncode != 0:
             raise Problem(f"Recorder {action} failed: " + done.stderr.decode(errors="replace").strip()[-300:])

@@ -169,6 +169,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	python3 tests/test_display.py "$(COMMAND)"; \
 	python3 tests/test_archive.py; \
+	python3 tests/test_security.py; \
 	python3 tests/test_coral.py; \
 	python3 tests/test_training.py "$(COMMAND)"; \
 	python3 tests/test_timelapse.py "$(COMMAND)"; \
