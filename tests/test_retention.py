@@ -275,5 +275,18 @@ class Retention(unittest.TestCase):
                 self.assertEqual(self.db.execute("SELECT count(*) FROM media WHERE event=?",
                                                  (event,)).fetchone(), (0,))
 
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "needs ffprobe")
+    def test_final_segment(self):
+        instant = (self.now // 60 - 2) * 60
+        source = self.segment(instant - 5)
+        when = dt.datetime.fromtimestamp(instant, dt.timezone.utc).replace(tzinfo=None)
+        tl = timelapse.Timelapse(self.home)
+        tl.set("cam1", times=[when.strftime("%H:%M")])
+        taken = tl.capture(now=when + dt.timedelta(minutes=3))
+        self.assertEqual([slot for _, slot, _ in taken], [when])
+        self.assertTrue(tl.picture("cam1", when).stat().st_size)
+        self.assertIsNone(tl.covering(tl.segments("cam1"), when + dt.timedelta(minutes=1)))
+
 if __name__ == "__main__":
     unittest.main()

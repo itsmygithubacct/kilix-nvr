@@ -137,11 +137,33 @@ class Timelapse:
                 found.append((dt.datetime.strptime(m[1], STAMP), p))
         return sorted(found)
 
+    @staticmethod
+    def final_duration(path):
+        # ffmpeg writes the Matroska duration on close. Verify that the
+        # file stayed unchanged while inspecting that final metadata.
+        try:
+            before = path.stat()
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                    "format=duration", "-of", "csv=p=0", str(path)],
+                                   capture_output=True, text=True, timeout=10)
+            after = path.stat()
+            if (probe.returncode == 0 and before.st_ino == after.st_ino
+                    and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns):
+                return float(probe.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return 0.0
+
     def covering(self, segments, when):
         """(segment, offset seconds) holding `when`, from finished segments only."""
         for (start, path), (after, _) in zip(segments, segments[1:]):
             if start <= when < after and (when - start).total_seconds() < MAX_SEGMENT_SECONDS:
                 return path, (when - start).total_seconds()
+        if segments:
+            start, path = segments[-1]
+            offset = (when - start).total_seconds()
+            if 0 <= offset < MAX_SEGMENT_SECONDS and offset < self.final_duration(path):
+                return path, offset
         return None
 
     def due(self, camera, now):
