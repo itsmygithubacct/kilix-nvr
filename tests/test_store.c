@@ -1,6 +1,8 @@
 #include "knvr_store.h"
 
 #include <stdio.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -609,10 +611,68 @@ static bool test_size_cap_stops_at_the_limit(void)
     return check_size_cap(true) && check_size_cap(false);
 }
 
+static knvr_store *second_pruner;
+static pthread_t prune_worker;
+static bool prune_started;
+static bool second_ok;
+
+static void *run_second_prune(void *unused)
+{
+    (void)unused;
+    second_ok = knvr_store_prune_size(second_pruner, 10, false, NULL);
+    return NULL;
+}
+
+static int start_overlapping_prune(unsigned type, void *context, void *stmt,
+                                   void *sql)
+{
+    (void)type;
+    (void)context;
+    (void)stmt;
+    if (!prune_started && strstr(sql, "SELECT id FROM event") != NULL) {
+        prune_started = pthread_create(&prune_worker, NULL, run_second_prune, NULL) == 0;
+        struct timespec pause = {0, 200000000};
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
+static int trace_prune(sqlite3 *db, char **message, const sqlite3_api_routines *api)
+{
+    (void)message;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, start_overlapping_prune, NULL);
+}
+
+static bool test_concurrent_cap(void)
+{
+    knvr_store *first = NULL;
+    CHECK(fresh(&second_pruner));
+    CHECK(sqlite3_auto_extension((void (*)(void))trace_prune) == SQLITE_OK);
+    CHECK(knvr_store_open(&first, STORE));
+    sqlite3_cancel_auto_extension((void (*)(void))trace_prune);
+    const char *paths[] = {"build/cap-old.mkv", "build/cap-recent.mkv"};
+    for (int i = 0; i < 2; i++) {
+        int64_t id;
+        CHECK(write_file(paths[i], 10));
+        CHECK(knvr_store_event_open(second_pruner, "cam1", KNVR_TRIGGER_MOTION, NOW+i, &id));
+        CHECK(knvr_store_event_close(second_pruner, id, NOW+i+1));
+        CHECK(knvr_store_add_media(second_pruner, id, "clip", paths[i]));
+    }
+    CHECK(knvr_store_prune_size(first, 10, false, NULL));
+    CHECK(prune_started && pthread_join(prune_worker, NULL) == 0 && second_ok);
+    CHECK(access(paths[0], F_OK) != 0 && access(paths[1], F_OK) == 0);
+    remove(paths[1]);
+    knvr_store_close(first);
+    knvr_store_close(second_pruner);
+    return true;
+}
+
 int
 main(void)
 {
     static const test_case tests[] = {
+        {"test_concurrent_cap", test_concurrent_cap},
         {"an event opens once", test_an_event_opens_once},
         {"stale events are closed", test_stale_events_are_closed},
         {"the best detection rides on the event",

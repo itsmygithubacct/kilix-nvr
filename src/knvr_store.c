@@ -1036,7 +1036,7 @@ bool knvr_store_prune_age(
     return true;
 }
 
-bool knvr_store_prune_size(
+static bool prune_size_locked(
     knvr_store *store, uint64_t limit_bytes, bool dry_run,
     knvr_prune_result *result)
 {
@@ -1098,6 +1098,20 @@ bool knvr_store_prune_size(
         }
     }
     return true;
+}
+
+bool knvr_store_prune_size(knvr_store *store, uint64_t limit_bytes, bool dry_run,
+                           knvr_prune_result *result)
+{
+    if (store == NULL) return false;
+    if (sqlite3_exec(store->db, dry_run ? "BEGIN" : "BEGIN IMMEDIATE",
+                     NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot start size prune");
+    if (prune_size_locked(store, limit_bytes, dry_run, result) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
 }
 
 /* ------------------------------- snapshots ------------------------------ */
