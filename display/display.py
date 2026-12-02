@@ -5,6 +5,7 @@ import concurrent.futures
 import configparser
 import ctypes as C
 import datetime as dt
+import http.client
 import io
 import json
 import math
@@ -80,10 +81,16 @@ def request(url, params=None, raw=False):
         url += "?" + urllib.parse.urlencode(params)
     # Full-resolution previews and recording inventories have different bounds.
     limit = 8 * 1024 * 1024 if raw else 32 * 1024 * 1024
-    with urllib.request.urlopen(url, timeout=10) as response:
-        body = response.read(limit + 1)
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            expected = getattr(response, "length", None)
+            body = response.read(limit + 1)
+    except http.client.HTTPException as exc:
+        raise OSError("Incomplete source response") from exc
     if len(body) > limit:
         raise ValueError("Frigate response too large")
+    if isinstance(expected, int) and len(body) < expected:
+        raise OSError("Incomplete source response")
     return body if raw else json.loads(body)
 
 
@@ -1931,11 +1938,13 @@ class Wall:
             self.targets.append((box, self.open_subject, (item,)))
             self.media_targets.append((box, cam, ("event", item)))
         end()
+        failed_sources = [key for key in ("Kilix cameras", "Frigate cameras") if key in self.errors]
+        discovery_status = (", ".join(failed_sources) + " unavailable · retrying") if failed_sources else ""
         begin("recordings")
         text(
             split + pad,
             record_top + pad,
-            f"Camera recordings   {len(self.names)} cameras",
+            discovery_status or f"Camera recordings   {len(self.names)} cameras",
             accent,
         )
         end()
@@ -1974,7 +1983,7 @@ class Wall:
             )
         end()
         begin("recordings")
-        if not self.names:
+        if not self.names and not discovery_status:
             text(split + pad, record_top + line + pad, "No cameras available", muted)
         column_width = (w - split) // self.record_cols
         for i, (cam, row) in enumerate(

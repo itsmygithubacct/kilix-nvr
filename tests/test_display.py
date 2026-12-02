@@ -307,6 +307,22 @@ class DisplayTests(unittest.TestCase):
         wall.check_saver()
         self.assertFalse(wall.saver_on)
 
+    def test_interrupted_source_and_discovery_feedback(self):
+        import http.client
+        from PIL import ImageDraw
+        reply = Mock()
+        reply.read.side_effect = http.client.IncompleteRead(b"")
+        with patch.object(display.urllib.request, "urlopen") as opener:
+            opener.return_value.__enter__.return_value = reply
+            with self.assertRaises(OSError):
+                display.request("https://example.invalid", raw=True)
+        wall = display.Wall(Mock())
+        wall.names = wall.events = []
+        wall.errors["Kilix cameras"] = "PermissionError"
+        with patch.object(ImageDraw.ImageDraw, "text") as draw:
+            wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+        self.assertTrue(any("Kilix cameras unavailable" in str(c) for c in draw.call_args_list))
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
