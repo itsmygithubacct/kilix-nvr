@@ -885,6 +885,16 @@ static void apply_detections(camera_run *run, knvr_store *store,
         (void)snprintf(row.zone, sizeof(row.zone), "%.*s",
                        KNVR_STORE_LABEL_MAX - 1, zone_of[zone_count - 1u]);
         (void)knvr_store_put_object(store, &row);
+        if (hit.loitering && !hit.loiter_reported && object->misses == 0) {
+            knvr_detection dwell = {.event = row.event, .at = at, .track = row.track,
+                                    .score = row.score, .x = object->box.x, .y = object->box.y,
+                                    .w = object->box.w, .h = object->box.h};
+            (void)snprintf(dwell.label, sizeof(dwell.label), "loiter");
+            (void)snprintf(dwell.zone, sizeof(dwell.zone), "%.*s",
+                           (int)sizeof(dwell.zone) - 1, row.zone);
+            if (knvr_store_add_detection(store, &dwell))
+                knvr_zones_mark_loiter(run->zones, row.track);
+        }
     }
     for (size_t d = 0u; d < detections; d++) {
         knvr_detection record;

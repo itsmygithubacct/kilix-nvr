@@ -33,6 +33,7 @@ typedef struct watched {
     int hits;
     int64_t since;
     bool used;
+    bool loiter_reported;
 } watched;
 
 struct knvr_zones {
@@ -258,6 +259,7 @@ bool knvr_zones_track(
     }
     if (entry->region != region) {
         entry->region = region;
+        entry->loiter_reported = false;
         entry->hits = 0;
         entry->since = at_ms;
     }
@@ -274,11 +276,24 @@ bool knvr_zones_track(
     hit->since = entry->since;
     hit->settled = region != 0u &&
                    (zone == NULL || entry->hits >= zone->inertia);
+    hit->loiter_reported = entry->loiter_reported;
     hit->loitering = hit->settled && zone != NULL &&
                      zone->loiter_seconds > 0 &&
                      at_ms - entry->since >=
                          (int64_t)zone->loiter_seconds * 1000;
     return true;
+}
+
+void knvr_zones_mark_loiter(knvr_zones *zones, int64_t track_id)
+{
+    if (zones == NULL) return;
+    for (size_t i = 0; i < WATCHED_MAX; i++) {
+        watched *entry = &zones->watching[i];
+        if (entry->used && entry->track == track_id) {
+            entry->loiter_reported = true;
+            return;
+        }
+    }
 }
 
 void knvr_zones_forget(knvr_zones *zones, int64_t track_id)

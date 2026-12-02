@@ -35,7 +35,7 @@ Policy rides in each region's attributes, so a zone map is self-describing:
   preclusive zone costs no detector time at all. Suppressed regions are
   counted and reported, because a suppression nobody can see is
   indistinguishable from a camera that stopped working.
-- `loiter=SECONDS` — how long dwelling there becomes interesting by itself.
+- `loiter=SECONDS` — after a confirmed object stays in this zone for the configured interval, its event gets one `loiter` detection with the track, box and zone. Leaving and entering again starts a new stay.
 
 The point tested is the middle of the box's bottom edge — where the thing
 touches the ground. A centroid puts a tall person in the zone their chest is

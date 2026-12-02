@@ -290,6 +290,19 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         with self.assertRaises(subprocess.CalledProcessError):
             self.command("run", "cam1", "unknown", "--seconds", "1", "--no-publish")
 
+    def test_loiter_transition_is_recorded_once_per_stay(self):
+        self.command("zone", "add", "cam1", "region", "loiter=1",
+                     "polygon=0,0,1,0,1,1,0,1")
+        self.command("set", "cam1", "detect=always", "record=off")
+        self.env["KILIX_OBJECT_DETECTOR"] = str(Path(__file__).with_name("fake_detect.py").resolve())
+        self.command("run", "--no-publish", "--seconds", "4")
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            rows = db.execute("SELECT event,track,zone FROM detection WHERE label='loiter'").fetchall()
+            self.assertTrue(rows)
+            self.assertEqual(len(rows), len(set(rows)))
+            self.assertTrue(all(event > 0 and track > 0 and zone == "region"
+                                for event, track, zone in rows))
+
 
 if __name__ == "__main__":
     unittest.main()
