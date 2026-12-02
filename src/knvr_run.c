@@ -1124,6 +1124,9 @@ static void camera_step(camera_run *run, kod_detector *detector,
         } else {
             (void)knvr_store_event_touch(store, run->event_id);
         }
+        if (run->policy.record == KNVR_RECORD_STILLS) {
+            save_still(store, run, frame);
+        }
         run->last_motion = (time_t)now;
         if (options->verbose) {
             (void)printf("  %s: motion, %zu region%s\n", run->name, count,

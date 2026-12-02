@@ -160,6 +160,7 @@ test: $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BUILD_DIR)/test-consumer $(BUILD_D
 	$(COMMAND) --selftest; \
 	printf '\n== command-line boundaries ==\n'; \
 	tests/test_cli.sh "$(COMMAND)"; \
+	python3 tests/test_recorder.py "$(COMMAND)"; \
 	python3 tests/test_check.py "$(COMMAND)"; \
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
