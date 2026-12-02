@@ -36,6 +36,39 @@ def frames(fd, seconds):
             tail=data[-220:]
     return found
 
+def wait_for_frame(fd):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if frames(fd, .25):
+            return
+    raise AssertionError("viewer produced no graphics frame")
+
+def header_pixels(fd):
+    """Read a complete inline RGB frame and return its toolbar."""
+    import base64
+    import zlib
+    chunks = []
+    data = bytearray()
+    packet = re.compile(rb"\x1b_G([^;\x1b]*);([A-Za-z0-9+/=]*)\x1b\\")
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        if not select.select([fd], [], [], .1)[0]:
+            continue
+        data.extend(os.read(fd, 65536))
+        for match in list(packet.finditer(bytes(data))):
+            metadata, payload = match.groups()
+            if metadata.startswith(b"a=T,"):
+                chunks = [payload]
+            elif metadata.startswith(b"m=") and chunks:
+                chunks.append(payload)
+            if chunks and metadata.endswith(b"m=0"):
+                pixels = zlib.decompress(base64.b64decode(b"".join(chunks)))
+                return pixels[:800 * 26 * 3]
+        complete = data.rfind(b"\x1b\\")
+        if complete >= 0:
+            del data[:complete + 2]
+    raise AssertionError("no complete frame")
+
 @contextlib.contextmanager
 def terminal(args, env):
     master,slave=pty.openpty()
@@ -114,3 +147,21 @@ while True:
             if proc.poll() is None:
                 os.killpg(proc.pid,signal.SIGTERM)
                 proc.wait()
+    elif mode=="keys":
+        with terminal(["view","--no-detect"],env) as (master,slave,proc):
+            wait_for_frame(master)
+            grid=header_pixels(master)
+            os.write(master,b"\t")
+            frames(master,.3)
+            assert header_pixels(master)!=grid
+            os.write(master,b"\r")
+            frames(master,.8)
+            assert starts.read_text().splitlines()==["replay"]
+            os.write(master,b"\x1b")
+            frames(master,.6)
+            assert proc.poll()==0
+        with terminal(["review"],env) as (master,slave,proc):
+            wait_for_frame(master)
+            os.write(master,b"\x1b")
+            frames(master,.6)
+            assert proc.poll()==0

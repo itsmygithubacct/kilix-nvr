@@ -280,7 +280,7 @@ int knvr_review(knvr_store *store)
             }
             dirty = false;
         }
-        if (poll(&descriptor, 1u, 60) > 0) {
+        if (poll(&descriptor, 1u, 60) >= 0) {
             (void)kittyts_read_input(&session);
         }
         while (kittyts_next_key_event(&session, &key)) {

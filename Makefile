@@ -173,6 +173,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	$(BUILD_DIR)/test-view_consumer; \
 	python3 tests/test_view_resize.py "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py headless; \
+	python3 tests/test_view_terminal.py keys; \
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	python3 tests/test_display.py "$(COMMAND)"; \
 	python3 tests/test_archive.py; \

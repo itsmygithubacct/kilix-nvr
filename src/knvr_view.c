@@ -1502,7 +1502,7 @@ int knvr_view(
                 (void)kittyts_present(&session, rgba, width, height);
             }
         }
-        if (poll(&descriptor, 1u, 20) > 0) {
+        if (poll(&descriptor, 1u, 20) >= 0) {
             (void)kittyts_read_input(&session);
         }
         while (kittyts_next_event(&session, &event)) {
@@ -1571,7 +1571,7 @@ int knvr_view(
                 running = false;
                 break;
             }
-            if (key.key == '\t' || key.key == KITTYKB_KEY_RIGHT) {
+            if (key.key == KITTYKB_KEY_TAB || key.key == KITTYKB_KEY_RIGHT) {
                 feed_detector(&state.feeds[state.focus], false);
                 state.focus = (state.focus + 1u) % state.count;
                 view_detect(&state);
@@ -1586,7 +1586,7 @@ int knvr_view(
             } else if (key.key == 'd') {
                 state.detect = !state.detect;
                 view_detect(&state);
-            } else if (key.key == '\r' || key.key == 'r') {
+            } else if (key.key == KITTYKB_KEY_ENTER || key.key == 'r') {
                 /* Into the recording at the moment that was picked.  The
                  * live feeds keep running behind it: coming back out
                  * should not mean waiting for three cameras to reconnect. */
