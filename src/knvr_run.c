@@ -1361,7 +1361,7 @@ static knvr_camera *load_run_policies(knvr_config *config, const knvr_run_option
     return NULL;
 }
 
-int knvr_run(knvr_config *config, const knvr_run_options *options)
+static int run_cameras(knvr_config *config, const knvr_run_options *options)
 {
     knvr_run_options defaults;
     knvr_camera *cameras;
@@ -1378,7 +1378,6 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     size_t started = 0u;
     size_t count = 0u;
     time_t deadline;
-    struct sigaction action;
 
     if (config == NULL) {
         return 1;
@@ -1412,6 +1411,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     }
 
     for (size_t i = 0u; i < configured; i++) {
+        if (stop_requested) break;
         if (camera_start(&runs[count], store, &cameras[i], options)) {
             (void)printf("%s at %dx%d%s%s%s%s\n", runs[count].name,
                          knvr_watch_width(runs[count].watch),
@@ -1432,10 +1432,10 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     }
     free(cameras);
     if (started == 0u) {
-        (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
+        if (!stop_requested) (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
         free(runs);
         knvr_store_close(store);
-        return 1;
+        return stop_requested ? 0 : 1;
     }
     /*
      * One detector for every camera, opened only if some camera wants it.
@@ -1452,7 +1452,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         if (runs[i].policy.motion && runs[i].policy.detect != KNVR_DETECT_OFF) wants_detector = true;
     }
 
-    {
+    if (!stop_requested) {
         const char **names = calloc(count, sizeof(*names));
         char custom_log[KNVR_PATH_MAX];
         const bool logged = knvr_paths_state_file(custom_log,
@@ -1471,14 +1471,6 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         }
         free(names);
     }
-
-    /* Signals rather than a keypress: this is meant to be a service, and
-     * a service is stopped by its supervisor. */
-    stop_requested = 0;
-    (void)memset(&action, 0, sizeof(action));
-    action.sa_handler = on_signal;
-    (void)sigaction(SIGINT, &action, NULL);
-    (void)sigaction(SIGTERM, &action, NULL);
 
     deadline = options->seconds > 0 ? time(NULL) + options->seconds : 0;
     while (!stop_requested) {
@@ -1611,4 +1603,21 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     free(runs);
     knvr_store_close(store);
     return 0;
+}
+
+int knvr_run(knvr_config *config, const knvr_run_options *options)
+{
+    struct sigaction action = {0}, old_int, old_term;
+    action.sa_handler = on_signal;
+    sigemptyset(&action.sa_mask);
+    stop_requested = 0;
+    if (sigaction(SIGINT, &action, &old_int) != 0) return 1;
+    if (sigaction(SIGTERM, &action, &old_term) != 0) {
+        (void)sigaction(SIGINT, &old_int, NULL);
+        return 1;
+    }
+    int result = run_cameras(config, options);
+    (void)sigaction(SIGTERM, &old_term, NULL);
+    (void)sigaction(SIGINT, &old_int, NULL);
+    return result;
 }

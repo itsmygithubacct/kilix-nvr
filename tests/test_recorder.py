@@ -417,6 +417,23 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         result = self.command("run", "--no-publish", "--seconds", "2")
         self.assertRegex(result.stdout, r"detector: [1-9][0-9]* crops")
 
+    def test_signals_cover_writer_initialization_and_cleanup(self):
+        self.command("set", "cam1", "record=off")
+        for phase in ("init", "teardown"):
+            run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
+                                  "--no-publish", "--seconds", "10"],
+                                 env={**self.env, "FIXTURE_SIGNAL_PHASE": phase},
+                                 capture_output=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            if phase == "init":
+                self.assertIn(b"signal during init", run.stderr)
+            self.assertIn(b"writers reaped", run.stderr)
+            import fcntl
+            with (self.nvr / "state/cam1.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with sqlite3.connect(self.nvr / "state/events.db") as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM event WHERE ended=0").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

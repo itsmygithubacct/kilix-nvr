@@ -2,6 +2,12 @@
 #include "knvr_watch.h"
 #include "knvr_clip.h"
 #include <time.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "kilix_sound_detect.h"
 
 static _Thread_local time_t tick;
@@ -84,4 +90,28 @@ float __wrap_ksd_level(const ksd_listener *listener)
 {
     (void)listener;
     return tick == 1 ? 0.875f : 0.0f;
+}
+
+bool __real_knvr_watch_start_with_error(knvr_watch **watch, const char *url, const knvr_watch_options *options, char *error, size_t size);
+bool __wrap_knvr_watch_start_with_error(knvr_watch **watch, const char *url, const knvr_watch_options *options, char *error, size_t size);
+void __real_knvr_watch_stop(knvr_watch *watch);
+void __wrap_knvr_watch_stop(knvr_watch *watch);
+
+bool __wrap_knvr_watch_start_with_error(knvr_watch **watch, const char *url, const knvr_watch_options *options, char *error, size_t size)
+{
+    const char *phase = getenv("FIXTURE_SIGNAL_PHASE");
+    if (phase && strcmp(phase, "init") == 0) {
+        fputs("signal during init\n", stderr);
+        raise(SIGTERM);
+    }
+    return __real_knvr_watch_start_with_error(watch, url, options, error, size);
+}
+
+void __wrap_knvr_watch_stop(knvr_watch *watch)
+{
+    const char *phase = getenv("FIXTURE_SIGNAL_PHASE");
+    if (phase && strcmp(phase, "teardown") == 0) raise(SIGINT);
+    __real_knvr_watch_stop(watch);
+    if (phase != NULL && waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD)
+        fputs("writers reaped\n", stderr);
 }
