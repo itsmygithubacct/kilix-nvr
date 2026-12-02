@@ -402,6 +402,47 @@ static bool answered(knvr_custom *custom, knvr_store *store, size_t want)
 
 /* A shared detector goes to the camera that has waited longest, not to
  * whichever camera happens to be stepped first. */
+static bool test_provider_recovers(void)
+{
+    const char *failures[] = {"build/missing-provider", "/bin/false",
+                              "python3 -c __import__('sys').stdin.buffer.read(4096)"};
+    const char *names[] = {"cam1"};
+    uint8_t frame[32 * 32 * 4] = {0};
+    for (size_t i = 0; i < 3; ++i) {
+        knvr_config *config = NULL;
+        knvr_store *store = NULL;
+        knvr_detector policy;
+        knvr_custom *custom = NULL;
+        CHECK(fresh(&config, &store));
+        CHECK(knvr_config_add(config, names[0]));
+        knvr_detector_init(&policy, names[0], "fake");
+        CHECK(knvr_detector_set(&policy, "mode=live", NULL));
+        CHECK(knvr_config_detector_add(config, &policy));
+        CHECK(setenv("KILIX_DETECTOR_FAKE", failures[i], 1) == 0);
+        CHECK(knvr_custom_open(&custom, config, names, 1, 32, NULL));
+        usleep(100000);
+        knvr_custom_frame(custom, names[0], frame, 32, 32, NULL, 0, 100);
+        usleep(100000);
+        knvr_custom_poll(custom, store, false, NULL, NULL);
+        CHECK(use_fake_detector());
+        bool recovered = false;
+        for (int j = 0; j < 100 && !recovered; ++j) {
+            knvr_finding row;
+            size_t count = 0;
+            knvr_custom_frame(custom, names[0], frame, 32, 32, NULL, 0, 200+j);
+            knvr_custom_poll(custom, store, false, NULL, NULL);
+            CHECK(knvr_store_findings(store, names[0], "fake", &row, 1, &count));
+            recovered = count == 1;
+            usleep(30000);
+        }
+        CHECK(recovered);
+        knvr_custom_close(custom);
+        knvr_store_close(store);
+        knvr_config_close(config);
+    }
+    return true;
+}
+
 static bool test_shared_detector_takes_turns(void)
 {
     knvr_config *config = NULL;
@@ -604,6 +645,7 @@ int main(void)
         {"command resolution", test_command_resolution},
         {"findings store", test_findings_store},
         {"live frame to finding", test_live_frame_to_finding},
+        {"provider recovers", test_provider_recovers},
         {"shared detector takes turns", test_shared_detector_takes_turns},
         {"sweep segments", test_sweep_segments},
     };

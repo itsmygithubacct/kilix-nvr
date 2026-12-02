@@ -494,6 +494,8 @@ typedef struct engine {
     char labels[192];        /* what `--labels` said, for attachments
                               * that name none themselves */
     kod_detector *detector;
+    int64_t retry_at;
+    int backoff_ms;
     size_t waiting;          /* attachment index, valid while busy */
     int64_t offered_at;
     int offered_w, offered_h; /* the frame on offer, for its findings */
@@ -512,11 +514,24 @@ struct knvr_custom {
     attachment attachments[KNVR_DETECTOR_MAX];
     size_t attachment_count;
     int size;
+    char *log_path;
 };
 
 size_t knvr_custom_count(const knvr_custom *custom)
 {
     return custom != NULL ? custom->attachment_count : 0u;
+}
+
+static void retry_engine(engine *owner)
+{
+    const char *error = owner->detector ? kod_error(owner->detector) : NULL;
+    fprintf(stderr, "kilix-nvr: detector %s: %s, retrying\n",
+            owner->name, error ? error : "could not start");
+    kod_close(owner->detector);
+    owner->detector = NULL;
+    owner->backoff_ms = owner->backoff_ms ? owner->backoff_ms * 2 : 500;
+    if (owner->backoff_ms > 30000) { owner->backoff_ms = 30000; }
+    owner->retry_at = monotonic_ms() + owner->backoff_ms;
 }
 
 bool knvr_custom_open(knvr_custom **out, const knvr_config *config,
@@ -540,6 +555,10 @@ bool knvr_custom_open(knvr_custom **out, const knvr_config *config,
         return false;
     }
     custom->size = size;
+    if (log_path && !(custom->log_path = strdup(log_path))) {
+        free(custom);
+        return false;
+    }
     for (size_t i = 0u; i < total && i < KNVR_DETECTOR_MAX; i++) {
         bool wanted = false;
         size_t e;
@@ -572,11 +591,7 @@ bool knvr_custom_open(knvr_custom **out, const knvr_config *config,
             knvr_custom_probe_labels(all[i].name, fresh->labels,
                                      sizeof(fresh->labels));
             if (!engine_open(&fresh->detector, all[i].name, size, log_path)) {
-                /* A degradation like the main detector's: the camera
-                 * records whatever the rest of its policy says. */
-                (void)fprintf(stderr, "kilix-nvr: detector %s will not "
-                                      "start\n", all[i].name);
-                fresh->detector = NULL;
+                retry_engine(fresh);
             }
             custom->engine_count++;
         }
@@ -589,6 +604,7 @@ bool knvr_custom_open(knvr_custom **out, const knvr_config *config,
         custom->attachment_count++;
     }
     if (custom->attachment_count == 0u) {
+        free(custom->log_path);
         free(custom);
         return true;
     }
@@ -604,6 +620,7 @@ void knvr_custom_close(knvr_custom *custom)
     for (size_t e = 0u; e < custom->engine_count; e++) {
         kod_close(custom->engines[e].detector);
     }
+    free(custom->log_path);
     free(custom);
 }
 
@@ -621,8 +638,7 @@ void knvr_custom_frame(knvr_custom *custom, const char *camera,
         kod_rect regions[KOD_REGION_MAX];
         size_t region_count = 0u;
 
-        if (strcmp(item->policy.camera, camera) != 0 ||
-            owner->detector == NULL) {
+        if (strcmp(item->policy.camera, camera) != 0) {
             continue;
         }
         if (item->policy.mode == KNVR_DETECTOR_LIVE) {
@@ -641,6 +657,19 @@ void knvr_custom_frame(knvr_custom *custom, const char *camera,
         }
         if (region_count == 0u) {
             continue;
+        }
+        if (!owner->detector) {
+            if (monotonic_ms() < owner->retry_at) { continue; }
+            if (!engine_open(&owner->detector, owner->name, custom->size, custom->log_path)) {
+                retry_engine(owner);
+                continue;
+            }
+            if (!owner->labels[0]) {
+                knvr_custom_probe_labels(owner->name, owner->labels, sizeof(owner->labels));
+            }
+        }
+        if (!item->policy.labels[0] && owner->labels[0]) {
+            snprintf(item->policy.labels, sizeof(item->policy.labels), "%s", owner->labels);
         }
         /*
          * Fair turns, as the main detector takes them: a camera that
@@ -682,6 +711,8 @@ void knvr_custom_frame(knvr_custom *custom, const char *camera,
             owner->offered_h = height;
             item->last_offer = now;
             item->wanting_ms = 0;
+        } else {
+            retry_engine(owner);
         }
     }
 }
@@ -704,16 +735,11 @@ void knvr_custom_poll(knvr_custom *custom, knvr_store *store, bool verbose,
         }
         policy = &custom->attachments[owner->waiting].policy;
         if (!kod_take(owner->detector, seen, KOD_BOX_MAX, &count, &done)) {
-            (void)fprintf(stderr, "kilix-nvr: detector %s: %s; stopped\n",
-                          owner->name,
-                          kod_error(owner->detector) != NULL
-                              ? kod_error(owner->detector)
-                              : "it failed");
-            kod_close(owner->detector);
-            owner->detector = NULL;
+            retry_engine(owner);
             continue;
         }
         if (done) {
+            owner->backoff_ms = 0;
             const size_t stored = knvr_custom_record(
                 store, policy, seen, count, owner->offered_at,
                 owner->offered_w, owner->offered_h, sink, context);
