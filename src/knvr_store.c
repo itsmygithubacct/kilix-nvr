@@ -226,7 +226,7 @@ bool knvr_store_open(knvr_store **out, const char *path)
         return false;
     }
     if (path == NULL) {
-        if (!knvr_paths_state_file(resolved, sizeof(resolved), "events.db")) {
+        if (!knvr_paths_state_db(resolved, sizeof(resolved), "events.db")) {
             free(store);
             return false;
         }

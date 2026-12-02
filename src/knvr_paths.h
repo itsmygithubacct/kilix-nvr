@@ -33,6 +33,9 @@ bool knvr_paths_home(char *out, size_t size);
  */
 bool knvr_paths_state_file(char *out, size_t size, const char *leaf);
 
+/* Resolve a recorder database and create a new file with owner-only access. */
+bool knvr_paths_state_db(char *out, size_t size, const char *leaf);
+
 /* A directory under <home>, created if needed. */
 bool knvr_paths_subdir(char *out, size_t size, const char *leaf);
 

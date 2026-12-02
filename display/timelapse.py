@@ -71,10 +71,16 @@ class Timelapse:
         return data
 
     def save(self, data):
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-        tmp.replace(self.config_path)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=self.config_path.parent, delete=False) as tmp:
+            try:
+                json.dump(data, tmp, indent=2, sort_keys=True)
+                tmp.write("\n")
+                tmp.close()
+                os.replace(tmp.name, self.config_path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
 
     def cameras(self):
         segments = self.root / "segments"

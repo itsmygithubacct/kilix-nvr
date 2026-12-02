@@ -124,5 +124,17 @@ class Retention(unittest.TestCase):
         self.run_cli("clip", event)
         self.assertEqual(self.db.execute("SELECT count(*) FROM media").fetchone(), (1,))
 
+
+    def test_private(self):
+        root = self.home / "new"
+        env = {**self.env, "KILIX_NVR_HOME": str(root)}
+        for command in (["timelapse", "capture"], ["timelapse", "set", "default", "--at", "15:00"],
+                        ["events"]):
+            subprocess.run([COMMAND, *command], env=env, umask=0, check=True,
+                           capture_output=True)
+        for path in (root, root / "state", root / "state/timelapse.json",
+                     root / "state/events.db", root / "state/cameras.db"):
+            self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+
 if __name__ == "__main__":
     unittest.main()

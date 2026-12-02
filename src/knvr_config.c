@@ -127,7 +127,7 @@ bool knvr_config_open(knvr_config **out, const char *path)
         return false;
     }
     if (path == NULL) {
-        if (!knvr_paths_state_file(resolved, sizeof(resolved),
+        if (!knvr_paths_state_db(resolved, sizeof(resolved),
                                    "cameras.db")) {
             free(config);
             return false;
