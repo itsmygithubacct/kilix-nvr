@@ -18,14 +18,6 @@ int display_box(const unsigned char *base, unsigned char *work, int w, int h,
 
 static kittyts_session session;
 
-/* The last frame put on screen, to find what the next one changes. */
-static unsigned char *shown;
-static int shown_w, shown_h;
-static void forget_shown(void) { shown_w = shown_h = 0; }
-
-/* The damage present takes at most 64 rects. */
-enum { TILE = 64, MAX_RECTS = 64 };
-
 int display_start(void)
 {
     kittyts_options options;
@@ -36,134 +28,21 @@ int display_start(void)
     options.framebuffer.max_height = 8192;
     options.mouse_tracking = KITTYIN_MOUSE_TRACKING_DRAG;
     options.pixel_mouse = true;
-    forget_shown();
     return kittyts_start(&session, STDIN_FILENO, STDOUT_FILENO, &options);
 }
 void display_stop(void) { kittyts_stop(&session); }
 void display_size(int *w, int *h)
 {
-    if (kittyts_check_resize(&session, w, h)) forget_shown();
+    kittyts_check_resize(&session, w, h);
     *w = kittyts_width(&session);
     *h = kittyts_height(&session);
 }
-/*
- * Mirrors kittyfb_present_changes() in kitty-framebuffer (0.5.0); this
- * adapter can call that directly once the vendored copy includes it.
- *
- * The tiles of `next` that differ from `shown`, as rects: each 64-pixel
- * band's runs of changed tiles become one rect apiece.  When that is more
- * rects than a damage present takes, each band collapses to the span of
- * its changes, and then neighbouring bands merge until they fit.
- */
-static size_t changed_tiles(
-    const uint8_t *next,
-    const uint8_t *before,
-    int width,
-    int height,
-    kittyfb_rect *rects)
-{
-    const int tile = TILE;
-    size_t count = 0u;
-    bool spans = false;
-
-    for (int y0 = 0; y0 < height; y0 += tile) {
-        int y1 = y0 + tile < height ? y0 + tile : height;
-        int run = -1;
-        int first = -1;
-        int last = -1;
-
-        for (int x0 = 0; x0 <= width; x0 += tile) {
-            bool changed = false;
-
-            if (x0 < width) {
-                int x1 = x0 + tile < width ? x0 + tile : width;
-                size_t bytes = (size_t)(x1 - x0) * 4u;
-
-                for (int y = y0; y < y1 && !changed; ++y) {
-                    size_t at = ((size_t)y * (size_t)width + (size_t)x0) * 4u;
-                    changed = memcmp(next + at, before + at, bytes) != 0;
-                }
-            }
-            if (changed) {
-                if (run < 0) {
-                    run = x0;
-                }
-                if (first < 0) {
-                    first = x0;
-                }
-                last = x0 + tile < width ? x0 + tile : width;
-            } else if (run >= 0) {
-                if (!spans && count == MAX_RECTS) {
-                    spans = true;  /* too many runs: one span per band */
-                    count = 0u;
-                    y0 = -tile;    /* start again over every band */
-                    break;
-                }
-                if (!spans) {
-                    rects[count++] = (kittyfb_rect){
-                        run, y0, x0 < width ? x0 : width, y1};
-                }
-                run = -1;
-            }
-        }
-        if (y0 < 0) {
-            continue;
-        }
-        if (spans && first >= 0) {
-            if (count == MAX_RECTS) {
-                /* Halve: merge each pair of neighbouring spans. */
-                size_t merged = 0u;
-
-                for (size_t i = 0u; i < count; i += 2u) {
-                    kittyfb_rect a = rects[i];
-
-                    if (i + 1u < count) {
-                        kittyfb_rect b = rects[i + 1u];
-
-                        a.x0 = a.x0 < b.x0 ? a.x0 : b.x0;
-                        a.x1 = a.x1 > b.x1 ? a.x1 : b.x1;
-                        a.y1 = b.y1;
-                    }
-                    rects[merged++] = a;
-                }
-                count = merged;
-            }
-            rects[count++] = (kittyfb_rect){first, y0, last, y1};
-        }
-    }
-    return count;
-}
-
-/* Present a whole frame, sending only what changed since the last one:
- * nothing for an identical frame, patches through the session's damage
- * present (which itself falls back to a full frame when patching would not
- * pay), and a full frame the first time or after a resize. */
+/* Present a whole frame; kitty-framebuffer compares it with the last one and
+ * sends nothing, only the changed tiles, or a full frame, as it pays. */
 int display_frame(const unsigned char *pixels, int w, int h)
 {
-    static kittyfb_rect rects[MAX_RECTS];
-    size_t bytes = (size_t)w * (size_t)h * 4u;
-    int ok;
-
-    if (shown != NULL && shown_w == w && shown_h == h) {
-        size_t count = changed_tiles(pixels, shown, w, h, rects);
-        if (count == 0) return 1;
-        ok = kittyts_present_damage(&session, pixels, w, h, rects, count);
-    } else {
-        ok = kittyts_present(&session, pixels, w, h);
-        if (shown_w * shown_h != w * h) {
-            free(shown);
-            shown = malloc(bytes);
-            shown_w = shown_h = 0;
-        }
-    }
-    if (ok && shown != NULL) {
-        memcpy(shown, pixels, bytes);
-        shown_w = w;
-        shown_h = h;
-    } else {
-        forget_shown();
-    }
-    return ok;
+    return session.framebuffer_active &&
+           kittyfb_present_changes(&session.framebuffer, pixels, w, h);
 }
 /* Restore the previous guide and paint the new one. Both buffers contain a
  * complete RGBA frame so transports that need a full refresh still work. */
@@ -196,7 +75,6 @@ int display_guide(const unsigned char *base, unsigned char *work, int w, int h,
             }
         }
     }
-    forget_shown();
     return kittyts_present_damage(&session, work, w, h, patches, count);
 }
 
@@ -258,7 +136,6 @@ int display_box(const unsigned char *base, unsigned char *work, int w, int h,
         count += n;
     }
     if (count == 0) return 1;
-    forget_shown();
     return kittyts_present_damage(&session, work, w, h, patches, count);
 }
 

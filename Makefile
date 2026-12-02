@@ -135,7 +135,7 @@ $(STATIC_LIB): $(OBJECTS)
 vpath %.c $(sort $(dir $(VENDOR_SOURCES)))
 
 $(BUILD_DIR)/vendor/%.o: %.c | $(BUILD_DIR)/vendor
-	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(VENDOR_CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(DEPFLAGS) $(VENDOR_CFLAGS) -c $< -o $@
 
 $(COMMAND): src/main.c $(STATIC_LIB) $(VENDOR_OBJECTS) | $(BUILD_DIR)
 	@test -f $(RTSP)/include/kilix_rtsp.h || { \
@@ -223,4 +223,4 @@ install: all
 clean:
 	rm -rf $(BUILD_DIR)
 
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) $(VENDOR_OBJECTS:.o=.d)
