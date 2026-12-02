@@ -153,6 +153,9 @@ typedef struct camera_run {
     int64_t second;
     float motion_peak;
     float sound_peak;
+    /* A completed second, waiting for the pass's single commit. */
+    knvr_pulse staged;
+    bool pulse_staged;
     bool still_saved;
     bool rendered;
     /* Best kept score this event has a snapshot for; 0 before the first. */
@@ -560,18 +563,75 @@ static bool write_ppm(const char *path, const uint8_t *bgra, int width,
     return fclose(file) == 0;
 }
 
+/*
+ * Close the second being accumulated and stage it for flush_pulses().
+ *
+ * Not committed here: this runs inside a camera's step, on the one thread
+ * that steps every camera, and a commit waits for a WAL sync - so each
+ * camera's motion, frame publication and detector submission would wait
+ * on storage for every camera before it.  A camera that completes another
+ * second before the pass commits (a pass longer than a second) writes the
+ * older one on its own rather than lose it.
+ */
+static void stage_pulse(camera_run *run, knvr_store *store)
+{
+    if (run->pulse_staged) {
+        (void)knvr_store_pulse(store, run->name, run->staged.at,
+                               run->staged.motion, run->staged.audio);
+    }
+    run->staged.at = run->second;
+    run->staged.motion = run->motion_peak;
+    run->staged.audio = run->sound_peak;
+    run->pulse_staged = true;
+    run->motion_peak = 0.0f;
+    run->sound_peak = 0.0f;
+}
+
 static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
                         float motion, float audio)
 {
     if (run->second != 0 && run->second != now) {
-        (void)knvr_store_pulse(store, run->name, run->second, run->motion_peak,
-                               run->sound_peak);
-        run->motion_peak = 0.0f;
-        run->sound_peak = 0.0f;
+        stage_pulse(run, store);
     }
     run->second = now;
     if (motion > run->motion_peak) run->motion_peak = motion;
     if (audio > run->sound_peak) run->sound_peak = audio;
+}
+
+/*
+ * Commit every camera's staged second together, once per pass: one WAL
+ * sync for all of them rather than one each.  A failure is reported when
+ * it starts and when it clears, not once per second.
+ */
+static void flush_pulses(camera_run *runs, size_t count, knvr_store *store)
+{
+    static bool failing;
+    knvr_pulse_row rows[32];
+    size_t used = 0u;
+    bool ok = true;
+
+    for (size_t i = 0u; i <= count; i++) {
+        if (i < count && runs[i].pulse_staged) {
+            rows[used].camera = runs[i].name;
+            rows[used].pulse = runs[i].staged;
+            used++;
+            runs[i].pulse_staged = false;
+        }
+        if (used == sizeof(rows) / sizeof(rows[0]) ||
+            (i == count && used > 0u)) {
+            ok = knvr_store_pulses(store, rows, used) && ok;
+            used = 0u;
+        }
+    }
+    if (!ok && !failing) {
+        const char *error = knvr_store_error(store);
+
+        (void)fprintf(stderr, "kilix-nvr: cannot record activity: %s\n",
+                      error != NULL ? error : "unknown error");
+    } else if (ok && failing) {
+        (void)fprintf(stderr, "kilix-nvr: recording activity again\n");
+    }
+    failing = !ok;
 }
 
 static void save_still(knvr_store *store, camera_run *run,
@@ -1578,6 +1638,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
                 turn = (i + 1u) % count;
             }
         }
+        flush_pulses(runs, count, store);
         (void)nanosleep(&pause, NULL);
     }
     if (job.active) {
@@ -1587,13 +1648,17 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
         (void)pthread_join(job.thread, NULL);
     }
 
+    /* The seconds still open, with anything the last pass staged. */
+    for (size_t i = 0u; i < count; i++) {
+        if (runs[i].watch != NULL && runs[i].second != 0) {
+            stage_pulse(&runs[i], store);
+        }
+    }
+    flush_pulses(runs, count, store);
     for (size_t i = 0u; i < count; i++) {
         knvr_watch_stats stats;
 
         if (runs[i].watch == NULL) continue;
-        if (runs[i].second != 0)
-            (void)knvr_store_pulse(store, runs[i].name, runs[i].second,
-                                   runs[i].motion_peak, runs[i].sound_peak);
         if (runs[i].event_id != 0) {
             const int64_t ended = (int64_t)time(NULL);
             if (event_write(&runs[i], store, knvr_store_event_close(store, runs[i].event_id, ended)))

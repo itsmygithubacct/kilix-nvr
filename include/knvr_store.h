@@ -264,6 +264,24 @@ bool knvr_store_pulse(
     knvr_store *store, const char *camera, int64_t at, float motion,
     float audio);
 
+/* One camera's second, for knvr_store_pulses(). */
+typedef struct knvr_pulse_row {
+    const char *camera;
+    knvr_pulse pulse;
+} knvr_pulse_row;
+
+/*
+ * Record several seconds, typically every camera's just-completed one, in
+ * a single transaction: all of them or none.  Each row merges with what
+ * is stored the way knvr_store_pulse() does.
+ *
+ * A commit costs a durable write to the WAL, and the recorder steps every
+ * camera on one thread, so one commit per camera per second puts storage
+ * latency between each camera and the next.  Zero rows is a no-op.
+ */
+bool knvr_store_pulses(
+    knvr_store *store, const knvr_pulse_row *rows, size_t count);
+
 /*
  * The series between two times, resampled into `count` buckets.
  *

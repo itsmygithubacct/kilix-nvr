@@ -722,6 +722,63 @@ bool knvr_store_pulse(
     return ok;
 }
 
+bool knvr_store_pulses(
+    knvr_store *store, const knvr_pulse_row *rows, size_t count)
+{
+    sqlite3_stmt *statement = NULL;
+    bool ok = true;
+
+    if (store == NULL || (rows == NULL && count > 0u)) {
+        return false;
+    }
+    if (count == 0u) {
+        return true;
+    }
+    /* A savepoint rather than BEGIN, so a batch also nests inside a
+     * caller's transaction. */
+    if (sqlite3_exec(store->db, "SAVEPOINT pulses", NULL, NULL, NULL) !=
+        SQLITE_OK) {
+        return fail_sqlite(store, "cannot begin the pulse batch");
+    }
+    if (sqlite3_prepare_v2(
+            store->db,
+            "INSERT INTO pulse (camera, at, motion, audio) "
+            "VALUES (?1, ?2, ?3, ?4) "
+            "ON CONFLICT(camera, at) DO UPDATE SET "
+            "motion = MAX(pulse.motion, excluded.motion), "
+            "audio = MAX(pulse.audio, excluded.audio);",
+            -1, &statement, NULL) != SQLITE_OK) {
+        ok = fail_sqlite(store, "cannot record the pulses");
+    }
+    for (size_t i = 0u; ok && i < count; i++) {
+        if (rows[i].camera == NULL || rows[i].camera[0] == '\0') {
+            (void)snprintf(store->error, sizeof(store->error),
+                           "a pulse has no camera");
+            ok = false;
+            break;
+        }
+        (void)sqlite3_bind_text(statement, 1, rows[i].camera, -1,
+                                SQLITE_TRANSIENT);
+        (void)sqlite3_bind_int64(statement, 2, rows[i].pulse.at);
+        (void)sqlite3_bind_double(statement, 3, (double)rows[i].pulse.motion);
+        (void)sqlite3_bind_double(statement, 4, (double)rows[i].pulse.audio);
+        if (sqlite3_step(statement) != SQLITE_DONE) {
+            ok = fail_sqlite(store, "cannot record the pulses");
+        }
+        (void)sqlite3_reset(statement);
+    }
+    sqlite3_finalize(statement);
+    if (ok && sqlite3_exec(store->db, "RELEASE pulses", NULL, NULL, NULL) !=
+                  SQLITE_OK) {
+        ok = fail_sqlite(store, "cannot commit the pulse batch");
+    }
+    if (!ok) {
+        (void)sqlite3_exec(store->db, "ROLLBACK TO pulses", NULL, NULL, NULL);
+        (void)sqlite3_exec(store->db, "RELEASE pulses", NULL, NULL, NULL);
+    }
+    return ok;
+}
+
 bool knvr_store_pulse_series(
     const knvr_store *store, const char *camera, int64_t from, int64_t to,
     knvr_pulse *out, size_t count)
