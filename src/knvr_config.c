@@ -422,13 +422,15 @@ bool knvr_config_list(
         SQLITE_OK) {
         return fail_sqlite(mutable_config, "cannot list");
     }
-    while (sqlite3_step(statement) == SQLITE_ROW) {
+    int status;
+    while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_row(statement, &out[total]);
         }
         total++;
     }
     sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) return fail_sqlite(mutable_config, "cannot finish listing");
     if (count != NULL) {
         *count = total;
     }
@@ -1095,13 +1097,15 @@ bool knvr_config_detector_list(const knvr_config *config, const char *camera,
     if (camera != NULL) {
         (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     }
-    while (sqlite3_step(statement) == SQLITE_ROW) {
+    int status;
+    while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_detector(statement, &out[total]);
         }
         total++;
     }
     sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) return fail_sqlite(mutable_config, "cannot finish listing");
     if (count != NULL) {
         *count = total;
     }

@@ -1,6 +1,7 @@
 #include "knvr_config.h"
 #include "knvr_paths.h"
 
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -290,6 +291,45 @@ test_rejections(void)
     return true;
 }
 
+static sqlite3 *traced_db;
+
+static int capture_db(sqlite3 *db, char **error, const sqlite3_api_routines *api)
+{
+    (void)error; (void)api;
+    traced_db = db;
+    return SQLITE_OK;
+}
+
+static int interrupt_row(unsigned type, void *db, void *stmt, void *unused)
+{
+    (void)type; (void)stmt; (void)unused;
+    sqlite3_interrupt(db);
+    return 0;
+}
+
+static bool test_partial_policy_reads_fail(void)
+{
+    knvr_config *config = NULL;
+    knvr_detector detector;
+    size_t count = 0;
+    CHECK(sqlite3_auto_extension((void (*)(void))capture_db) == SQLITE_OK);
+    CHECK(fresh_store(&config));
+    sqlite3_cancel_auto_extension((void (*)(void))capture_db);
+    CHECK(knvr_config_add(config, "cam1"));
+    CHECK(knvr_config_add(config, "cam2"));
+    for (int i = 0; i < 2; i++) {
+        knvr_detector_init(&detector, i ? "cam2" : "cam1", "model");
+        CHECK(knvr_config_detector_add(config, &detector));
+    }
+    CHECK(sqlite3_trace_v2(traced_db, SQLITE_TRACE_ROW, interrupt_row, traced_db) == SQLITE_OK);
+    CHECK(!knvr_config_list(config, NULL, 0, &count));
+    CHECK(count == 0);
+    CHECK(!knvr_config_detector_list(config, NULL, NULL, 0, &count));
+    CHECK(count == 0);
+    knvr_config_close(config);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -310,6 +350,7 @@ main(void)
         {"listing reports what it could not fit",
          test_listing_reports_what_it_could_not_fit},
         {"on-view blindness", test_on_view_blindness},
+        {"interrupted listings", test_partial_policy_reads_fail},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;
