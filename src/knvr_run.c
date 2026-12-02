@@ -191,12 +191,19 @@ void knvr_run_options_init(knvr_run_options *options)
 
 bool knvr_run_ring_name(const char *camera, char *out, size_t size)
 {
-    if (camera == NULL || out == NULL) {
+    char home[KNVR_PATH_MAX];
+    struct stat info;
+    int n;
+
+    if (camera == NULL || out == NULL || !knvr_paths_home(home, sizeof(home)) ||
+        stat(home, &info) != 0) {
         return false;
     }
     /* Composed in one place so a viewer and a recorder cannot disagree
      * about what a camera's ring is called. */
-    return snprintf(out, size, "kilix-nvr.%s", camera) > 0;
+    n = snprintf(out, size, "kilix-nvr.%jx.%jx.%jx.%s", (uintmax_t)geteuid(),
+                 (uintmax_t)info.st_dev, (uintmax_t)info.st_ino, camera);
+    return n > 0 && (size_t)n < size;
 }
 
 /* --------------------------- starting a camera --------------------------- */
@@ -461,7 +468,7 @@ static bool camera_start(camera_run *run, const knvr_camera *policy,
     run->detects = policy->detect == KNVR_DETECT_ALWAYS;
     run->on_view = policy->detect == KNVR_DETECT_ON_VIEW;
     if (options->publish) {
-        char ring[KNVR_NAME_MAX + 32];
+        char ring[KRTSP_FRAME_NAME_MAX];
 
         if (knvr_run_ring_name(run->name, ring, sizeof(ring)) &&
             !krtsp_frame_init_shared(&run->ring, ring,

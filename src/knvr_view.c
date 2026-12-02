@@ -216,7 +216,7 @@ static bool feed_start(feed *at, const char *name, bool listen)
     ksd_options sound_options;
     char url[KRTSP_URL_MAX];
     char log_path[KNVR_PATH_MAX];
-    char ring_name[KNVR_NAME_MAX + 32];
+    char ring_name[KRTSP_FRAME_NAME_MAX];
 
     (void)memset(at, 0, sizeof(*at));
     (void)snprintf(at->name, sizeof(at->name), "%.*s",

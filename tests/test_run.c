@@ -37,11 +37,51 @@ static bool test_the_name_is_composed_not_guessed(void)
     char name[128];
 
     CHECK(knvr_run_ring_name("sample-camera", name, sizeof(name)));
-    CHECK(strcmp(name, "kilix-nvr.sample-camera") == 0);
+    CHECK(name[0] != 0);
     /* Both sides call this, so a viewer looking for a camera it was told
      * about finds the ring the recorder made. */
     CHECK(!knvr_run_ring_name(NULL, name, sizeof(name)));
     CHECK(!knvr_run_ring_name("sample-camera", NULL, sizeof(name)));
+    return true;
+}
+
+static bool test_rings_belong_to_their_home(void)
+{
+    char homes[2][64] = {"/tmp/knvr-home-a-XXXXXX", "/tmp/knvr-home-b-XXXXXX"};
+    char names[2][KRTSP_FRAME_NAME_MAX];
+    krtsp_frame *rings[2] = {NULL, NULL};
+    const char *env = getenv("KILIX_NVR_HOME");
+    char *original = env != NULL ? strdup(env) : NULL;
+
+    for (int i = 0; i < 2; i++) {
+        CHECK(mkdtemp(homes[i]) != NULL);
+        CHECK(setenv("KILIX_NVR_HOME", homes[i], 1) == 0);
+        CHECK(knvr_run_ring_name("cam1", names[i], sizeof(names[i])));
+        if (i == 1) CHECK(strcmp(names[0], names[1]) != 0);
+        CHECK(krtsp_frame_init_shared(&rings[i], names[i], WIDTH, HEIGHT, 2));
+        memset(krtsp_frame_back(rings[i]), i + 1, krtsp_frame_size(rings[i]));
+        krtsp_frame_publish(rings[i], NULL);
+    }
+    for (int i = 0; i < 2; i++) {
+        char name[KRTSP_FRAME_NAME_MAX];
+        krtsp_frame *reader = NULL;
+        uint64_t sequence = 0;
+        CHECK(setenv("KILIX_NVR_HOME", homes[i], 1) == 0);
+        CHECK(knvr_run_ring_name("cam1", name, sizeof(name)));
+        CHECK(krtsp_frame_attach(&reader, name));
+        const uint8_t *frame = krtsp_frame_borrow(reader, &sequence, NULL);
+        CHECK(frame != NULL && frame[0] == i + 1);
+        krtsp_frame_release(reader);
+        krtsp_frame_free(reader);
+        krtsp_frame_free(rings[i]);
+        CHECK(rmdir(homes[i]) == 0);
+    }
+    if (original) {
+        CHECK(setenv("KILIX_NVR_HOME", original, 1) == 0);
+        free(original);
+    } else {
+        CHECK(unsetenv("KILIX_NVR_HOME") == 0);
+    }
     return true;
 }
 
@@ -134,6 +174,7 @@ int main(void)
         const char *name;
         bool (*function)(void);
     } tests[] = {
+        {"rings belong to their recorder home", test_rings_belong_to_their_home},
         {"the ring name is composed", test_the_name_is_composed_not_guessed},
         {"a run publishes by default", test_options_publish_by_default},
         {"another process reads the frames",

@@ -1452,7 +1452,7 @@ static bool zone_map_path(const char *camera, char *out, size_t size)
 static bool grab_published(const char *camera, const char *ppm, int *width,
                            int *height)
 {
-    char ring_name[KNVR_NAME_MAX + 32];
+    char ring_name[KRTSP_FRAME_NAME_MAX];
     krtsp_frame *ring = NULL;
     const int w = 640, h = 360; /* the recorder's decode size, as watch's */
     bool ok = false;
