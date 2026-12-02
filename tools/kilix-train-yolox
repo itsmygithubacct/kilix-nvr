@@ -35,6 +35,11 @@ import tempfile
 import urllib.request
 
 RELEASE = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
+# SHA-256 of the unmodified 0.1.1rc0 release assets at RELEASE.
+WEIGHT_DIGESTS = {
+    "s": "f55ded7181e1b0c13285c56e7790b8f0e8f8db590fe4edb37f0b7f345c913a30",
+    "tiny": "9de513de589ac98bb92d3bca53b5af7b9acfa9b0bacb831f7999d0f7afaee8f0",
+}
 # YOLOX sizes: depth and width multipliers.  tiny is about 5 MB at 8 bits,
 # small enough to stay in a USB Coral's 8 MiB parameter cache; s is not.
 ARCHES = {"s": (0.33, 0.50), "tiny": (0.33, 0.375)}
@@ -136,12 +141,19 @@ def weights(arch="s"):
     cache = Path("~/.cache/kilix-nvr-train").expanduser()
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"yolox_{arch}.pth"
-    if not path.exists():
-        say(0.0, f"downloading COCO-pretrained YOLOX-{arch} weights")
-        with urllib.request.urlopen(RELEASE + path.name, timeout=120) as response, \
-                tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+    expected = WEIGHT_DIGESTS[arch]
+    if path.exists():
+        if sha256(path) != expected:
+            sys.exit(f"SHA-256 mismatch for cached {path.name}; remove it to download again")
+        return path
+    say(0.0, f"downloading COCO-pretrained YOLOX-{arch} weights")
+    with tempfile.TemporaryDirectory(dir=cache) as staging:
+        download = Path(staging) / path.name
+        with urllib.request.urlopen(RELEASE + path.name, timeout=120) as response, download.open("wb") as out:
             shutil.copyfileobj(response, out)
-        os.replace(out.name, path)
+        if sha256(download) != expected:
+            sys.exit(f"SHA-256 mismatch for downloaded {path.name}")
+        os.replace(download, path)
     return path
 
 
