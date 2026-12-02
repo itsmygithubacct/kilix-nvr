@@ -372,10 +372,13 @@ class WallVerdicts:
     """What the recorder reports: verdicts, and the frame of each finding."""
     def __init__(self):
         self.rows = []
+        self.unjudged = []
 
     def archive(self, action, camera="", spec=""):
         if action == "verdicts":
             return [dict(r) for r in self.rows]
+        if action == "unjudged":
+            return list(self.unjudged)
         if action == "finding_frame":
             if float(spec) < 0:
                 raise Problem("no retained video at that moment")
@@ -414,6 +417,16 @@ assert project.import_verdicts(wall, "pets")["agreed"] == 1
 wrong = project.image(wrong["id"])
 assert wrong["negative"] == 0 and [b["label"] for b in project.boxes(wrong["id"])] == ["dog"]
 assert not project.proposals(wrong["id"], "")
+# Clearing a verdict on the wall takes its label back...
+wall.rows = [r for r in wall.rows if r["id"] != 1]
+wall.unjudged = [1]
+assert project.import_verdicts(wall, "pets")["cleared"] == 1
+assert project.boxes(agreed["id"]) == [] and project.image(agreed["id"])["done"] == 0
+# ...but a finding retention removed (no verdict, no finding) keeps its label.
+wall.rows = [r for r in wall.rows if r["id"] != 2]
+wall.unjudged = []
+assert "cleared" not in project.import_verdicts(wall, "pets")
+assert [b["label"] for b in project.boxes(corrected["id"])] == ["cat"]
 
 # ------------------------------------------------------- the PNG reader
 

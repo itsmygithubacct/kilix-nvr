@@ -503,13 +503,14 @@ static bool test_sweep_segments(void)
         char path[4096];
         const char *was = getenv("PATH");
         char saved[3000];
+        char script[4000];
 
         (void)snprintf(saved, sizeof(saved), "%s", was != NULL ? was : "");
         (void)snprintf(shim, sizeof(shim), "%s/build/test-custom-noffmpeg", home);
-        (void)snprintf(make, sizeof(make),
+        (void)snprintf(script, sizeof(script),
                        "mkdir -p '%s' && printf '#!/bin/sh\\nexit 127\\n' > "
                        "'%s/ffmpeg' && chmod +x '%s/ffmpeg'", shim, shim, shim);
-        CHECK(system(make) == 0);
+        CHECK(system(script) == 0);
         (void)snprintf(path, sizeof(path), "%s:%s", shim, saved);
         CHECK(setenv("PATH", path, 1) == 0);
         (void)knvr_sweep(config, store, NULL, 0, false, &stats);

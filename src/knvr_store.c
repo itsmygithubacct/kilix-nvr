@@ -1557,6 +1557,20 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
                        "DELETE FROM verdict WHERE finding NOT IN "
                        "(SELECT id FROM finding);",
                        NULL, NULL, NULL);
+    return true;
+}
+
+bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
+                            int64_t now)
+{
+    sqlite3_stmt *statement = NULL;
+
+    if (store == NULL || camera == NULL) {
+        return false;
+    }
+    if (days <= 0) {
+        return true;
+    }
     /* Sweep progress for segments retention has already taken.  Segment
      * names are local start times, so they compare as strings. */
     {

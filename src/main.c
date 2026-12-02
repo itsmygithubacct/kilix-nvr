@@ -1025,9 +1025,18 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     /* Custom-detector findings keep the camera's days, like its events. */
     if (!dry_run) {
         for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
-            (void)knvr_store_prune_findings(store, cameras[i].name,
-                                            cameras[i].retain_days,
+            const knvr_camera *c = &cameras[i];
+            /* Sweep progress lasts as long as the segments it covers: a
+             * clips camera keeps them for video_days. */
+            const int segment_days =
+                c->record == KNVR_RECORD_CLIPS && c->video_days > c->retain_days
+                    ? c->video_days
+                    : c->retain_days;
+
+            (void)knvr_store_prune_findings(store, c->name, c->retain_days,
                                             (int64_t)time(NULL), NULL);
+            (void)knvr_store_prune_swept(store, c->name, segment_days,
+                                         (int64_t)time(NULL));
         }
     }
     /* Snapshots on their own clock: they outlive the clips on purpose. */

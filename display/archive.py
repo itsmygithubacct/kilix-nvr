@@ -503,6 +503,17 @@ def read_archive(action, camera="", stamp=""):
                     return []
             if action == "verdicts":
                 return verdicts(con, camera)
+            if action == "unjudged":
+                # Findings that still exist but carry no verdict: one whose
+                # verdict was cleared on the wall (a pruned finding is gone
+                # altogether and is not listed).
+                try:
+                    return [row[0] for row in con.execute(
+                        """SELECT f.id FROM finding f LEFT JOIN verdict v
+                        ON v.finding = f.id WHERE v.finding IS NULL
+                        AND (? = '' OR f.detector = ?)""", (camera, camera))]
+                except sqlite3.OperationalError:
+                    return []
             if action == "boxes":
                 return boxes(con, camera, stamp)
             if action == "retrain":
@@ -536,8 +547,8 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
-    if action in ("events", "subjects", "findings", "verdicts", "retrain", "boxes",
-                  "detector_labels"):
+    if action in ("events", "subjects", "findings", "verdicts", "unjudged", "retrain",
+                  "boxes", "detector_labels"):
         return []
     if camera not in urls or Path(camera).name != camera:
         return rows

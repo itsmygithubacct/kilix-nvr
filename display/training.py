@@ -480,6 +480,14 @@ class Project:
                 progress(done / max(1, len(image_ids)), f"{done}/{len(image_ids)} frames")
         return done
 
+    def forget_import(self, image_id, box, proposal):
+        """Undo what one imported verdict added to the labels."""
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM box WHERE id=?", (box,))
+            self.db.execute("DELETE FROM proposal WHERE id=?", (proposal,))
+            if not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
+                self.db.execute("UPDATE image SET done=0, negative=0 WHERE id=?", (image_id,))
+
     def import_verdicts(self, recorder, detector=None, progress=None, cancel=None):
         """Turn verdicts given on the camera wall into labels.
 
@@ -493,6 +501,18 @@ class Project:
         with self.lock:
             done = {f: (d, i, b, p) for f, d, i, b, p in
                     self.db.execute("SELECT finding, decided, image, box, proposal FROM verdict_import")}
+        # A verdict cleared on the wall takes back what it added.  Only
+        # findings that still exist without a verdict count: one that aged
+        # out of retention keeps its label, since the label is the point.
+        try:
+            cleared = set(recorder.archive("unjudged", detector or self.name) or []) & set(done)
+        except Problem:
+            cleared = set()             # an older recorder: nothing to take back
+        for finding in cleared:
+            self.forget_import(*done.pop(finding)[1:])
+            with self.lock, self.db:
+                self.db.execute("DELETE FROM verdict_import WHERE finding=?", (finding,))
+            outcome["cleared"] += 1
         for index, row in enumerate(rows):
             if cancel and cancel.is_set():
                 break
@@ -501,12 +521,7 @@ class Project:
                 outcome["unchanged"] += 1
                 continue
             if previous:
-                _, image_id, box, proposal = previous
-                with self.lock, self.db:
-                    self.db.execute("DELETE FROM box WHERE id=?", (box,))
-                    self.db.execute("DELETE FROM proposal WHERE id=?", (proposal,))
-                    if not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
-                        self.db.execute("UPDATE image SET done=0, negative=0 WHERE id=?", (image_id,))
+                self.forget_import(*previous[1:])
             try:
                 data = recorder.archive("finding_frame", row["camera"], row["at"])
             except Problem:

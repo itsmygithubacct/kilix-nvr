@@ -148,10 +148,12 @@ class Sources:
         over SSH when remote) and return (path there, picture count)."""
         name = "kilix-nvr-timelapse-" + "".join(c if c.isalnum() or c in "-_" else "_" for c in camera) + ".mp4"
         if self.host:
-            script = ('d="${XDG_RUNTIME_DIR:-/tmp}"; '
-                      f'kilix nvr timelapse export {shlex.quote(camera)} "$d/{name}" --fps {int(fps)}'
+            # Non-interactive SSH has no ~/.local/bin on PATH, where the
+            # recorder's kilix-nvr usually is (as in nvr() below).
+            script = ('PATH="$HOME/.local/bin:$PATH"; d="${XDG_RUNTIME_DIR:-/tmp}"; '
+                      f'kilix-nvr timelapse export {shlex.quote(camera)} "$d/{name}" --fps {int(fps)}'
                       ' >/dev/null && printf "%s\\n" "$d/' + name + '"; '
-                      f'kilix nvr timelapse list {shlex.quote(camera)} | wc -l')
+                      f'kilix-nvr timelapse list {shlex.quote(camera)} | wc -l')
             done = subprocess.run(self.ssh + [script], capture_output=True, text=True, timeout=180)
         else:
             binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")

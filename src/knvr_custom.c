@@ -904,8 +904,11 @@ static bool sweep_segment(knvr_store *store, const knvr_detector *policy,
     (void)close(fd);
     (void)waitpid(child, &status, 0);
     free(frame);
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
-        *could_not_start = true; /* the child could not exec ffmpeg */
+    if ((WIFEXITED(status) && WEXITSTATUS(status) == 127) ||
+        (clean && WIFSIGNALED(status))) {
+        /* ffmpeg never ran, or something (the OOM killer) killed it: the
+         * file was not judged, so it is tried again next run. */
+        *could_not_start = true;
     }
     return clean && ended && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }

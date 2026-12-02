@@ -362,6 +362,11 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
 bool knvr_store_prune_findings(knvr_store *store, const char *camera,
                                int days, int64_t now, size_t *removed);
 
+/* Forget sweep progress for segments older than `days` (how long the
+ * camera's segments are kept, not its findings); 0 keeps it. */
+bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
+                            int64_t now);
+
 /*
  * A person's verdict on a finding, the review loop that grows a detector's
  * training set: "agree" (it is what the detector said), "disagree" (it is

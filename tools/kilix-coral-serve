@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -44,6 +45,21 @@ def socket_path():
     if runtime and os.path.isdir(runtime):
         return Path(runtime) / "kilix-coral.sock"
     return Path(f"/tmp/kilix-coral-{os.getuid()}") / "sock"
+
+
+def private_parent(path, create=False):
+    """Refuse a socket folder another account owns or can write to.
+
+    The /tmp fallback is shared: someone else could create
+    /tmp/kilix-coral-<uid> first and listen there, receiving frames and
+    answering with whatever detections they like."""
+    folder = Path(path).parent
+    if create:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(folder)
+    shared = info.st_mode & (0o077 if folder.name.startswith("kilix-coral-") else 0o022)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or shared:
+        raise PermissionError(f"{folder} must be a private directory owned by this user")
 
 
 def send(stream, data):
@@ -92,6 +108,11 @@ class Client:
         deadline = time.monotonic() + wait
         started = False
         while True:
+            if path.exists():
+                try:
+                    private_parent(path)
+                except PermissionError as error:
+                    raise Unavailable(str(error)) from None
             try:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.connect(str(path))
@@ -261,7 +282,7 @@ class Server:
                 self.last_seen = time.monotonic()
 
     def run(self, path):
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        private_parent(path, create=True)
         # One server: whoever holds the lock serves; the rest leave.
         lock = open(str(path) + ".lock", "w")
         try:

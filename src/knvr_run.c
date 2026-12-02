@@ -919,6 +919,7 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
                                   &run->event_id)) {
             run->last_motion = (time_t)at;
             run->still_saved = false;
+            run->snapshot_score = 0.0;
         }
         /* Continued sound extends the same event's quiet interval, just
          * as continued motion does. Otherwise a long sound is split. */
@@ -1202,7 +1203,6 @@ typedef struct finding_context {
 static void finding_event(void *context, knvr_finding *finding)
 {
     finding_context *where = context;
-    knvr_detection detection;
 
     for (size_t i = 0u; i < where->count; i++) {
         camera_run *run = &where->runs[i];
@@ -1226,18 +1226,9 @@ static void finding_event(void *context, knvr_finding *finding)
             (void)knvr_store_event_touch(where->store, run->event_id);
         }
         run->last_motion = time(NULL);
+        /* Linked by finding->event only: a copy in `detection` would be
+         * drawn twice on the wall and counted as an ordinary object. */
         finding->event = run->event_id;
-        (void)memset(&detection, 0, sizeof(detection));
-        detection.event = run->event_id;
-        detection.at = finding->at;
-        (void)snprintf(detection.label, sizeof(detection.label), "%s",
-                       finding->label);
-        detection.score = (double)finding->score;
-        detection.x = finding->x;
-        detection.y = finding->y;
-        detection.w = finding->w;
-        detection.h = finding->h;
-        (void)knvr_store_add_detection(where->store, &detection);
         return;
     }
 }
