@@ -203,16 +203,13 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 test-install: $(COMMAND)
 	@set -eu; stage=$$(mktemp -d); trap 'rm -rf "$$stage"' EXIT; \
 	$(MAKE) --no-print-directory install DESTDIR="$$stage"; \
-	actual=$$(find -L "$$stage$(PREFIX)/bin" -maxdepth 1 -type f \
+	actual=$$(find -L "$$stage$(PREFIX)/bin" -mindepth 1 -maxdepth 1 -type f \
 		-printf '%f\n' | LC_ALL=C sort); \
-	expected=$$(printf '%s\n' kilix-coral-install kilix-listen-classify kilix-look-detect \
+	expected=$$(printf '%s\n' kilix-coral-install \
 		kilix-nvr kilix-sound-fetch-model | LC_ALL=C sort); \
 	test "$$actual" = "$$expected" || { \
 		printf 'installed command manifest mismatch\nexpected:\n%s\nactual:\n%s\n' \
 			"$$expected" "$$actual" >&2; exit 1; }; \
-	env -u KILIX_OBJECT_DETECTOR PATH="$$stage$(PREFIX)/bin:$$PATH" \
-		sh -c 'test "$$(command -v kilix-look-detect)" = "$$1"' sh \
-		"$$stage$(PREFIX)/bin/kilix-look-detect"; \
 	env -u KILIX_OBJECT_DETECTOR KILIX_NVR_HOME="$$stage/state" \
 		"$$stage$(PREFIX)/bin/kilix-nvr" --selftest >/dev/null; \
 	test -f "$$stage$(PREFIX)/libexec/kilix-nvr/kilix-coral-detect"; \
@@ -232,9 +229,8 @@ sanitize: clean
 
 # The object helper enters the installed YOLOX runtime through Kilix's model
 # and runtime checks. It never invokes the legacy model-fetching backend.
-INSTALL_TOOLS := tools/kilix-listen-classify \
-	tools/kilix-look-detect \
-	tools/kilix-coral-install
+PRIVATE_PROVIDERS := tools/kilix-listen-classify tools/kilix-look-detect
+INSTALL_TOOLS := tools/kilix-coral-install
 
 install: all
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/libexec/kilix-nvr
@@ -245,7 +241,8 @@ install: all
 	$(INSTALL) -m 755 tools/kilix-coral-export $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 755 $(TRAIN_OUTPUT) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -d $(DESTDIR)$(PREFIX)/bin
-	$(INSTALL) -m 755 $(COMMAND) $(DESTDIR)$(PREFIX)/bin/
+	$(INSTALL) -m 755 $(COMMAND) $(PRIVATE_PROVIDERS) $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
+	ln -sfn ../libexec/kilix-nvr/kilix-nvr $(DESTDIR)$(PREFIX)/bin/kilix-nvr
 	$(INSTALL) -m 644 $(KSD)/tools/kilix_sound_runtime.py $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	$(INSTALL) -m 755 $(KSD)/tools/kilix-sound-fetch-model $(DESTDIR)$(PREFIX)/libexec/kilix-nvr/
 	ln -sf ../libexec/kilix-nvr/kilix-sound-fetch-model $(DESTDIR)$(PREFIX)/bin/kilix-sound-fetch-model

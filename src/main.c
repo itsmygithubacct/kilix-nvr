@@ -617,7 +617,7 @@ int main(int argc, char **argv)
                              : strcmp(command, "train") == 0 ? "train_ui.py"
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
                                                              : "display.py";
-        const char *locations[] = {"display", "../libexec/kilix-nvr"};
+        const char *locations[] = {"display", ".", "../libexec/kilix-nvr"};
         for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
             int written = snprintf(script, sizeof(script), "%s/%s/%s", binary, locations[i], module);
             if (written < 0 || (size_t)written >= sizeof(script) || access(script, R_OK)) continue;
