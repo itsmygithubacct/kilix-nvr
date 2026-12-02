@@ -101,6 +101,40 @@ class CoralTests(unittest.TestCase):
         for wheel in ("tflite_runtime.whl", "numpy.whl", "pillow.whl"):
             self.assertEqual({r[1] for r in rows if r[0] == wheel}, {"3.11", "3.12"})
 
+    def test_privileged_rule_uses_verified_package(self):
+        # Exercise the privileged branch with a private destination and no sudo.
+        script = INSTALLER.read_text().split('if [ "$udev" = 1 ]; then', 1)[1]
+        script = script.split('elif [ ! -e "$UDEV_RULE" ]; then', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rule = "60-libedgetpu1-std.rules"
+            (root / rule).write_text("# changed after staging")
+            package = root / "package"
+            (package / "DEBIAN").mkdir(parents=True)
+            (package / "DEBIAN").chmod(0o755)
+            (package / "DEBIAN/control").write_text(
+                "Package: fixture\nVersion: 1\nArchitecture: all\n"
+                "Maintainer: Test <test@example.invalid>\nDescription: test rule\n")
+            rules = package / "usr/lib/udev/rules.d"
+            rules.mkdir(parents=True)
+            (rules / rule).write_text("# approved")
+            deb = root / "runtime.deb"
+            subprocess.run(["dpkg-deb", "--build", str(package), str(deb)],
+                           capture_output=True, check=True)
+            import hashlib
+            pin = hashlib.sha256(deb.read_bytes()).hexdigest()
+            target = root / "installed"
+            env = dict(os.environ, PREFIX=str(root), deb=str(deb), UDEV_RULE=str(target),
+                       PINS="libedgetpu.deb any " + pin, USER="fixture")
+            simulated = ('set -eu; sudo() { if [ "$1" != udevadm ]; then "$@"; fi; }; '
+                         'log() { :; }; ' + script)
+            subprocess.run(["bash", "-c", simulated], env=env, check=True)
+            self.assertEqual(target.read_text(), "# approved")
+            deb.write_bytes(b"changed")
+            self.assertNotEqual(subprocess.run(["bash", "-c", simulated], env=env,
+                                               capture_output=True).returncode, 0)
+            self.assertEqual(target.read_text(), "# approved")
+
     def test_refuses_root_and_relative_homes(self):
         result = subprocess.run([str(INSTALLER)], env={"PATH": "/usr/bin:/bin",
                                 "HOME": "/nonexistent", "KILIX_CORAL_HOME": "relative"},

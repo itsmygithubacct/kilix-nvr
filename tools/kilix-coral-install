@@ -166,7 +166,18 @@ rm -rf -- "$PREFIX.old"
 log "installed $PREFIX"
 
 if [ "$udev" = 1 ]; then
-  sudo install -m 0644 "$PREFIX/60-libedgetpu1-std.rules" "$UDEV_RULE"
+  pin=$(awk '$1=="libedgetpu.deb" {print $3; exit}' <<<"$PINS")
+  # Verify a private privileged copy, then install from those same bytes.
+  sudo sh -ceu '
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    dir=$(mktemp -d /tmp/kilix-udev.XXXXXXXX)
+    cleanup() { rm -rf -- "$dir"; }
+    trap cleanup EXIT
+    cat >"$dir/runtime.deb"
+    printf "%s  %s\n" "$1" "$dir/runtime.deb" | sha256sum --strict -c -
+    dpkg-deb -x "$dir/runtime.deb" "$dir/package"
+    install -m 0644 "$dir/package/usr/lib/udev/rules.d/60-libedgetpu1-std.rules" "$2"
+  ' sh "$pin" "$UDEV_RULE" <"$deb"
   sudo udevadm control --reload-rules
   sudo udevadm trigger --subsystem-match=usb
   id -nG | tr ' ' '\n' | grep -qx plugdev || log "add yourself to plugdev: sudo adduser $USER plugdev (then log in again)"
