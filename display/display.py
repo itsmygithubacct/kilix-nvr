@@ -362,8 +362,11 @@ class Sources:
             if frigate
             else self.archive("snapshot", cam)
         )
+        received_at = time.time()
         with Image.open(io.BytesIO(data)) as im:
-            return im.convert("RGB")
+            frame = im.convert("RGB")
+        frame.info["received_at"] = received_at
+        return frame
 
 
 class RemoteClip:
@@ -757,6 +760,8 @@ class Wall:
         if future and future.done():
             try:
                 self.results[key] = future.result()
+                if isinstance(key, tuple) and key[0] == "frame" and self.results[key] is not None:
+                    self.results[key].info.setdefault("received_at", time.time())
                 self.errors.pop(key, None)
             except (
                 OSError,
@@ -1189,10 +1194,16 @@ class Wall:
         return self.update(("detector labels", detector), 60,
                            self.sources.detector_labels, detector) or []
 
+    @staticmethod
+    def frame_age(frame):
+        if frame is None or "received_at" not in frame.info:
+            return ""
+        return f" · last picture {max(0, int(time.time() - frame.info['received_at']))}s ago"
+
     def picture_of(self, camera, selection):
         """The picture a right-click was on, frozen, and its moment."""
         if selection[0] == "snapshot" and selection[1] is not None:
-            return selection[1].copy(), time.time()
+            return selection[1].copy(), selection[1].info.get("received_at", time.time())
         if (selection[0] == "row" and selection[1] == self.selected
                 and self.player.frame is not None and self.camera == camera):
             return self.player.frame.copy(), selection[1][0] + self.player.position
@@ -1602,7 +1613,7 @@ class Wall:
                         overlay(placed, self.boxes_at(self.camera), self.camera)
                 failed = ("frame", self.camera) in self.errors
                 text(pad, h - line * 4,
-                     "Live picture unavailable · retrying" if failed
+                     "Live picture unavailable · retrying" + self.frame_age(frame) if failed
                      else "● Live   ·   pick a motion clip on the right to play it",
                      muted if failed else accent)
             else:
@@ -1720,7 +1731,7 @@ class Wall:
                 text(
                     x,
                     y,
-                    name + (" · offline" if failed else ""),
+                    name + (" · offline" + self.frame_age(frame) if failed else ""),
                     muted if failed else ink,
                 )
                 if frame and box[3] - y > line + pad:
@@ -2224,7 +2235,7 @@ class Wall:
             return
         item = media_item(self.sources, camera, selection, self.local_events)
         kind, value = selection
-        stamp = time.time() if kind == "snapshot" else value[1] if kind == "event" else value[0]
+        stamp = value.info.get("received_at", time.time()) if kind == "snapshot" else value[1] if kind == "event" else value[0]
         filename = suggested_name(camera, stamp, item[2])
         with tempfile.TemporaryDirectory() as tmp:
             result = Path(tmp) / "destination"

@@ -22,6 +22,48 @@ from PIL import Image, ImageFont
 
 
 class DisplayTests(unittest.TestCase):
+    def test_snapshot_received_before_wall_poll(self):
+        import io
+        from concurrent.futures import Future
+        encoded = io.BytesIO()
+        Image.new("RGB", (20,10)).save(encoded, format="JPEG")
+        sources = display.Sources({})
+        with patch.object(sources, "archive", return_value=encoded.getvalue()), patch.object(display.time, "time", return_value=100):
+            image = sources.snapshot("cam1", False)
+        wall = display.Wall(sources)
+        self.addCleanup(wall.pool.shutdown)
+        result = Future()
+        result.set_result(image)
+        key = ("frame","cam1")
+        wall.jobs[key] = result
+        with patch.object(display.time, "time", return_value=160):
+            frame = wall.update(key, 30, lambda: None)
+            self.assertEqual(wall.picture_of("cam1", ("snapshot",frame))[1], 100)
+
+    def test_stale_snapshot_time(self):
+        wall = display.Wall(Mock())
+        self.addCleanup(wall.pool.shutdown)
+        from concurrent.futures import Future
+        key = ("frame","cam1")
+        image = Image.new("RGB",(20,10))
+        for error in (False,True):
+            done = Future()
+            if error:
+                done.set_exception(OSError("offline"))
+            else:
+                done.set_result(image)
+            wall.jobs[key] = done
+            with patch.object(display.time, "time", return_value=200 if error else 100):
+                frame = wall.update(key,30,lambda: None)
+        with patch.object(display.time, "time", return_value=200):
+            self.assertIn("100s",wall.frame_age(frame))
+            self.assertEqual(wall.picture_of("cam1",("snapshot",frame))[1],100)
+            wall.local_events = set()
+            with patch.object(display,"suggested_name",return_value="cam1.jpg") as name, patch.object(display.subprocess,"run"):
+                wall.save_as("cam1",("snapshot",frame))
+            name.assert_called_once_with("cam1",100,".jpg")
+
+
     def test_remote_manager_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             bindir = Path(tmp) / ".local/bin"
