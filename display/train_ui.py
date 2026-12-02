@@ -29,7 +29,7 @@ import training  # noqa: E402
 from training import Problem  # noqa: E402
 
 COLOURS = ("#f5c542", "#4fc3f7", "#ef5350", "#66bb6a", "#ab47bc", "#ff8a65", "#26a69a", "#d4e157")
-MODES = ("off", "motion", "live", "sweep")
+MODES = ("keep current", "off", "motion", "live", "sweep")
 KINDS = ("motion", "detection", "finding", "recording")
 
 
@@ -176,6 +176,8 @@ class App:
             return self.error(exc)
         self.project_var.set(name)
         self.detector_var.set(name)
+        self.mode_vars.clear()
+        self.refresh_install()
         self.selected = self.drag = None
         self.sight_tree.delete(*self.sight_tree.get_children())
         self.image_id = None
@@ -883,8 +885,10 @@ class App:
     def refresh_install(self):
         for child in self.camera_modes.winfo_children():
             child.destroy()
+        self.mode_vars.clear()
         for i, camera in enumerate(self.cameras):
-            var = self.mode_vars.setdefault(camera, self.tk.StringVar(value="off"))
+            var = self.tk.StringVar(value="keep current")
+            self.mode_vars[camera] = var
             self.ttk.Label(self.camera_modes, text=camera).grid(row=i // 4, column=(i % 4) * 2, sticky="e", padx=4)
             self.ttk.Combobox(self.camera_modes, textvariable=var, values=MODES, state="readonly",
                               width=8).grid(row=i // 4, column=(i % 4) * 2 + 1, sticky="w", padx=4)
@@ -905,7 +909,7 @@ class App:
         version = (self.models_tree.selection() or [project.selected()])[0]
         if not version:
             raise Problem("Pick or select a model.")
-        cameras = {c: v.get() for c, v in self.mode_vars.items()}
+        cameras = {c: v.get() for c, v in self.mode_vars.items() if v.get() != "keep current"}
         detector = self.detector_var.get().strip()
         confidence = float(self.confidence_var.get())
 

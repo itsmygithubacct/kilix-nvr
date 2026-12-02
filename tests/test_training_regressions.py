@@ -51,7 +51,7 @@ class Regression(unittest.TestCase):
         app.project, app.task, app.selected = None, None, ("box", 1)
         app.drag, app.image_id = ("move",), 1
         app.project_var, app.detector_var = Mock(), Mock()
-        app.mode_vars, app.refresh = {}, Mock()
+        app.mode_vars, app.refresh, app.refresh_install = {}, Mock(), Mock()
         app.sight_tree = Mock()
         app.sight_tree.get_children.return_value = ()
         app.open(p.name)
@@ -71,6 +71,29 @@ class Regression(unittest.TestCase):
         p.mark_negative(j)
         app.refresh_images()
         self.assertIsNone(app.image_id)
+
+    def test_install_preserves_unedited_cameras(self):
+        app = train_ui.App.__new__(train_ui.App)
+        project = Mock()
+        app.need_project = lambda: project
+        app.models_tree = Mock()
+        app.models_tree.selection.return_value = ("m001",)
+        app.detector_var, app.confidence_var = Mock(), Mock()
+        app.detector_var.get.return_value, app.confidence_var.get.return_value = "pets", 0.5
+        app.settings, app.recorder = {}, Mock()
+        app.camera_modes, app.tk, app.ttk = Mock(), Mock(), Mock()
+        app.camera_modes.winfo_children.return_value = ()
+        def variable(value):
+            v = Mock()
+            v.get.return_value = value
+            return v
+        app.tk.StringVar.side_effect = variable
+        app.cameras, app.mode_vars = ["cam1", "cam2"], {}
+        app.refresh_install()
+        app.mode_vars["cam1"].get.return_value = "live"
+        app.background = lambda name, fn, done: fn(None, None)
+        app.install()
+        self.assertEqual(project.install.call_args.args[2], {"cam1": "live"})
 
 if __name__ == "__main__":
     unittest.main()
