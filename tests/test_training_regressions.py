@@ -253,5 +253,40 @@ class Regression(unittest.TestCase):
         self.assertEqual(versions, ["m1001", "m1002"])
         self.assertTrue(all((folder / v / "train.json").exists() for v in versions))
 
+    def test_verdict_revisions_continue_after_an_unusable_row(self):
+        project = self.project()
+        def finding(i):
+            return dict(id=i, camera="cam1", detector="pets", at=i, label="dog", correct="",
+                        verdict="agree", decided=10, mode="motion", score=1, x=1, y=1, w=8,
+                        h=8, frame_w=32, frame_h=32)
+        rows = [finding(1)]
+        def fetch(action, cam, stamp=None):
+            if action == "verdicts":
+                return rows
+            if action == "unjudged":
+                return []
+            stamp = int(str(stamp).split("|")[-1])
+            if stamp in (1, 2) and len(rows) > 1:
+                raise training.Problem("expired")
+            return picture(stamp)
+        recorder = SimpleNamespace(archive=fetch, host="")
+        project.import_verdicts(recorder)
+        rows[0].update(verdict="disagree", correct="cat")
+        rows.extend([finding(2), finding(3)])
+        project.import_verdicts(recorder)
+        self.assertEqual(project.boxes(1)[0]["label"], "cat")
+        rows[0].update(correct="two words", decided=11)
+        rows.append(finding(4))
+        result = project.import_verdicts(recorder)
+        self.assertEqual(result["invalid class"], 1)
+        self.assertEqual(result["agreed"], 1)
+        self.assertEqual(project.boxes(1)[0]["label"], "cat")
+        rows[:] = [dict(rows[0], correct="fox", decided=12)]
+        project.db.execute("""CREATE TRIGGER stop_update BEFORE INSERT ON source_verdict
+                              BEGIN SELECT RAISE(ABORT, 'fixture interruption'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            project.import_verdicts(recorder)
+        self.assertEqual(project.boxes(1)[0]["label"], "cat")
+
 if __name__ == "__main__":
     unittest.main()

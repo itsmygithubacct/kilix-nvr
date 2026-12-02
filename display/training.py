@@ -234,6 +234,9 @@ class Project:
         with self.lock, self.db:
             self.db.executescript(SCHEMA)
             self.db.execute("PRAGMA foreign_keys=ON")
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(source_verdict)")}
+            if "decision" not in columns:
+                self.db.execute("ALTER TABLE source_verdict ADD COLUMN decision TEXT")
         for name in classes:
             self.add_class(name)
         self.jobs = {}
@@ -503,7 +506,7 @@ class Project:
 
     def forget_import(self, image_id, box, proposal):
         """Undo only annotations still owned by this verdict."""
-        with self.lock, self.db:
+        with self.lock:
             removed = self.db.execute("DELETE FROM box WHERE id=? AND image=?",
                                       (box, image_id)).rowcount
             removed += self.db.execute("DELETE FROM proposal WHERE id=? AND image=?",
@@ -535,7 +538,7 @@ class Project:
                 AND substr(i.hint,1,?)=?""", (row["id"], row["camera"], row["at"],
                     len(row["detector"]) + 2, row["detector"] + ": ")).fetchone()
             if old:
-                self.db.execute("INSERT OR IGNORE INTO source_verdict VALUES (?,?,?,?,?)",
+                self.db.execute("INSERT OR IGNORE INTO source_verdict(identity,decided,image,box,proposal) VALUES (?,?,?,?,?)",
                                 (identity, *old))
                 self.db.execute("DELETE FROM verdict_import WHERE finding=?", (row["id"],))
             return old
@@ -572,8 +575,8 @@ class Project:
         except Problem:
             cleared = set()             # an older recorder: nothing to take back
         for finding in cleared:
-            self.forget_import(*done.pop(finding)[1:])
             with self.lock, self.db:
+                self.forget_import(*done.pop(finding)[1:])
                 self.db.execute("DELETE FROM source_verdict WHERE identity=?", (finding,))
             outcome["cleared"] += 1
         for index, row in enumerate(rows):
@@ -581,48 +584,74 @@ class Project:
                 break
             identity = self.verdict_identity(recorder, row)
             previous = done.get(identity) or self.migrate_verdict(row, identity)
-            if previous and previous[0] == row["decided"]:
+            decision = json.dumps([row["verdict"], row["correct"], row["label"]])
+            with self.lock:
+                known = self.db.execute("SELECT decided,decision FROM source_verdict WHERE identity=?",
+                                        (identity,)).fetchone()
+            if known and (known[0] > row["decided"] or known == (row["decided"], decision)):
                 outcome["unchanged"] += 1
                 continue
-            if previous:
-                self.forget_import(*previous[1:])
-            try:
-                stamp = f"{row['id']}|{row['at']}"
-                data = recorder.archive("finding_frame", row["camera"], stamp)
-            except Problem:
-                outcome["video expired"] += 1
+            label = row["correct"] or row["label"]
+            if not CLASS.fullmatch(label):
+                outcome["invalid class"] += 1
                 continue
-            said = (f"confirmed {row['label']}" if row["verdict"] == "agree"
-                    else f"{row['correct']}, not {row['label']}" if row["correct"]
-                    else f"not {row['label']}")
-            image_id, _ = self.add_frame(data, row["camera"], row["at"], "verdict",
-                                         f"{row['detector']}: {said}")
-            image = self.image(image_id)
+            if previous and self.image_path(previous[1]).is_file():
+                image_id = previous[1]
+            else:
+                try:
+                    stamp = f"{row['id']}|{row['at']}"
+                    data = recorder.archive("finding_frame", row["camera"], stamp)
+                except Problem:
+                    outcome["video expired"] += 1
+                    continue
+                said = (f"confirmed {label}" if row["verdict"] == "agree" else
+                        f"{label}, not {row['label']}" if row["correct"] else f"not {label}")
+                image_id, _ = self.add_frame(data, row["camera"], row["at"], "verdict",
+                                             f"{row['detector']}: {said}")
             box = None
             if row.get("frame_w") and row.get("frame_h") and row["w"] > 0 and row["h"] > 0:
+                image = self.image(image_id)
                 sx, sy = image["width"] / row["frame_w"], image["height"] / row["frame_h"]
-                box = (row["x"] * sx, row["y"] * sy, row["w"] * sx, row["h"] * sy)
-            box_id = proposal_id = None
-            if box is None:
-                outcome["needs a box drawn"] += 1     # the frame waits in Label
-            elif row["verdict"] == "agree" or row["correct"]:
-                box_id = self.add_box(image_id, row["correct"] or row["label"], box,
-                                      origin="agreed" if row["verdict"] == "agree" else "corrected")
-                outcome["agreed" if row["verdict"] == "agree" else "corrected"] += 1
-            else:
-                if row["label"] not in self.classes():
-                    self.add_class(row["label"])
-                cls = self.classes().index(row["label"])
-                with self.lock, self.db:
-                    proposal_id = self.db.execute(
-                        """INSERT INTO proposal(image, model, class, score, x, y, w, h, state)
-                        VALUES (?,?,?,?,?,?,?,?, 'pending')""",
-                        (image_id, "wall", cls, row["score"], *box)).lastrowid
-                self.reject(proposal_id)
-                outcome["rejected"] += 1
+                try:
+                    box = self._clip(image_id, (row["x"] * sx, row["y"] * sy, row["w"] * sx, row["h"] * sy))
+                except Problem:
+                    outcome["invalid box"] += 1
+                    continue
             with self.lock, self.db:
-                self.db.execute("INSERT OR REPLACE INTO source_verdict VALUES (?,?,?,?,?)",
-                                (identity, row["decided"], image_id, box_id, proposal_id))
+                self.db.execute("BEGIN IMMEDIATE")
+                current = self.db.execute(
+                    "SELECT decided,image,box,proposal,decision FROM source_verdict WHERE identity=?",
+                    (identity,)).fetchone()
+                if current and (current[0] > row["decided"] or
+                                (current[0] == row["decided"] and current[4] == decision)):
+                    outcome["unchanged"] += 1
+                    continue
+                if current:
+                    self.forget_import(*current[1:4])
+                box_id = proposal_id = None
+                result = "needs a box drawn"
+                if box:
+                    self.db.execute("INSERT OR IGNORE INTO class(name) VALUES (?)", (label,))
+                    if row["verdict"] == "agree" or row["correct"]:
+                        result = "agreed" if row["verdict"] == "agree" else "corrected"
+                        box_id = self.db.execute(
+                            "INSERT INTO box(image,class,x,y,w,h,origin) VALUES (?,?,?,?,?,?,?)",
+                            (image_id, self.class_id(label), *box, result)).lastrowid
+                        self.db.execute("UPDATE image SET negative=0,done=1 WHERE id=?", (image_id,))
+                    else:
+                        result = "rejected"
+                        proposal_id = self.db.execute("""
+                            INSERT INTO proposal(image,model,class,score,x,y,w,h,state)
+                            VALUES (?,'wall',?,?,?,?,?,?,'rejected')""",
+                            (image_id, self.classes().index(label), row["score"], *box)).lastrowid
+                        self.db.execute("""UPDATE image SET negative=1,done=1 WHERE id=? AND
+                            NOT EXISTS (SELECT 1 FROM box WHERE image=?) AND NOT EXISTS
+                            (SELECT 1 FROM proposal WHERE image=? AND state='pending')""",
+                            (image_id, image_id, image_id))
+                self.db.execute("""INSERT OR REPLACE INTO source_verdict
+                    (identity,decided,image,box,proposal,decision) VALUES (?,?,?,?,?,?)""",
+                    (identity, row["decided"], image_id, box_id, proposal_id, decision))
+            outcome[result] += 1
             if progress:
                 progress((index + 1) / max(1, len(rows)), f"{index + 1}/{len(rows)} verdicts")
         return dict(outcome)
