@@ -288,5 +288,32 @@ class Regression(unittest.TestCase):
             project.import_verdicts(recorder)
         self.assertEqual(project.boxes(1)[0]["label"], "cat")
 
+    def test_frozen_inputs_and_interrupted_export(self):
+        p = self.project()
+        for day in range(2):
+            i, _ = p.add_frame(picture(day), captured=86400 * day)
+            p.add_box(i, "dog", (0, 0, 8, 8))
+        version, _ = p.freeze()
+        for filename in ["annotations/instances_train_balanced.json", "labels.txt", "manifest.jsonl"]:
+            path = p.root / "datasets" / version / filename
+            original = path.read_bytes()
+            path.write_bytes(b"changed")
+            self.assertFalse(p.verify_dataset(version))
+            path.write_bytes(original)
+        with patch("zipfile.ZipFile", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                p.freeze()
+        self.assertEqual([d["version"] for d in p.datasets()], [version])
+        rename = os.replace
+        def interrupt(source, target):
+            if str(target).endswith(".zip.sha256"):
+                raise OSError("cannot publish checksum")
+            rename(source, target)
+        with patch("os.replace", side_effect=interrupt):
+            with self.assertRaises(OSError):
+                p.freeze()
+        self.assertFalse(list((p.root / "datasets").glob("d002*")))
+        self.assertEqual(p.freeze()[0], "d002")
+
 if __name__ == "__main__":
     unittest.main()

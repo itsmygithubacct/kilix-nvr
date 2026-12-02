@@ -23,6 +23,7 @@ This module holds no GUI code: train_ui.py drives it, and so do the tests.
 """
 
 import datetime
+import fcntl
 import hashlib
 import io
 import json
@@ -735,9 +736,35 @@ class Project:
             rows.append(image)
         if not any(r["labels"] for r in rows):
             raise Problem("Label some frames first.")
-        parts = self.splits(rows)
-        version = next_version(self.root / "datasets", "d")
-        out = self.root / "datasets" / version
+        directory = self.root / "datasets"
+        # Serialize the allocation and the publication of all version artifacts.
+        lock = os.open(directory, os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            parts = self.splits(rows)
+            version = next_version(directory, "d")
+            with tempfile.TemporaryDirectory(prefix=".freeze-", dir=directory) as staging:
+                out = Path(staging) / version
+                audit = self._export_dataset(out, names, rows, parts, note, repeat_cap)
+                published = []
+                try:
+                    for suffix in (".zip", ".zip.sha256"):
+                        target = directory / (version + suffix)
+                        os.replace(out.with_suffix(suffix), target)
+                        published.append(target)
+                    os.replace(out, directory / version)
+                except OSError:
+                    for target in published:
+                        target.unlink(missing_ok=True)
+                    raise
+                with self.lock, self.db:
+                    self.db.executemany("INSERT OR IGNORE INTO split(day, part) VALUES (?,?)", parts.items())
+            return version, audit
+        finally:
+            os.close(lock)
+
+    def _export_dataset(self, out, names, rows, parts, note, repeat_cap):
+        version = out.name
         out.mkdir()
         (out / "images").mkdir()
         (out / "annotations").mkdir()
@@ -821,29 +848,42 @@ class Project:
         archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
         audit["sha256"] = digest
         (out / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
-        with self.lock, self.db:
-            for day, part in parts.items():
-                self.db.execute("INSERT OR IGNORE INTO split(day, part) VALUES (?,?)", (day, part))
         make_private(out)
-        return version, audit
+        return audit
 
     def datasets(self):
         rows = []
         for path in sorted((self.root / "datasets").glob("d*/audit.json")):
-            rows.append(json.loads(path.read_text()))
+            if path.parent.with_suffix(".zip.sha256").is_file() and path.parent.with_suffix(".zip").is_file():
+                rows.append(json.loads(path.read_text()))
         return rows
 
     def verify_dataset(self, version):
         """True when the frozen zip still has the hash it was frozen with
         and every image still matches the manifest."""
         out = self.root / "datasets" / version
-        recorded = out.with_suffix(".zip.sha256").read_text().split()[0]
-        if file_sha256(out.with_suffix(".zip")) != recorded:
-            return False
-        for line in (out / "manifest.jsonl").read_text().splitlines():
-            row = json.loads(line)
-            if file_sha256(out / row["file"]) != row["sha256"]:
+        try:
+            archive = out.with_suffix(".zip")
+            recorded = out.with_suffix(".zip.sha256").read_text().split()[0]
+            if file_sha256(archive) != recorded:
                 return False
+            with zipfile.ZipFile(archive) as frozen:
+                for entry in frozen.infolist():
+                    path = out / entry.filename
+                    with frozen.open(entry) as original:
+                        if entry.filename == "audit.json":
+                            audit = json.loads(path.read_text())
+                            if audit.pop("sha256", None) != recorded or audit != json.load(original):
+                                return False
+                        else:
+                            with path.open("rb") as current:
+                                while block := original.read(1 << 20):
+                                    if current.read(len(block)) != block:
+                                        return False
+                                if current.read(1):
+                                    return False
+        except (OSError, ValueError, IndexError, zipfile.BadZipFile):
+            return False
         return True
 
     # -------------------------------------------------------------- models
