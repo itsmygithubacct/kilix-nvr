@@ -577,7 +577,13 @@ class Project:
             cleared = set()             # an older recorder: nothing to take back
         for finding in cleared:
             with self.lock, self.db:
-                self.forget_import(*done.pop(finding)[1:])
+                self.db.execute("BEGIN IMMEDIATE")
+                current = self.db.execute("SELECT decided,image,box,proposal FROM source_verdict WHERE identity=?",
+                                          (finding,)).fetchone()
+                snapshot = done.pop(finding)
+                if not current or current[0] != snapshot[0]:
+                    continue
+                self.forget_import(*current[1:])
                 self.db.execute("DELETE FROM source_verdict WHERE identity=?", (finding,))
             outcome["cleared"] += 1
         for index, row in enumerate(rows):
@@ -1210,7 +1216,7 @@ class Auto:
         if manual or now - state.get("pulled", 0) >= pull:
             outcome = self.project.import_verdicts(self.recorder, self.detector)
             state["pulled"] = now
-            fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected"))
+            fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected", "cleared"))
             if fresh:
                 state["pending"] = state.get("pending", 0) + fresh
                 state["last_verdict"] = now
@@ -1231,12 +1237,13 @@ class Auto:
     def round(self, state, now=None):
         project = self.project
         current = project.selected()
-        version, audit = project.freeze(f"auto: {state.get('pending', 0)} new verdicts from the wall")
-        state["pending"] = 0
+        state["pending"] = max(1, state.get("pending", 0))
         state["last_round"] = time.time() if now is None else now
         self.save(state)
-        result = {"dataset": version, "current": current}
+        result = {"current": current}
         try:
+            version, _ = project.freeze(f"auto: {state['pending']} new verdicts from the wall")
+            result["dataset"] = version
             job = self.run_job("train", dataset=version, base=current,
                                epochs=int(self.settings.get("auto_epochs", 30)))
             candidate = job.args["model"]
@@ -1257,6 +1264,8 @@ class Auto:
                 if self.settings.get("restart_recorder", True):
                     self.recorder.restart(self.settings.get("after_restart") or "")
                     result["recorder"] = "restarted"
+            state["pending"] = 0
+            self.save(state)
         except Problem as exc:
             result["accepted"], result["error"] = False, str(exc)
         self.record(result)
@@ -1341,6 +1350,7 @@ class Job:
                        **{k: v for k, v in args.items() if k in ("dataset", "model", "base", "epochs")}}
         self.cancel_event = threading.Event()
         self.process = None
+        self.process_lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, daemon=True, name="train-" + job_id)
 
     def start(self):
@@ -1351,9 +1361,14 @@ class Job:
         return self.thread.is_alive()
 
     def cancel(self):
-        self.cancel_event.set()
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        with self.process_lock:
+            self.cancel_event.set()
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
+
+    def check_cancelled(self):
+        if self.cancel_event.is_set():
+            raise Problem("cancelled")
 
     def save(self):
         (self.dir / "status.json").write_text(json.dumps(self.status, indent=2))
@@ -1371,6 +1386,7 @@ class Job:
         self.status["state"] = "running"
         self.save()
         try:
+            self.check_cancelled()
             if self.kind == "review":
                 self.review()
             else:
@@ -1470,8 +1486,8 @@ class Job:
         if host:
             argv = ["ssh", "-oBatchMode=yes", "--", host, shlex.join(argv)]
         self.log("$ " + shlex.join(argv))
-        self.process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        self.spawn(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                   stdin=subprocess.DEVNULL, text=True, bufsize=1)
         with self.process.stdout as output:
             for line in output:
                 self.log(line.rstrip("\n"))
@@ -1515,12 +1531,27 @@ class Job:
             for name in CORAL_FILES + ("model_int8.tflite",):
                 (model_dir / name).unlink(missing_ok=True)
 
+    def spawn(self, argv, **options):
+        with self.process_lock:
+            self.check_cancelled()
+            self.process = subprocess.Popen(argv, **options)
+            return self.process
+
     def sync(self, argv):
+        self.check_cancelled()
         self.log("$ " + shlex.join(argv))
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
-        if done.returncode != 0:
-            raise Problem(f"{argv[0]} failed: {done.stderr.strip()[-300:]}")
-        return done.stdout
+        proc = self.spawn(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.DEVNULL, text=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=3600)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        self.check_cancelled()
+        if proc.returncode:
+            raise Problem(f"{argv[0]} failed: {stderr.strip()[-300:]}")
+        return stdout
 
         return done.stdout
 

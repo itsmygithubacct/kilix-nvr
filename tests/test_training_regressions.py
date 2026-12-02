@@ -346,5 +346,52 @@ class Regression(unittest.TestCase):
                 archive, "cameras", side_effect=AssertionError("unrelated config access")):
             self.assertEqual(archive.read_archive("verdicts", "pets"), [])
 
+    def test_auto_retries_and_preparation_cancels(self):
+        p = self.project()
+        recorder = Mock()
+        recorder.archive.return_value = 0
+        settings = dict(training.DEFAULT_SETTINGS, auto_pull_minutes=0)
+        auto = training.Auto(p, settings, recorder=recorder, log=lambda msg: None)
+        with patch.object(p, "import_verdicts", return_value={"cleared": 1}):
+            self.assertEqual(auto.step(1000), "waiting")
+        with patch.object(p, "freeze", return_value=("d001", {})), patch.object(
+                auto, "run_job", side_effect=training.Problem("interrupted")):
+            auto.round(auto.state(), 2000)
+        self.assertEqual(auto.state()["pending"], 1)
+        model = p.root / "models/m001"
+        model.mkdir()
+        (model / "train.json").write_text('{"dataset":"d001"}')
+        folder = p.root / "jobs/test"
+        folder.mkdir()
+        job = training.Job(p, "test", "evaluate", folder, dict(settings, trainer="/bin/true"),
+                           model="m001", dataset="d001")
+        def cancel_after_preparation(message):
+            if message.startswith("$ "):
+                job.cancel()
+        with patch.object(job, "log", side_effect=cancel_after_preparation), patch(
+                "subprocess.Popen", wraps=subprocess.Popen) as spawn:
+            job.run()
+        spawn.assert_not_called()
+        self.assertEqual(job.status["state"], "cancelled")
+        # Ownership may change while an automatic importer is fetching clear decisions.
+        row = dict(id=1, camera="cam1", detector="pets", at=12, mode="motion",
+                   label="dog", correct="", verdict="agree", decided=1,
+                   score=1, x=1, y=1, w=8, h=8, frame_w=32, frame_h=32)
+        def read(action, *args):
+            if action == "verdicts":
+                return [row]
+            return [] if action == "unjudged" else picture()
+        wall = SimpleNamespace(host="", archive=read)
+        p.import_verdicts(wall)
+        def cleared(action, *args):
+            if action == "verdicts":
+                return []
+            p.remove_box(p.boxes(1)[0]["id"])
+            p.add_box(1, "dog", (4, 4, 8, 8))
+            return [row]
+        wall.archive = cleared
+        self.assertEqual(p.import_verdicts(wall), {"cleared": 1})
+        self.assertEqual([box["origin"] for box in p.boxes(1)], ["drawn"])
+
 if __name__ == "__main__":
     unittest.main()
