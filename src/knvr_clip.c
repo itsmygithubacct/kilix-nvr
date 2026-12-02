@@ -379,7 +379,10 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
                 dup2(fileno(list), STDIN_FILENO) < 0) _exit(1);
             (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
                          "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",
-                         "file,pipe", "-i", "pipe:0", "-t", duration,
+                         "file,pipe", "-i", "pipe:0",
+                         /* No -t: the manifest's outpoint ends the clip. A stream
+                          * copy starts at the keyframe before the inpoint, so a
+                          * duration would end it that much early. */
                          "-c", "copy", "-metadata", tag, "-f", "matroska", "-y", temporary,
                          (char *)NULL);
             _exit(127);

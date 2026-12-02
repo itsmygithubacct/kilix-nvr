@@ -97,7 +97,7 @@ print(json.dumps([os.getcwd() in map(os.path.abspath, sys.path),
                 original = launch._mock_wraps
                 def route(argv, *args, **kwargs):
                     if argv[0] == "ssh":
-                        return Mock(stdout=[], wait=Mock(return_value=0))
+                        return Mock(stdout=io.StringIO(""), wait=Mock(return_value=0))
                     return original(argv, *args, **kwargs)
                 launch.side_effect = route
                 job.trainer()
