@@ -359,6 +359,7 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
     char directory[KNVR_PATH_MAX];
     DIR *handle;
     struct dirent *entry;
+    bool ok = true;
     int64_t keep_seconds = knvr_clip_segment_retention(camera);
     if (keep_seconds <= 0) return true;
     if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
@@ -368,7 +369,7 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
     }
     handle = opendir(directory);
     if (handle == NULL) {
-        return true;   /* nothing recorded yet is not a failure */
+        return errno == ENOENT;
     }
     while ((entry = readdir(handle)) != NULL) {
         char path[KNVR_PATH_MAX];
@@ -390,16 +391,21 @@ static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
         /* The one being written has the newest mtime and is therefore
          * never old enough to reach here - but it is worth saying why
          * that is safe rather than leaving it to arithmetic. */
+        if (!dry_run && unlink(path) != 0) {
+            if (errno != ENOENT) {
+                fprintf(stderr, "kilix-nvr: cannot remove %s: %s\n", path, strerror(errno));
+                ok = false;
+            }
+            continue;
+        }
         if (result != NULL) {
             result->media_removed++;
             result->bytes_freed += (uint64_t)info.st_size;
         }
-        if (!dry_run && remove(path) != 0) {
-            (void)fprintf(stderr, "kilix-nvr: cannot remove %s\n", path);
-        }
+
     }
     (void)closedir(handle);
-    return true;
+    return ok;
 }
 
 bool knvr_clip_prune_segments(knvr_config *config, int64_t now, bool dry_run,

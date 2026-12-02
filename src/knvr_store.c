@@ -12,6 +12,7 @@
 #include "knvr_sqlite.h"
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -957,53 +958,69 @@ bool knvr_store_media(
 
 /* ------------------------------- retention ------------------------------ */
 
-/*
- * Unlink one event's media and drop the row.  The files go first: a row
- * removed before its files leaves footage nothing points at, which no
- * later prune will ever find.
- */
-static bool remove_event(
-    knvr_store *store, int64_t event_id, bool dry_run,
-    knvr_prune_result *result)
+/* Keep an immutable list across the database deletion. A rejected DELETE
+ * must leave file contents intact. On an unlink error roll the deletion
+ * back so the original paths remain available for the next run. */
+static bool retire_statement(knvr_store *store, const char *sql, int64_t value,
+                             const char *camera)
 {
-    sqlite3_stmt *statement = NULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, value);
+    if (camera) sqlite3_bind_text(st, 2, camera, -1, SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
 
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT path, bytes FROM media WHERE event = ?1;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot read media");
+static bool retire_files(knvr_store *store, const char *stage, const char *drop,
+                         int64_t value, const char *camera, bool dry_run,
+                         knvr_prune_result *result)
+{
+    sqlite3 *db = store->db;
+    sqlite3_stmt *files = NULL;
+    if (sqlite3_exec(db, "SAVEPOINT retire", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot reserve retention batch");
+    bool ok = sqlite3_exec(db,
+        "CREATE TEMP TABLE IF NOT EXISTS retire_file(path TEXT, bytes INTEGER);"
+        "DELETE FROM retire_file;", NULL, NULL, NULL) == SQLITE_OK &&
+        retire_statement(store, stage, value, camera) &&
+        (dry_run || retire_statement(store, drop, value, camera)) &&
+        sqlite3_prepare_v2(db, "SELECT path,bytes FROM retire_file", -1,
+                           &files, NULL) == SQLITE_OK;
+    if (!ok) fail_sqlite(store, "cannot retire media");
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(files)) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(files, 0);
+        struct stat st;
+        if (lstat(path, &st) < 0) {
+            if (errno == ENOENT) continue;
+        } else if (dry_run || unlink(path) == 0) {
+            if (result) {
+                result->media_removed++;
+                result->bytes_freed += (uint64_t)st.st_size;
+            }
+            continue;
+        } else if (errno == ENOENT) {
+            continue;
+        }
+        snprintf(store->error, sizeof(store->error), "cannot remove media: %s", strerror(errno));
+        ok = false;
     }
-    (void)sqlite3_bind_int64(statement, 1, event_id);
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const unsigned char *path = sqlite3_column_text(statement, 0);
-        const int64_t bytes = sqlite3_column_int64(statement, 1);
+    sqlite3_finalize(files);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) ok = fail_sqlite(store, "cannot read retention batch");
+    if (ok && sqlite3_exec(db, "RELEASE retire", NULL, NULL, NULL) == SQLITE_OK) return true;
+    (void)sqlite3_exec(db, "ROLLBACK TO retire; RELEASE retire", NULL, NULL, NULL);
+    return false;
+}
 
-        if (path != NULL && !dry_run) {
-            (void)unlink((const char *)path);
-        }
-        if (result != NULL) {
-            result->media_removed++;
-            result->bytes_freed += (uint64_t)(bytes > 0 ? bytes : 0);
-        }
-    }
-    sqlite3_finalize(statement);
-
-    if (!dry_run) {
-        /* detection and media cascade from the foreign key. */
-        if (sqlite3_prepare_v2(store->db, "DELETE FROM event WHERE id = ?1;",
-                               -1, &statement, NULL) != SQLITE_OK) {
-            return fail_sqlite(store, "cannot remove an event");
-        }
-        (void)sqlite3_bind_int64(statement, 1, event_id);
-        if (sqlite3_step(statement) != SQLITE_DONE) {
-            sqlite3_finalize(statement);
-            return fail_sqlite(store, "cannot remove an event");
-        }
-        sqlite3_finalize(statement);
-    }
-    if (result != NULL) {
-        result->events_removed++;
-    }
+static bool remove_event(knvr_store *store, int64_t event_id, bool dry_run,
+                         knvr_prune_result *result)
+{
+    if (!retire_files(store, "INSERT INTO retire_file SELECT path,bytes FROM media WHERE event=?1",
+                      "DELETE FROM event WHERE id=?1", event_id, NULL, dry_run, result))
+        return false;
+    if (result) result->events_removed++;
     return true;
 }
 
@@ -1085,7 +1102,7 @@ static bool prune_size_locked(
      * and the footage removed past the cap is not recoverable. */
     while (total > limit_bytes) {
         int64_t oldest = 0;
-        uint64_t before;
+        uint64_t logical_bytes;
 
         if (sqlite3_prepare_v2(
                 store->db, "SELECT id FROM event WHERE ended > 0 ORDER BY started LIMIT 1;",
@@ -1099,19 +1116,25 @@ static bool prune_size_locked(
         oldest = sqlite3_column_int64(statement, 0);
         sqlite3_finalize(statement);
 
-        before = result->bytes_freed;
+        if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes),0) FROM media WHERE event=?",
+                               -1, &statement, NULL) != SQLITE_OK) return false;
+        sqlite3_bind_int64(statement, 1, oldest);
+        int rc = sqlite3_step(statement);
+        logical_bytes = rc == SQLITE_ROW ? (uint64_t)sqlite3_column_int64(statement, 0) : 0;
+        sqlite3_finalize(statement);
+        if (rc != SQLITE_ROW) return false;
         if (!remove_event(store, oldest, dry_run, result)) {
             return false;
         }
         {
-            const uint64_t freed = result->bytes_freed - before;
+            const uint64_t freed = logical_bytes;
 
             total = freed >= total ? 0u : total - freed;
         }
         if (dry_run) {
             /* A dry run cannot shrink anything, so without this it would
              * walk the whole store reporting every event as doomed. */
-            if (result->bytes_freed == before) {
+            if (logical_bytes == 0) {
                 break;
             }
         }
@@ -1231,54 +1254,13 @@ bool knvr_store_prune_snapshots(
     knvr_store *store, const char *camera, int days, int64_t now,
     bool dry_run, knvr_prune_result *result)
 {
-    sqlite3_stmt *statement = NULL;
-
-    if (result != NULL) {
-        (void)memset(result, 0, sizeof(*result));
-    }
-    if (store == NULL || camera == NULL) {
-        return false;
-    }
-    if (days <= 0) {
-        return true;
-    }
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT path, bytes FROM snapshot "
-                           "WHERE camera = ?1 AND at < ?2;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot select expired snapshots");
-    }
-    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const unsigned char *path = sqlite3_column_text(statement, 0);
-        const int64_t bytes = sqlite3_column_int64(statement, 1);
-
-        if (path != NULL && !dry_run) {
-            (void)unlink((const char *)path);
-        }
-        if (result != NULL) {
-            result->media_removed++;
-            result->bytes_freed += (uint64_t)(bytes > 0 ? bytes : 0);
-        }
-    }
-    sqlite3_finalize(statement);
-    if (dry_run) {
-        return true;
-    }
-    if (sqlite3_prepare_v2(store->db,
-                           "DELETE FROM snapshot WHERE camera = ?1 AND at < ?2;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot remove expired snapshots");
-    }
-    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
-    if (sqlite3_step(statement) != SQLITE_DONE) {
-        sqlite3_finalize(statement);
-        return fail_sqlite(store, "cannot remove expired snapshots");
-    }
-    sqlite3_finalize(statement);
-    return true;
+    if (result) memset(result, 0, sizeof(*result));
+    if (!store || !camera) return false;
+    if (days <= 0) return true;
+    return retire_files(store,
+        "INSERT INTO retire_file SELECT path,bytes FROM snapshot WHERE camera=?2 AND at<?1",
+        "DELETE FROM snapshot WHERE camera=?2 AND at<?1",
+        now - (int64_t)days * 86400, camera, dry_run, result);
 }
 
 bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],

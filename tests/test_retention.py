@@ -172,5 +172,31 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT at FROM pulse").fetchall(), [(fresh,)])
         self.assertEqual(self.db.execute("SELECT segment FROM swept").fetchall(), [(name(fresh),)])
 
+
+    def test_delete_failure(self):
+        at = self.now - 30 * DAY
+        event = self.event(at, at + 5)
+        path = self.media(event, 1024**2)
+        with self.db:
+            self.db.execute("CREATE TRIGGER refuse_delete BEFORE DELETE ON event BEGIN "
+                            "SELECT RAISE(ABORT,'deletion refused'); END")
+        result = self.run_cli("prune", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(path.exists())
+        with self.db:
+            self.db.execute("DROP TRIGGER refuse_delete")
+        # A directory is never a removable media file, even as root.
+        held = path.with_suffix(".saved")
+        path.rename(held)
+        path.mkdir()
+        result = self.run_cli("prune", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("0.0 MB", result.stdout)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM media").fetchone(), (1,))
+        path.rmdir()
+        held.rename(path)
+        self.assertIn("1.0 MB", self.run_cli("prune").stdout)
+        self.assertFalse(path.exists())
+
 if __name__ == "__main__":
     unittest.main()

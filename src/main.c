@@ -972,6 +972,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     uint64_t bytes_freed = 0u;
     uint64_t cap_bytes = 0u;
     bool dry_run = false;
+    bool ok = true;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) {
@@ -1022,11 +1023,12 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         rule.days = cameras[i].retain_days;
         (void)snprintf(rule.camera, sizeof(rule.camera), "%.*s",
                        (int)sizeof(rule.camera) - 1, cameras[i].name);
-        if (knvr_store_prune_age(store, &rule, (int64_t)time(NULL), dry_run,
+        if (!knvr_store_prune_age(store, &rule, (int64_t)time(NULL), dry_run,
                                  &result)) {
-            events_removed += result.events_removed;
-            bytes_freed += result.bytes_freed;
+            ok = false;
         }
+        events_removed += result.events_removed;
+        bytes_freed += result.bytes_freed;
     }
     /* Custom-detector findings keep the camera's days, like its events. */
     if (!dry_run) {
@@ -1047,13 +1049,14 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     }
     /* Snapshots on their own clock: they outlive the clips on purpose. */
     for (size_t i = 0u; i < count; i++) {
-        if (knvr_store_prune_snapshots(store, cameras[i].name,
+        if (!knvr_store_prune_snapshots(store, cameras[i].name,
                                        cameras[i].snapshot_days,
                                        (int64_t)time(NULL), dry_run,
                                        &result)) {
-            snapshots_removed += result.media_removed;
-            bytes_freed += result.bytes_freed;
+            ok = false;
         }
+        snapshots_removed += result.media_removed;
+        bytes_freed += result.bytes_freed;
     }
     /* A removed camera has no policy left to say how long its pictures
      * live, so they get the default rather than forever. */
@@ -1064,9 +1067,9 @@ static int command_prune(knvr_config *config, int argc, char **argv)
 
         for (;;) {
             char (*grown)[64] = realloc(owners, capacity * sizeof(*owners));
-            if (!grown) break;
+            if (!grown) { ok = false; break; }
             owners = grown;
-            if (!knvr_store_snapshot_cameras(store, owners, capacity, &owner_count)) break;
+            if (!knvr_store_snapshot_cameras(store, owners, capacity, &owner_count)) { ok = false; break; }
             if (owner_count == capacity) {
                 capacity *= 2;
                 continue;
@@ -1078,11 +1081,11 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                     configured = configured ||
                                  strcmp(cameras[i].name, owners[o]) == 0;
                 }
-                if (!configured &&
-                    knvr_store_prune_snapshots(store, owners[o],
+                if (!configured) {
+                    if (!knvr_store_prune_snapshots(store, owners[o],
                                                KNVR_DEFAULT_SNAPSHOT_DAYS,
                                                (int64_t)time(NULL), dry_run,
-                                               &result)) {
+                                               &result)) ok = false;
                     snapshots_removed += result.media_removed;
                     bytes_freed += result.bytes_freed;
                 }
@@ -1091,8 +1094,8 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         }
         free(owners);
     }
-    if (cap_bytes > 0u &&
-        knvr_store_prune_size(store, cap_bytes, dry_run, &result)) {
+    if (cap_bytes > 0u) {
+        if (!knvr_store_prune_size(store, cap_bytes, dry_run, &result)) ok = false;
         events_removed += result.events_removed;
         bytes_freed += result.bytes_freed;
     }
@@ -1107,11 +1110,10 @@ static int command_prune(knvr_config *config, int argc, char **argv)
      * numbers meaningless.
      */
     (void)memset(&result, 0, sizeof(result));
-    if (knvr_clip_prune_segments(config, (int64_t)time(NULL), dry_run,
-                                 &result)) {
-        segments_removed = result.media_removed;
-        bytes_freed += result.bytes_freed;
-    }
+    if (!knvr_clip_prune_segments(config, (int64_t)time(NULL), dry_run,
+                                 &result)) ok = false;
+    segments_removed = result.media_removed;
+    bytes_freed += result.bytes_freed;
     (void)printf("%s %zu event%s, %zu snapshot%s and %zu segment%s, "
                  "%.1f MB\n",
                  dry_run ? "would remove" : "removed", events_removed,
@@ -1119,9 +1121,11 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                  snapshots_removed == 1u ? "" : "s", segments_removed,
                  segments_removed == 1u ? "" : "s",
                  (double)bytes_freed / (1024.0 * 1024.0));
+    if (!ok) fprintf(stderr, "kilix-nvr: incomplete prune: %s\n",
+                     knvr_store_error(store) ? knvr_store_error(store) : "cleanup failed");
     free(cameras);
     knvr_store_close(store);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 /* --------------------- clips, playback and reanalyze --------------------- */
