@@ -656,7 +656,7 @@ static void audio_start(replay *back)
          * information. */
         return;
     }
-    (void)snprintf(offset, sizeof(offset), "%d", back->offset);
+    (void)snprintf(offset, sizeof(offset), "%lld", (long long)(back->at - back->started));
     back->player = fork();
     if (back->player < 0) {
         back->player = 0;

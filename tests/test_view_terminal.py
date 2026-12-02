@@ -195,3 +195,12 @@ while True:
             size(slave,96,30)
             proc.send_signal(signal.SIGWINCH)
             assert (b'960',b'580') in frames(master,.8)
+    elif mode=="unmute":
+        with terminal([*args,"--replay"],env) as (master,slave,proc):
+            frames(master,1)
+            os.write(master,b"m")
+            frames(master,2)
+            os.write(master,b"m")
+            frames(master,.6)
+            offsets=list(map(int,(root/"offsets").read_text().splitlines()))
+            assert len(offsets)==2 and offsets[1]>offsets[0]
