@@ -1308,20 +1308,7 @@ void knvr_view_options_init(knvr_view_options *options)
 
 static bool write_ppm(const char *path, const sr_canvas *canvas)
 {
-    FILE *file = fopen(path, "wb");
-
-    if (file == NULL) {
-        return false;
-    }
-    (void)fprintf(file, "P6\n%d %d\n255\n", canvas->w, canvas->h);
-    for (int i = 0; i < canvas->w * canvas->h; i++) {
-        const uint32_t pixel = canvas->px[i];
-
-        (void)fputc((int)((pixel >> 16) & 0xFFu), file);
-        (void)fputc((int)((pixel >> 8) & 0xFFu), file);
-        (void)fputc((int)(pixel & 0xFFu), file);
-    }
-    return fclose(file) == 0;
+    return sr_write_ppm(canvas, path);
 }
 
 int knvr_view(

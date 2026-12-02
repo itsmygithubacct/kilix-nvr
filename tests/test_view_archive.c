@@ -1,4 +1,13 @@
+#include <stdio.h>
+static size_t byte_writes;
+static inline int counted_putc(int c, FILE *stream)
+{
+    byte_writes++;
+    return fputc(c, stream);
+}
+#define fputc counted_putc
 #include "../src/knvr_view.c"
+#undef fputc
 #include <assert.h>
 #include "knvr_png.h"
 #include <utime.h>
@@ -196,6 +205,25 @@ static void check_small_boxes(void)
     }
 }
 
+static void check_ppm(void)
+{
+    sr_canvas frame;
+    assert(sr_canvas_init(&frame,80,2));
+    sr_clear(&frame,0x123456);
+    assert(write_ppm("frame.ppm",&frame));
+    FILE *file=fopen("frame.ppm","rb");
+    const char *header="P6\n80 2\n255\n";
+    assert(file);
+    for (const char *p=header;*p;p++) assert(fgetc(file)==*p);
+    for(int i=0;i<160;i++) {
+        assert(fgetc(file)==0x12 && fgetc(file)==0x34 && fgetc(file)==0x56);
+    }
+    assert(fgetc(file)==EOF && !ferror(file));
+    assert(fclose(file)==0 && unlink("frame.ppm")==0);
+    assert(byte_writes <= (size_t)frame.h);
+    sr_canvas_free(&frame);
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -236,6 +264,7 @@ int main(void)
     check_civil_day(state.store);
     check_last_annotation(state.store);
     check_small_boxes();
+    check_ppm();
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");
