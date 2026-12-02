@@ -25,8 +25,8 @@ from the ISO's offline default model bundle.
 ## What it does
 
 `kilix-nvr` records RTSP cameras, detects people and animals in what they see,
-and lets you review what happened — without a browser anywhere in it. Live
-views, playback and the review interface all render through the [Kitty graphics
+and lets you review what happened in a terminal or an optional authenticated
+browser interface. Terminal live views, playback and review render through the [Kitty graphics
 protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), using
 [`kilix-rtsp`](https://github.com/itsmygithubacct/kilix-rtsp) for acquisition
 and presentation.
@@ -72,6 +72,7 @@ kilix-nvr service install
 | `kilix-nvr add NAME` / `set NAME k=v...` | Add policy for a camera from `cameras.conf`, or change any capability. |
 | `kilix-nvr cameras` / `check NAME` | What each camera is doing; verify fresh video without recording. |
 | `kilix-nvr view [NAME]` | One camera, or every configured camera in a grid (`g`, Tab, `q`). |
+| `kilix-nvr web` | Open the optional [browser interface](docs/web.md) for live cameras, review, playback and MP4 export. |
 | `kilix-nvr run [NAME...]` / `watch NAME` | Run camera policies until stopped, or one camera in the foreground. |
 | `kilix-nvr service install` | Install the user recorder service and the hourly retention timer. |
 | `kilix-nvr events` / `review` / `play` / `clip` / `objects` | Query, browse, play back and cut events, and list their tracked objects. |

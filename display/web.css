@@ -1,0 +1,182 @@
+:root {
+    color-scheme: dark;
+    font: 16px/1.45 "Inter",system-ui,sans-serif;
+    background: #111615;
+    color: #e7ece8;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+[hidden] {
+    display: none!important;
+}
+
+body {
+    margin: 0;
+}
+
+header, nav, form, .row {
+    display: flex;
+    gap: .8rem;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+header {
+    padding: 1rem 4vw;
+    background: #1a211f;
+    border-bottom: 1px solid #36423d;
+}
+
+header strong {
+    font-size: 1.25rem;
+    margin-right: 2rem;
+}
+
+header span {
+    color: #a4b7ab;
+    font-weight: 400;
+}
+
+header #logout {
+    margin-left: auto;
+}
+
+button, select, input, a.action {
+    font: inherit;
+    border: 1px solid #47594e;
+    border-radius: .35rem;
+    background: #232d27;
+    color: inherit;
+    padding: .45rem .75rem;
+}
+
+button, a.action {
+    cursor: pointer;
+}
+
+button:hover, button[aria-current="page"], a.action:hover {
+    background: #365343;
+    border-color: #88b496;
+}
+
+main {
+    max-width: 1400px;
+    margin: 2rem auto;
+    padding: 0 4vw;
+}
+
+h1 {
+    font-weight: 550;
+    font-size: 2rem;
+}
+
+h2 {
+    font-size: 1.15rem;
+}
+
+form {
+    align-items: end;
+    margin-bottom: 1.5rem;
+}
+
+label {
+    display: grid;
+    gap: .3rem;
+    color: #b7c8bc;
+    font-size: .88rem;
+}
+
+#login {
+    max-width: 22rem;
+    display: grid;
+    margin: 12vh auto;
+}
+
+#status {
+    color: #efc38d;
+}
+
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(100%,20rem),1fr));
+    gap: 1rem;
+}
+
+article {
+    background: #1a211f;
+    border: 1px solid #36423d;
+    border-radius: .5rem;
+    padding: 1rem;
+}
+
+img, video {
+    display: block;
+    max-width: 100%;
+    border-radius: .25rem;
+    background: #0b100e;
+}
+
+.tile img {
+    width: 100%;
+    aspect-ratio: 16/9;
+    object-fit: contain;
+}
+
+.tile button {
+    margin-top: .6rem;
+}
+
+.event {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: .5rem;
+}
+
+.event img {
+    width: 7rem;
+    height: 4rem;
+    object-fit: contain;
+}
+
+.event button {
+    margin-left: auto;
+}
+
+small {
+    color: #aebfb2;
+}
+
+.row {
+    margin: 1rem 0;
+}
+
+video {
+    max-height: 55vh;
+}
+
+#times {
+    width: 100%;
+}
+
+.record {
+    margin: .25rem;
+}
+
+.action {
+    text-decoration: none;
+}
+
+.coverage {
+    display: block;
+    width: 100%;
+    border-radius: 4px;
+    cursor: crosshair;
+}
+
+output {
+    font-variant-numeric: tabular-nums;
+}

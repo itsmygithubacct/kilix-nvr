@@ -11,6 +11,9 @@ kilix-nvr view      [name]          # one camera, or all configured cameras in a
 kilix-nvr run       [name...]       # run camera policies until stopped
 kilix-nvr service   install         # install the user recorder service and prune timer
 kilix-nvr watch     <name>          # run one camera, honouring its config
+kilix-nvr web user NAME             # create a browser login or reset its password
+kilix-nvr web                       # serve the browser UI on loopback, port 8971
+kilix-nvr web install-service       # enable the optional web user service
 kilix-nvr events    [--since ...]   # query what happened
 kilix-nvr review                    # review interface
 kilix-nvr play      <event|time>    # playback
@@ -166,3 +169,9 @@ that. `kilix-coral-install --uninstall` removes the runtime and the drop-in.
 The runtime also holds `serve`, which owns the Coral and shares it with
 custom detectors trained for the Edge TPU (docs/custom-detectors.md, "On a
 USB Coral"); `serve --status` says what it has loaded.
+
+## Browser interface
+
+Use `kilix-nvr web --port PORT` to change the loopback port. Place options
+before `install-service` to persist them. See [Browser access](web.md) for
+HTTPS proxy setup, live view, review filters, recordings and MP4 export.
