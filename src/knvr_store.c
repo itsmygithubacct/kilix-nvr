@@ -786,6 +786,20 @@ static void read_event(sqlite3_stmt *statement, knvr_event *out)
                    label != NULL ? (const char *)label : "");
 }
 
+bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out)
+{
+    sqlite3_stmt *statement = NULL;
+    if (store == NULL || out == NULL) return false;
+    if (sqlite3_prepare_v2(store->db,
+            "SELECT id,camera,started,ended,trigger,motion_frames,best_score,best_label "
+            "FROM event WHERE id=?1", -1, &statement, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_int64(statement, 1, id);
+    bool found = sqlite3_step(statement) == SQLITE_ROW;
+    if (found) read_event(statement, out);
+    sqlite3_finalize(statement);
+    return found;
+}
+
 bool knvr_store_events_counted(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
     size_t capacity, size_t *count, size_t *matches)

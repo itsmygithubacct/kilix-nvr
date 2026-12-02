@@ -177,6 +177,8 @@ void knvr_query_init(knvr_query *query);
  * receives how many were written; a caller wanting more asks with a
  * bigger buffer rather than paging, because the limit is the point.
  */
+bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out);
+
 bool knvr_store_events(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
     size_t capacity, size_t *count);

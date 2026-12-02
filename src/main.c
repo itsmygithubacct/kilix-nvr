@@ -1154,18 +1154,11 @@ static int command_prune(knvr_config *config, int argc, char **argv)
  * beats indexing them: the segmenter writes files without telling anyone,
  * and an index that can disagree with the disk is worse than no index.
  */
-static bool segment_covering(const char *camera, int64_t at, char *out, size_t size)
-{
-    return knvr_clip_segment_covering(camera, at, out, size);
-}
-
 static int command_play(int argc, char **argv)
 {
     knvr_store *store = NULL;
-    knvr_query query;
-    knvr_event events[64];
+    knvr_event event;
     knvr_media media[8];
-    size_t count = 0u;
     size_t media_count = 0u;
     int64_t wanted;
     char segment[KNVR_PATH_MAX];
@@ -1180,16 +1173,7 @@ static int command_play(int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
-    knvr_query_init(&query);
-    query.limit = 64;
-    if (!knvr_store_events(store, &query, events, 64u, &count)) {
-        knvr_store_close(store);
-        return 1;
-    }
-    for (size_t i = 0u; i < count && i < 64u; i++) {
-        if (events[i].id != wanted) {
-            continue;
-        }
+    if (knvr_store_get_event(store, wanted, &event)) {
         /* A clip belonging to the event wins; otherwise the segment that
          * was recording when it happened. */
         if (knvr_store_media(store, wanted, media, 8u, &media_count)) {
@@ -1208,11 +1192,10 @@ static int command_play(int argc, char **argv)
             }
         }
         if (target == NULL &&
-            segment_covering(events[i].camera, events[i].started, segment,
+            knvr_clip_segment_covering(event.camera, event.started, segment,
                              sizeof(segment))) {
             target = segment;
         }
-        break;
     }
     knvr_store_close(store);
     if (target == NULL) {
@@ -1237,12 +1220,9 @@ static int command_play(int argc, char **argv)
 static int command_clip(int argc, char **argv)
 {
     knvr_store *store = NULL;
-    knvr_query query;
-    knvr_event events[64];
+    knvr_event event;
     char output[KNVR_PATH_MAX];
-    size_t count = 0u;
     int64_t wanted;
-    const knvr_event *event = NULL;
     int status = 1;
 
     if (argc != 1) {
@@ -1252,20 +1232,9 @@ static int command_clip(int argc, char **argv)
     if (!knvr_store_open(&store, NULL)) {
         return 1;
     }
-    knvr_query_init(&query);
-    query.limit = 64;
-    (void)knvr_store_events(store, &query, events, 64u, &count);
-    for (size_t i = 0u; i < count && i < 64u; i++) {
-        if (events[i].id == wanted) {
-            event = &events[i];
-            break;
-        }
-    }
-    /* The cut itself lives in knvr_clip, because the recorder does it too
-     * and a clip cut by hand must not differ from one cut on the way past. */
-    if (event == NULL) {
+    if (!knvr_store_get_event(store, wanted, &event)) {
         (void)fprintf(stderr, "kilix-nvr: no event %lld\n", (long long)wanted);
-    } else if (knvr_clip_cut(store, event, output, sizeof(output))) {
+    } else if (knvr_clip_cut(store, &event, output, sizeof(output))) {
         (void)printf("%s\n", output);
         status = 0;
     } else {

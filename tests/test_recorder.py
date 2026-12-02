@@ -326,6 +326,20 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         with self.assertRaises(subprocess.CalledProcessError):
             self.command("play", "3")
 
+    def test_explicit_event_lookup_outlives_the_listing_window(self):
+        self.command("events")
+        clip = self.nvr / "clips/cam1/fixture.mkv"
+        clip.parent.mkdir(parents=True)
+        clip.touch()
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            db.executemany("INSERT INTO event(camera,started) VALUES('cam1',?)",
+                           [(i,) for i in range(70)])
+            db.execute("INSERT INTO media(event,kind,path) VALUES(1,'clip',?)", (str(clip),))
+        self.assertEqual(self.command("play", "1").stdout.strip(), str(clip))
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.command("clip", "1")
+        self.assertIn("no footage covering event 1", failure.exception.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
