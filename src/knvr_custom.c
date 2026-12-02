@@ -253,6 +253,7 @@ static bool engine_open(kod_detector **out, const char *name, int size,
     options.argv = argv;
     options.size = size;
     options.any_class = true;
+    options.min_score = 0.0f;  /* Each attachment applies its own score policy. */
     options.log_path = log_path;
     /* kod_open copies the argv it spawns, so storage may go. */
     return kod_open(out, &options);

@@ -91,6 +91,16 @@ def write_frame(data):
         times = [at for at, in self.db.execute("SELECT at FROM finding ORDER BY at")]
         self.assertEqual([t - times[0] for t in times], [0, 4])
 
+    def test_attachment_score_below_provider_default(self):
+        self.segment("2026-01-01_00.00.00.mkv")
+        self.env["FAKE_DETECT_SCORE"] = "0.20"
+        self.cli("detector","set","cam1","fake","min_score=0.10")
+        self.assertIn("1 finding", self.cli("sweep").stdout)
+        self.cli("detector","set","cam1","fake","min_score=0.30")
+        self.db.execute("DELETE FROM swept")
+        self.db.commit()
+        self.assertIn("0 findings", self.cli("sweep").stdout)
+
     def test_large_archive(self):
         for i in range(4097):
             self.segment(f"{i:05d}.mkv")

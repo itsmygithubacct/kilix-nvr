@@ -378,12 +378,14 @@ def main():
     parser.add_argument("--geometry")
     parser.add_argument("--labels", action="store_true")
     parser.add_argument("--image")
-    parser.add_argument("--floor", type=float, default=0.25)
+    parser.add_argument("--floor", type=float, help="score floor (image: 0.25, recorder pipe: 0)")
     parser.add_argument("--threads", type=int, default=int(os.environ.get("KILIX_YOLOX_THREADS", "2")))
     parser.add_argument("--backend", choices=("auto", "coral", "cpu"),
                         default=os.environ.get("KILIX_YOLOX_BACKEND", "auto"),
                         help="auto: the Edge TPU when the model has a usable build and a Coral is free")
     args = parser.parse_args()
+    if args.floor is None:
+        args.floor = 0.25 if args.image else 0.0
     if not args.model:
         sys.exit("kilix-yolox-detect: --model DIR is required")
     if args.labels:
