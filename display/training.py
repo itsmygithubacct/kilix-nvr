@@ -653,8 +653,9 @@ class Project:
         fresh = sorted((d for d in by_day if d not in fixed), key=lambda d: sha256(d.encode()))
         val = sum(len(by_day[d]) for d, p in parts.items() if p == "val")
         total = sum(len(v) for v in by_day.values())
-        for day in fresh:
-            if val < VALIDATION_SHARE * total and len(by_day) > 1:
+        for index, day in enumerate(fresh):
+            can_hold_out = index + 1 < len(fresh) or "train" in parts.values()
+            if val < VALIDATION_SHARE * total and can_hold_out:
                 parts[day] = "val"
                 val += len(by_day[day])
             else:

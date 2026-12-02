@@ -219,5 +219,13 @@ class Regression(unittest.TestCase):
         app.pull_sightings()
         self.assertEqual([row["captured"] for row in project.images()], [start+31, start+32])
 
+    def test_two_day_split(self):
+        p = self.project()
+        for seed in range(12):
+            times = [(100 + seed + i) * 86400 for i in (0, 1)]
+            times.sort(key=lambda at: training.sha256(p._day(at).encode()))
+            rows = [{"captured": times[int(i != 0)], "labels": {"dog"}} for i in range(10)]
+            self.assertEqual(set(p.splits(rows).values()), {"train", "val"})
+
 if __name__ == "__main__":
     unittest.main()
