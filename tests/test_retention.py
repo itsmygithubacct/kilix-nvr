@@ -5,11 +5,15 @@ import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "display"))
+import timelapse
+
 COMMAND = ROOT / "build/kilix-nvr"
 DAY = 86400
 
@@ -241,6 +245,23 @@ class Retention(unittest.TestCase):
         for zone, expected in zip(("front_gate", "frontXgate"), ids):
             rows = self.run_cli("events", "--zone", zone).stdout.splitlines()[1:]
             self.assertEqual([int(row.split()[0]) for row in rows], [expected])
+
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_camera_paths(self):
+        tl = timelapse.Timelapse(self.home / "owner's archive")
+        for camera in (str(self.home), "../outside", "cam1/sub"):
+            with self.assertRaises(timelapse.Problem):
+                tl.set(camera, times=["15:00"])
+            with self.assertRaises(timelapse.Problem):
+                tl.list(camera)
+        frame = tl.picture("cam1", dt.datetime(2020, 1, 1))
+        frame.parent.mkdir(parents=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32",
+                        "-frames:v", "1", "-threads", "1", str(frame)], check=True)
+        output, count = tl.render("cam1", self.home / "out.mp4", width=32)
+        self.assertTrue(output.stat().st_size)
+        self.assertEqual(count, 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,12 @@ class Problem(Exception):
     pass
 
 
+def camera_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", name):
+        raise Problem(f"invalid camera name {name!r}")
+    return name
+
+
 def parse_time(text):
     match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text.strip())
     if not match:
@@ -84,8 +90,8 @@ class Timelapse:
 
     def cameras(self):
         segments = self.root / "segments"
-        found = {p.name for p in segments.iterdir() if p.is_dir()} if segments.is_dir() else set()
-        return sorted(found | set(self.config()["cameras"]))
+        found = {p.name for p in segments.iterdir() if p.is_dir() and not p.is_symlink()} if segments.is_dir() else set()
+        return sorted(camera_name(name) for name in found | set(self.config()["cameras"]))
 
     def policy(self, camera):
         data = self.config()
@@ -98,6 +104,7 @@ class Timelapse:
         return sorted(parse_time(t) for t in policy.get("times", DEFAULT["times"]))
 
     def set(self, camera, times=None, per_day=None, start="00:00", off=None):
+        camera_name(camera)
         data = self.config()
         target = data["default"] if camera == "default" else data["cameras"].setdefault(camera, {})
         if per_day is not None:
@@ -113,8 +120,14 @@ class Timelapse:
         return self.policy(camera) if camera != "default" else data["default"]
 
     # -- capture --------------------------------------------------------
+    def camera_dir(self, parent, camera):
+        folder = parent / camera_name(camera)
+        if folder.is_symlink():
+            raise Problem(f"camera directory is a symbolic link: {camera}")
+        return folder
+
     def segments(self, camera):
-        folder = self.root / "segments" / camera
+        folder = self.camera_dir(self.root / "segments", camera)
         if not folder.is_dir():
             return []
         found = []
@@ -143,7 +156,7 @@ class Timelapse:
         return slots
 
     def picture(self, camera, when):
-        return self.pictures / camera / f"{when.strftime(PICTURE)}.jpg"
+        return self.camera_dir(self.pictures, camera) / f"{when.strftime(PICTURE)}.jpg"
 
     def capture(self, now=None, extract=None):
         now = now or dt.datetime.now()
@@ -165,7 +178,7 @@ class Timelapse:
         return taken
 
     def list(self, camera):
-        folder = self.pictures / camera
+        folder = self.camera_dir(self.pictures, camera)
         return sorted(folder.glob("*.jpg")) if folder.is_dir() else []
 
     # -- playback -------------------------------------------------------
@@ -176,8 +189,14 @@ class Timelapse:
             raise Problem(f"{camera} has no timelapse pictures yet")
         with tempfile.TemporaryDirectory() as tmp:
             listing = Path(tmp) / "frames.txt"
-            listing.write_text("".join(f"file '{p}'\nduration {1 / fps:.6f}\n" for p in frames)
-                               + f"file '{frames[-1]}'\n")
+            def entry(path):
+                text = str(path.resolve())
+                if "\n" in text or "\r" in text:
+                    raise Problem("a picture path contains a line break")
+                return "file '" + text.replace("'", "'\\''") + "'\n"
+
+            listing.write_text("".join(entry(p) + f"duration {1 / fps:.6f}\n" for p in frames)
+                               + entry(frames[-1]))
             subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "concat",
                             "-safe", "0", "-i", str(listing),
                             "-vf", f"scale={width}:-2,format=yuv420p", "-r", str(fps),
@@ -282,7 +301,7 @@ def main(argv=None):
             if not shutil.which("ffplay"):
                 raise Problem("ffplay is not installed; use export instead")
             with tempfile.TemporaryDirectory() as tmp:
-                out, n = tl.render(args.camera, Path(tmp) / f"{args.camera}.mp4",
+                out, n = tl.render(args.camera, Path(tmp) / "timelapse.mp4",
                                    args.fps, args.since, args.until)
                 subprocess.run(["ffplay", "-autoexit", "-loglevel", "error",
                                 "-window_title", f"{args.camera} timelapse ({n} pictures)", str(out)])
