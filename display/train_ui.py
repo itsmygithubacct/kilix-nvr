@@ -152,7 +152,7 @@ class App:
                     self.root.after(0, lambda: done(result))
             except Exception as exc:  # shown, not swallowed
                 self.task_progress = (0.0, f"{label}: {exc}")
-                self.root.after(0, lambda: self.error(exc))
+                self.root.after(0, lambda error=exc: self.error(error))
             self.root.after(0, self.refresh)
 
         thread = threading.Thread(target=body, daemon=True)

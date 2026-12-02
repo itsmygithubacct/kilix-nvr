@@ -471,5 +471,21 @@ class Regression(unittest.TestCase):
         self.assertIn("Remove frame", app.frame_info["text"])
         self.assertEqual(app.image_id, i)
 
+    def test_new_project_and_delayed_error_dialog(self):
+        with self.assertRaises(training.Problem):
+            training.Project("new", create=True, classes=["dog", "bad class"])
+        self.assertFalse((training.home() / "new").exists())
+        app = train_ui.App.__new__(train_ui.App)
+        app.task, app.root, app.error, app.refresh = None, Mock(), Mock(), Mock()
+        callbacks = []
+        app.root.after.side_effect = lambda delay, callback: callbacks.append(callback)
+        def fail(*args):
+            raise training.Problem("fixture unavailable")
+        app.background("pull", fail)
+        app.task[0].join(5)
+        for callback in callbacks:
+            callback()
+        self.assertEqual(str(app.error.call_args.args[0]), "fixture unavailable")
+
 if __name__ == "__main__":
     unittest.main()

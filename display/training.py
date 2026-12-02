@@ -55,6 +55,11 @@ class Problem(Exception):
     """A refusal to show the user as it is."""
 
 
+def validate_class(name):
+    if not CLASS.fullmatch(name or ""):
+        raise Problem("A class name is 1-40 characters with no spaces or commas.")
+
+
 def home():
     root = Path(os.environ.get("KILIX_TRAIN_HOME",
                                "~/.local/share/kilix-nvr/training")).expanduser()
@@ -245,6 +250,9 @@ class Project:
             raise Problem(f"No training project {name}.")
         if exists and create:
             raise Problem(f"Training project {name} already exists.")
+        classes = list(classes)
+        for label in classes:
+            validate_class(label)
         for sub in ("", "images", "datasets", "models", "jobs"):
             (self.root / sub).mkdir(exist_ok=True)
         os.chmod(self.root, 0o700)
@@ -256,8 +264,8 @@ class Project:
             columns = {r[1] for r in self.db.execute("PRAGMA table_info(source_verdict)")}
             if "decision" not in columns:
                 self.db.execute("ALTER TABLE source_verdict ADD COLUMN decision TEXT")
-        for name in classes:
-            self.add_class(name)
+            self.db.executemany("INSERT OR IGNORE INTO class(name) VALUES (?)",
+                                ((label,) for label in classes))
         self.jobs = {}
 
     def close(self):
@@ -271,15 +279,13 @@ class Project:
             return [n for (n,) in self.db.execute("SELECT name FROM class ORDER BY id")]
 
     def add_class(self, name):
-        if not CLASS.fullmatch(name or ""):
-            raise Problem("A class name is 1-40 characters with no spaces or commas.")
+        validate_class(name)
         with self.lock, self.db:
             self.db.execute("INSERT OR IGNORE INTO class(name) VALUES (?)", (name,))
         return self.classes().index(name)
 
     def rename_class(self, old, new):
-        if not CLASS.fullmatch(new or ""):
-            raise Problem("A class name is 1-40 characters with no spaces or commas.")
+        validate_class(new)
         with self.lock, self.db:
             if self.db.execute("UPDATE class SET name=? WHERE name=?", (new, old)).rowcount != 1:
                 raise Problem(f"No class {old}.")
