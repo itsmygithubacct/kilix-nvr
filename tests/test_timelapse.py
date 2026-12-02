@@ -24,6 +24,19 @@ def segment(root, camera, start):
 
 
 class Schedule(unittest.TestCase):
+    def test_export_invalid_options(self):
+        pictures = self.root / "timelapse/cam1"
+        pictures.mkdir(parents=True)
+        (pictures / "2026-01-01_15.00.jpg").touch()
+        for args in (["--fps","0"],["--since","yesterday"],["--until","2026-02-30"],
+                     ["--since","2026-02-01","--until","2026-01-01"]):
+            p = subprocess.run([COMMAND,"timelapse","export","cam1","out.mp4",*args],
+                               env=dict(os.environ,KILIX_NVR_HOME=str(self.root)),capture_output=True,text=True)
+            self.assertEqual(p.returncode,2)
+            self.assertIn("usage:",p.stderr)
+            self.assertNotIn("Traceback",p.stderr)
+
+
     def test_timer_status_and_relative_root(self):
         timer = self.root / "systemctl"
         timer.write_text('#!/bin/sh\ntest -f "$HOME/active"\n')

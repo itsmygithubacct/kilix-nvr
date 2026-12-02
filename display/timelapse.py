@@ -341,6 +341,18 @@ def main(argv=None):
         p.add_argument("--until", help="last day, YYYY-MM-DD")
     sub.add_parser("install-timer", help="take pictures every 10 minutes via a systemd user timer")
     args = parser.parse_args(argv)
+    if args.command in ("play", "export"):
+        if args.fps <= 0:
+            parser.error("--fps must be positive")
+        for date in (args.since, args.until):
+            if date is not None:
+                try:
+                    if dt.date.fromisoformat(date).isoformat() != date:
+                        raise ValueError
+                except ValueError:
+                    parser.error("dates must be valid calendar dates in YYYY-MM-DD format")
+        if args.since and args.until and args.since > args.until:
+            parser.error("--since must be on or before --until")
     try:
         tl = Timelapse()
         if args.command in (None, "status"):
