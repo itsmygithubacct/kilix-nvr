@@ -62,6 +62,10 @@ VENDOR_SOURCES := \
 	$(KKB)/src/kitty_keyboard_posix.c \
 	$(SR)/src/soft_raster.c
 VENDOR_OBJECTS := $(patsubst %.c,$(BUILD_DIR)/vendor/%.o,$(notdir $(VENDOR_SOURCES)))
+# The wall's terminal bridge uses only the terminal session stack.
+TERMINAL_OBJECTS := $(addprefix $(BUILD_DIR)/vendor/,kitty_terminal_session.o \
+	kitty_framebuffer.o kitty_input.o kitty_input_posix.o \
+	kitty_keyboard.o kitty_keyboard_posix.o)
 VENDOR_CFLAGS := $(CFLAGS) -Wno-conversion -Wno-sign-conversion
 VENDOR_LDLIBS := -lz
 
@@ -121,7 +125,7 @@ $(DISPLAY_DIR)/kilix-%: tools/kilix-%
 	mkdir -p $(@D)
 	cp $< $@
 
-$(DISPLAY_DIR)/terminal.so: display/terminal.c $(VENDOR_OBJECTS)
+$(DISPLAY_DIR)/terminal.so: display/terminal.c $(TERMINAL_OBJECTS)
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(CFLAGS) $(LDFLAGS) -shared $^ $(LDLIBS) $(VENDOR_LDLIBS) -o $@
 
@@ -191,6 +195,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(TESTS) $(COMMAND) $(DISPLAY_OUTPUT) $(BU
 	python3 tests/test_view_terminal.py keys "$(COMMAND)"; \
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	$(WALL_TEST_ENV) python3 tests/test_display.py "$(COMMAND)"; \
+	sh tests/test_wall_module_objects.sh "$(DISPLAY_DIR)/terminal.so"; \
 	python3 tests/test_archive.py; \
 	python3 tests/test_security.py; \
 	python3 tests/test_sweep.py; \
