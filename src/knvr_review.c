@@ -274,14 +274,22 @@ int knvr_review(knvr_store *store)
                          height - 110);
             sr_text(&frame, 8.0f, (float)(height - 16),
                     "up/down select   q quit", DIM, 1.0f, 1);
-            if (sr_pack_rgba(&frame, rgba,
-                             (size_t)width * (size_t)height * 4u)) {
-                (void)kittyts_present(&session, rgba, width, height);
+            if (!sr_pack_rgba(&frame, rgba,
+                              (size_t)width * (size_t)height * 4u) ||
+                !kittyts_present(&session, rgba, width, height)) {
+                fprintf(stderr, "kilix-nvr: framebuffer presentation failed\n");
+                status = 1;
+                break;
             }
             dirty = false;
         }
-        if (poll(&descriptor, 1u, 60) >= 0) {
-            (void)kittyts_read_input(&session);
+        int ready_input = poll(&descriptor, 1u, 60);
+        if ((ready_input < 0 && errno != EINTR) ||
+            (descriptor.revents & (POLLHUP | POLLERR | POLLNVAL)) ||
+            (ready_input >= 0 && kittyts_read_input(&session) < 0)) {
+            fprintf(stderr, "kilix-nvr: terminal input closed or failed\n");
+            status = 1;
+            break;
         }
         while (kittyts_next_key_event(&session, &key)) {
             if (key.action == KITTYKB_ACTION_RELEASE) {

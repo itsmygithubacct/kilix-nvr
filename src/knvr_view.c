@@ -1497,13 +1497,21 @@ int knvr_view(
         if (fresh || time(NULL) != last_draw) {
             last_draw = time(NULL);
             compose(&canvas, &state);
-            if (sr_pack_rgba(&canvas, rgba,
-                             (size_t)width * (size_t)height * 4u)) {
-                (void)kittyts_present(&session, rgba, width, height);
+            if (!sr_pack_rgba(&canvas, rgba,
+                              (size_t)width * (size_t)height * 4u) ||
+                !kittyts_present(&session, rgba, width, height)) {
+                fprintf(stderr, "kilix-nvr: framebuffer presentation failed\n");
+                status = 1;
+                break;
             }
         }
-        if (poll(&descriptor, 1u, 20) >= 0) {
-            (void)kittyts_read_input(&session);
+        int ready_input = poll(&descriptor, 1u, 20);
+        if ((ready_input < 0 && errno != EINTR) ||
+            (descriptor.revents & (POLLHUP | POLLERR | POLLNVAL)) ||
+            (ready_input >= 0 && kittyts_read_input(&session) < 0)) {
+            fprintf(stderr, "kilix-nvr: terminal input closed or failed\n");
+            status = 1;
+            break;
         }
         while (kittyts_next_event(&session, &event)) {
             if (event.kind == KITTYIN_EVENT_MOUSE) {

@@ -15,7 +15,7 @@ import tempfile
 import termios
 import time
 
-binary = str(Path("build/kilix-nvr").resolve())
+binary = str(Path(sys.argv[2] if len(sys.argv) > 2 else "build/kilix-nvr").resolve())
 mode = sys.argv[1]
 noon = 1704110400
 frame_header = re.compile(rb"\x1b_Ga=T,[^;]{0,180}?s=(\d+),v=(\d+)[,;]")
@@ -165,3 +165,27 @@ while True:
             os.write(master,b"\x1b")
             frames(master,.6)
             assert proc.poll()==0
+    elif mode=="hangup":
+        for disconnect_input in (True, False):
+            reader,keyboard=pty.openpty()
+            display,output=pty.openpty()
+            size(output,80,24)
+            proc=subprocess.Popen([binary,"review"],stdin=keyboard,stdout=output,stderr=subprocess.PIPE,env=env,start_new_session=True)
+            try:
+                assert frames(display,.6)
+                if disconnect_input:
+                    os.close(reader)
+                else:
+                    os.close(display)
+                    for _ in range(5):
+                        os.write(reader,b"j")
+                        time.sleep(.1)
+                assert proc.wait(timeout=2)!=0
+                assert proc.stderr.read()
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait()
+                for fd in (reader,keyboard,display,output):
+                    try: os.close(fd)
+                    except OSError: pass
