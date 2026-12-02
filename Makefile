@@ -267,3 +267,12 @@ clean:
 
 $(BUILD_DIR)/test-cpp-api: tests/test_cpp_api.cc $(STATIC_LIB) $(VENDOR_OBJECTS)
 	$(CXX) $(CPPFLAGS) $(MODULE_CPPFLAGS) $(LDFLAGS) -Wl,--wrap=krtsp_source_start $^ $(LDLIBS) $(VENDOR_LDLIBS) -o $@
+
+# One suite per canonical library, including the keyboard bundled in input.
+COMPONENTS := $(RTSP) $(MOTION) $(MASK) $(KSD) $(KOD) $(KTS) $(KFB) $(KIN) $(KKB) $(SR) $(RTSP)/third_party/kitty-pty-broker
+.PHONY: test-components test-integration
+test-components:
+	@set -e; for component in $(COMPONENTS); do $(MAKE) -C "$$component" test; done
+
+test-integration: test test-components
+	python3 tests/check_vendor_pins.py
