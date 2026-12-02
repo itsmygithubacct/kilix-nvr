@@ -1,5 +1,6 @@
 #include "../src/knvr_view.c"
 #include <assert.h>
+#include "knvr_png.h"
 #include <utime.h>
 
 static void check_replacement(knvr_store *store)
@@ -179,6 +180,22 @@ static void check_last_annotation(knvr_store *store)
     replay_stop(&state.back);
 }
 
+static void check_small_boxes(void)
+{
+    for (int size=1; size<=2; size++) {
+        for (int x=0; x<=5-size; x++) {
+            for (int y=0; y<=5-size; y++) {
+                uint8_t pixels[5*5*4]={0};
+                knvr_png_draw_rect(pixels,5,5,x,y,size,size,2,0xffffff);
+                for(int j=0;j<5;j++) for (int i=0;i<5;i++) {
+                    bool inside=i>=x && i<x+size && j>=y && j<y+size;
+                    assert((pixels[4*(j*5+i)]!=0)==inside);
+                }
+            }
+        }
+    }
+}
+
 int main(void)
 {
     char root[] = "/tmp/knvr-archive-XXXXXX";
@@ -218,6 +235,7 @@ int main(void)
     check_opening_frame();
     check_civil_day(state.store);
     check_last_annotation(state.store);
+    check_small_boxes();
     knvr_store_close(state.store);
     assert(unlink("clip.mkv") == 0 && rmdir("segments/cam1") == 0 && rmdir("segments") == 0);
     (void)unlink("state/ffmpeg.log");
