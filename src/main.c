@@ -130,12 +130,13 @@ static int usage(FILE *stream)
         "                          as a confirmed finding, for training\n"
         "  sweep [name] [--budget SECONDS] [--verbose]\n"
         "                          run sweep detectors over retained video\n"
-        "  prune [--dry-run] [--cap-mb N]\n"
-        "                          apply retention: per-camera days, then\n"
-        "                          a global size cap behind it\n"
         "  --selftest              check this build end to end\n");
     (void)fprintf(
         stream,
+        "  prune [--dry-run] [--cap-mb N] [--set-cap-mb N|off]\n"
+        "                          apply retention: per-camera days, then\n"
+        "                          the saved size cap (or N, this run only)\n"
+        "                          over events and continuous segments\n"
         "\n"
         "Capabilities: record=off|stills|clips|continuous,\n"
         "detect=off|always|on-view, motion=on|off, audio=on|off,\n"
@@ -1045,37 +1046,75 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     size_t snapshots_removed = 0u;
     uint64_t bytes_freed = 0u;
     uint64_t cap_bytes = 0u;
+    uint64_t cap_mb = 0u;
+    bool cap_given = false;
+    bool cap_saving = false;
+    uint64_t cap_to_save = 0u;
     bool dry_run = false;
     bool ok = true;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) {
             dry_run = true;
-        } else if (strcmp(argv[i], "--cap-mb") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--cap-mb") == 0 ||
+                    strcmp(argv[i], "--set-cap-mb") == 0) && i + 1 < argc) {
+            const bool saving = strcmp(argv[i], "--set-cap-mb") == 0;
+            const char *flag = argv[i];
             const char *text = argv[++i];
             char *end = NULL;
-            unsigned long long cap_mb;
+            unsigned long long value;
 
+            if (saving && strcmp(text, "off") == 0) {
+                cap_saving = true;
+                cap_to_save = 0u;
+                continue;
+            }
             errno = 0;
             if (text[0] < '0' || text[0] > '9') {
                 (void)fprintf(stderr,
-                              "kilix-nvr: --cap-mb must be a positive "
-                              "whole number\n");
+                              "kilix-nvr: %s must be a positive "
+                              "whole number%s\n", flag, saving ? " or off" : "");
                 return 2;
             }
-            cap_mb = strtoull(text, &end, 10);
-            if (errno == ERANGE || end == text || *end != '\0' || cap_mb == 0u ||
-                cap_mb > UINT64_MAX / (1024u * 1024u)) {
+            value = strtoull(text, &end, 10);
+            if (errno == ERANGE || end == text || *end != '\0' || value == 0u ||
+                value > UINT64_MAX / (1024u * 1024u) || value > (uint64_t)INT64_MAX) {
                 (void)fprintf(stderr,
-                              "kilix-nvr: --cap-mb is zero, malformed, or "
-                              "too large\n");
+                              "kilix-nvr: %s is zero, malformed, or "
+                              "too large\n", flag);
                 return 2;
             }
-            cap_bytes = (uint64_t)cap_mb * 1024u * 1024u;
+            if (saving) {
+                cap_saving = true;
+                cap_to_save = (uint64_t)value;
+            } else {
+                cap_given = true;
+                cap_mb = (uint64_t)value;
+            }
         } else {
             return usage(stderr);
         }
     }
+    /* The saved cap is what the hourly job, which passes no arguments,
+     * enforces; --cap-mb overrides it for one run only. */
+    if (cap_saving && !dry_run) {
+        if (!knvr_config_set_size_cap(config, cap_to_save)) {
+            (void)fprintf(stderr, "kilix-nvr: cannot save the size cap: %s\n",
+                          knvr_config_error(config) ? knvr_config_error(config) : "error");
+            return 1;
+        }
+    }
+    if (!cap_given) {
+        if (cap_saving) {
+            cap_mb = cap_to_save;
+        } else if (!knvr_config_size_cap(config, &cap_mb)) {
+            (void)fprintf(stderr, "kilix-nvr: cannot read the size cap: %s\n",
+                          knvr_config_error(config) ? knvr_config_error(config) : "error");
+            return 1;
+        }
+        if (cap_mb > UINT64_MAX / (1024u * 1024u)) cap_mb = UINT64_MAX / (1024u * 1024u);
+    }
+    cap_bytes = cap_mb * 1024u * 1024u;
     if (!knvr_config_retention_cameras(config, &cameras, &count)) {
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
@@ -1172,11 +1211,6 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         }
         free(owners);
     }
-    if (cap_bytes > 0u) {
-        if (!knvr_store_prune_size(store, cap_bytes, dry_run, &result)) ok = false;
-        events_removed += result.events_removed;
-        bytes_freed += result.bytes_freed;
-    }
     /*
      * The segments, which nothing used to touch.
      *
@@ -1185,13 +1219,31 @@ static int command_prune(knvr_config *config, int argc, char **argv)
      * a camera on `continuous` filled the disk while this command
      * reported success.  Counted separately from events, because a
      * segment is not an event and adding them together would make both
-     * numbers meaningless.
+     * numbers meaningless.  Age first, so the cap below measures what the
+     * age rule leaves.
      */
     (void)memset(&result, 0, sizeof(result));
     if (!knvr_clip_prune_segments(config, (int64_t)time(NULL), dry_run,
                                  &result)) ok = false;
     segments_removed = result.media_removed;
     bytes_freed += result.bytes_freed;
+    /* The cap is over everything recorded: events and the continuous
+     * archive together, oldest first.  Only finished segments are
+     * candidates; the one being written never is. */
+    if (cap_bytes > 0u) {
+        knvr_size_files files;
+        knvr_prune_result segment_result;
+
+        (void)memset(&segment_result, 0, sizeof(segment_result));
+        if (!knvr_clip_segment_files(config, (int64_t)time(NULL), &files) ||
+            !knvr_store_prune_size_files(store, cap_bytes, &files, dry_run, &result,
+                                         &segment_result)) ok = false;
+        knvr_clip_segment_files_free(&files);
+        events_removed += result.events_removed;
+        bytes_freed += result.bytes_freed;
+        segments_removed += segment_result.media_removed;
+        bytes_freed += segment_result.bytes_freed;
+    }
     /* Sweep progress for numbered segments goes with their files. */
     for (size_t i = 0u; !dry_run && i < count; i++) {
         char directory[KNVR_PATH_MAX];
@@ -1217,6 +1269,13 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                  snapshots_removed == 1u ? "" : "s", segments_removed,
                  segments_removed == 1u ? "" : "s",
                  (double)bytes_freed / (1024.0 * 1024.0));
+    if (cap_mb > 0u) {
+        (void)printf("size cap %llu MB (%s)\n", (unsigned long long)cap_mb,
+                     cap_given ? "this run only"
+                               : cap_saving && dry_run ? "not saved: dry run" : "saved");
+    } else {
+        (void)printf("no size cap\n");
+    }
     if (!ok) fprintf(stderr, "kilix-nvr: incomplete prune: %s\n",
                      knvr_store_error(store) ? knvr_store_error(store) : "cleanup failed");
     free(cameras);

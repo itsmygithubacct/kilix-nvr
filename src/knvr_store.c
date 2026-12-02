@@ -1232,16 +1232,41 @@ bool knvr_store_prune_age(
     return true;
 }
 
+/* Whether the store already counts this file as an event's media. */
+static bool registered_path(knvr_store *store, const char *path, bool *found)
+{
+    sqlite3_stmt *statement = NULL;
+    int rc;
+
+    if (sqlite3_prepare_v2(store->db, "SELECT 1 FROM media WHERE path=?1 LIMIT 1",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot match media paths");
+    }
+    sqlite3_bind_text(statement, 1, path, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot match media paths");
+    }
+    *found = rc == SQLITE_ROW;
+    return true;
+}
+
 static bool prune_size_locked(
-    knvr_store *store, uint64_t limit_bytes, bool dry_run,
-    knvr_prune_result *result)
+    knvr_store *store, uint64_t limit_bytes, const knvr_size_files *files,
+    bool dry_run, knvr_prune_result *result, knvr_prune_result *files_result)
 {
     sqlite3_stmt *statement = NULL;
     uint64_t total = 0u;
-    knvr_prune_result local;
+    knvr_prune_result local, local_files;
+    knvr_size_file *outside = NULL;
+    size_t outside_count = 0u, next_file = 0u;
+    bool ok = false;
 
     if (result == NULL) result = &local;
+    if (files_result == NULL) files_result = &local_files;
     (void)memset(result, 0, sizeof(*result));
+    (void)memset(files_result, 0, sizeof(*files_result));
     if (store == NULL) {
         return false;
     }
@@ -1259,65 +1284,152 @@ static bool prune_size_locked(
     }
     total = (uint64_t)sqlite3_column_int64(statement, 0);
     sqlite3_finalize(statement);
+
+    /* The files outside the store - segments - are listed only now, under
+     * the lock, so two prunes cannot both count a file one of them has
+     * already deleted.  A file an event already owns is counted once. */
+    if (files != NULL && files->list != NULL) {
+        size_t kept = 0u;
+
+        if (!files->list(files->context, &outside, &outside_count)) {
+            free(outside);
+            (void)snprintf(store->error, sizeof(store->error),
+                           "cannot list recorded segments");
+            return false;
+        }
+        for (size_t i = 0u; i < outside_count; i++) {
+            bool owned = false;
+
+            if (!registered_path(store, outside[i].path, &owned)) {
+                free(outside);
+                return false;
+            }
+            if (!owned) {
+                outside[kept++] = outside[i];
+                total += outside[i].bytes;
+            }
+        }
+        outside_count = kept;
+    }
     if (total <= limit_bytes) {
+        free(outside);
         return true;
     }
 
-    /* Oldest first, one event at a time, stopping the moment the store is
-     * under the cap.  Deleting a batch and re-measuring would overshoot,
-     * and the footage removed past the cap is not recoverable. */
+    /* Oldest first, events and outside files on one timeline, one at a
+     * time, stopping the moment the store is under the cap.  Deleting a
+     * batch and re-measuring would overshoot, and the footage removed past
+     * the cap is not recoverable. */
     while (total > limit_bytes) {
         int64_t oldest = 0;
+        int64_t oldest_started = 0;
+        bool have_event = false;
         uint64_t logical_bytes;
 
         if (sqlite3_prepare_v2(
                 store->db, "SELECT id FROM event WHERE ended > 0 AND id NOT IN "
                            "(SELECT id FROM prune_excluded) ORDER BY started,id LIMIT 1;",
                 -1, &statement, NULL) != SQLITE_OK) {
-            return fail_sqlite(store, "cannot select the oldest event");
+            (void)fail_sqlite(store, "cannot select the oldest event");
+            goto done;
         }
         int next = sqlite3_step(statement);
-        if (next != SQLITE_ROW) {
+        if (next == SQLITE_ROW) {
+            oldest = sqlite3_column_int64(statement, 0);
+            have_event = true;
+        }
+        sqlite3_finalize(statement);
+        if (next != SQLITE_ROW && next != SQLITE_DONE) {
+            (void)fail_sqlite(store, "cannot select oldest event");
+            goto done;
+        }
+        if (have_event && next_file < outside_count) {
+            if (sqlite3_prepare_v2(store->db, "SELECT started FROM event WHERE id=?1",
+                                   -1, &statement, NULL) != SQLITE_OK) {
+                (void)fail_sqlite(store, "cannot date the oldest event");
+                goto done;
+            }
+            sqlite3_bind_int64(statement, 1, oldest);
+            next = sqlite3_step(statement);
+            if (next == SQLITE_ROW) oldest_started = sqlite3_column_int64(statement, 0);
             sqlite3_finalize(statement);
-            if (next != SQLITE_DONE) return fail_sqlite(store, "cannot select oldest event");
+            if (next != SQLITE_ROW) {
+                (void)fail_sqlite(store, "cannot date the oldest event");
+                goto done;
+            }
+        }
+        if (next_file < outside_count &&
+            (!have_event || outside[next_file].at < oldest_started)) {
+            const knvr_size_file *file = &outside[next_file++];
+
+            if (!dry_run && !files->remove(files->context, file)) {
+                if (errno != ENOENT) {
+                    const char *name = strrchr(file->path, '/');
+
+                    (void)snprintf(store->error, sizeof(store->error),
+                                   "cannot remove segment %.96s: %.64s",
+                                   name != NULL ? name + 1 : file->path, strerror(errno));
+                    goto done;
+                }
+                /* Gone already: its bytes are off the disk all the same. */
+            } else {
+                files_result->media_removed++;
+                files_result->bytes_freed += file->bytes;
+            }
+            total = file->bytes >= total ? 0u : total - file->bytes;
+            continue;
+        }
+        if (!have_event) {
             break;   /* nothing left to remove */
         }
-        oldest = sqlite3_column_int64(statement, 0);
-        sqlite3_finalize(statement);
 
         if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes),0) FROM media WHERE event=?",
-                               -1, &statement, NULL) != SQLITE_OK) return false;
+                               -1, &statement, NULL) != SQLITE_OK) goto done;
         sqlite3_bind_int64(statement, 1, oldest);
         int rc = sqlite3_step(statement);
         logical_bytes = rc == SQLITE_ROW ? (uint64_t)sqlite3_column_int64(statement, 0) : 0;
         sqlite3_finalize(statement);
-        if (rc != SQLITE_ROW) return false;
+        if (rc != SQLITE_ROW) goto done;
         if (!remove_event(store, oldest, dry_run, result)) {
-            return false;
+            goto done;
         }
         {
             const uint64_t freed = logical_bytes;
 
             total = freed >= total ? 0u : total - freed;
         }
-        if (dry_run && !exclude_event(store, oldest)) return false;
+        if (dry_run && !exclude_event(store, oldest)) goto done;
     }
-    return true;
+    ok = true;
+done:
+    free(outside);
+    return ok;
+}
+
+bool knvr_store_prune_size_files(knvr_store *store, uint64_t limit_bytes,
+                                 const knvr_size_files *files, bool dry_run,
+                                 knvr_prune_result *result,
+                                 knvr_prune_result *files_result)
+{
+    if (store == NULL) return false;
+    if (files != NULL && (files->list == NULL || files->remove == NULL)) return false;
+    if (store->preview)
+        return dry_run && prune_size_locked(store, limit_bytes, files, true, result,
+                                            files_result);
+    if (sqlite3_exec(store->db, dry_run ? "BEGIN" : "BEGIN IMMEDIATE",
+                     NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot start size prune");
+    if (prune_size_locked(store, limit_bytes, files, dry_run, result, files_result) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
 }
 
 bool knvr_store_prune_size(knvr_store *store, uint64_t limit_bytes, bool dry_run,
                            knvr_prune_result *result)
 {
-    if (store == NULL) return false;
-    if (store->preview) return dry_run && prune_size_locked(store, limit_bytes, true, result);
-    if (sqlite3_exec(store->db, dry_run ? "BEGIN" : "BEGIN IMMEDIATE",
-                     NULL, NULL, NULL) != SQLITE_OK)
-        return fail_sqlite(store, "cannot start size prune");
-    if (prune_size_locked(store, limit_bytes, dry_run, result) &&
-        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
-        return true;
-    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
-    return false;
+    return knvr_store_prune_size_files(store, limit_bytes, NULL, dry_run, result, NULL);
 }
 
 /* ------------------------------- snapshots ------------------------------ */

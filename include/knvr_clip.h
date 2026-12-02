@@ -122,6 +122,17 @@ bool knvr_clip_prune_segments(
     knvr_config *config, int64_t now, bool dry_run,
     knvr_prune_result *result);
 
+/*
+ * The segments the global size cap may take, for
+ * knvr_store_prune_size_files(): every finished segment of every camera
+ * with a policy, listed only when the prune holds the store's lock.  The
+ * one being written is never among them.  Free with
+ * knvr_clip_segment_files_free().
+ */
+bool knvr_clip_segment_files(knvr_config *config, int64_t now,
+                             knvr_size_files *out);
+void knvr_clip_segment_files_free(knvr_size_files *files);
+
 #ifdef __cplusplus
 }
 #endif

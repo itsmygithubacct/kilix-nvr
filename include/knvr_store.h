@@ -336,6 +336,33 @@ bool knvr_store_prune_size(
     knvr_store *store, uint64_t limit_bytes, bool dry_run,
     knvr_prune_result *result);
 
+/*
+ * Files the cap counts beside the store's own media: a camera's finished
+ * segments, which ffmpeg writes without telling the store.  `list` is
+ * called once the prune holds the store's write lock and fills a malloc'd
+ * array, oldest first; `remove` deletes one, false with errno set when it
+ * cannot.  Only files that are safe to delete may be listed.
+ */
+typedef struct knvr_size_file {
+    char path[KNVR_STORE_PATH_MAX];
+    int64_t at;          /* when it began: its place among events by age */
+    uint64_t bytes;
+    size_t tag;          /* the caller's */
+} knvr_size_file;
+
+typedef struct knvr_size_files {
+    bool (*list)(void *context, knvr_size_file **files, size_t *count);
+    bool (*remove)(void *context, const knvr_size_file *file);
+    void *context;
+} knvr_size_files;
+
+/* The cap over events and `files` together, oldest first across both; a
+ * file an event already owns is counted once.  `files_result` counts the
+ * outside files removed. */
+bool knvr_store_prune_size_files(
+    knvr_store *store, uint64_t limit_bytes, const knvr_size_files *files,
+    bool dry_run, knvr_prune_result *result, knvr_prune_result *files_result);
+
 /* ------------------------------- snapshots ------------------------------ */
 
 /* One event's best picture: the frame of its highest-scoring kept

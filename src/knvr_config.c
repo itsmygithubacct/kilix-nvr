@@ -89,6 +89,10 @@ static const char SCHEMA[] =
     "(OLD.name, OLD.record, OLD.retain_days, OLD.snapshot_days, OLD.video_days); END;"
     "CREATE TRIGGER IF NOT EXISTS readd_camera AFTER INSERT ON camera BEGIN "
     "DELETE FROM retired_policy WHERE name=NEW.name; END;"
+    "CREATE TABLE IF NOT EXISTS setting ("
+    "  key TEXT PRIMARY KEY NOT NULL,"
+    "  value INTEGER NOT NULL"
+    ");"
     "CREATE TABLE IF NOT EXISTS detector ("
     "  camera TEXT NOT NULL,"
     "  name TEXT NOT NULL,"
@@ -370,6 +374,59 @@ bool knvr_config_get(
     }
     sqlite3_finalize(statement);
     return found;
+}
+
+bool knvr_config_size_cap(const knvr_config *config, uint64_t *megabytes)
+{
+    knvr_config *mutable_config = (knvr_config *)config;
+    sqlite3_stmt *statement = NULL;
+    int step;
+
+    if (config == NULL || megabytes == NULL) {
+        return false;
+    }
+    *megabytes = 0u;
+    if (sqlite3_prepare_v2(config->db,
+                           "SELECT value FROM setting WHERE key = 'size_cap_mb';",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_config, "cannot read the size cap");
+    }
+    step = sqlite3_step(statement);
+    if (step == SQLITE_ROW) {
+        sqlite3_int64 value = sqlite3_column_int64(statement, 0);
+
+        *megabytes = value > 0 ? (uint64_t)value : 0u;
+    }
+    sqlite3_finalize(statement);
+    if (step != SQLITE_ROW && step != SQLITE_DONE) {
+        return fail_sqlite(mutable_config, "cannot read the size cap");
+    }
+    return true;
+}
+
+bool knvr_config_set_size_cap(knvr_config *config, uint64_t megabytes)
+{
+    sqlite3_stmt *statement = NULL;
+    bool ok;
+
+    if (config == NULL || megabytes > (uint64_t)INT64_MAX) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(config->db,
+                           megabytes == 0u
+                               ? "DELETE FROM setting WHERE key = 'size_cap_mb';"
+                               : "INSERT INTO setting (key, value) "
+                                 "VALUES ('size_cap_mb', ?1) ON CONFLICT(key) "
+                                 "DO UPDATE SET value = excluded.value;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(config, "cannot save the size cap");
+    }
+    if (megabytes != 0u) {
+        (void)sqlite3_bind_int64(statement, 1, (sqlite3_int64)megabytes);
+    }
+    ok = sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    return ok || fail_sqlite(config, "cannot save the size cap");
 }
 
 bool knvr_config_put(knvr_config *config, const knvr_camera *camera)

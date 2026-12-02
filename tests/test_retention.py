@@ -1,5 +1,6 @@
 """Recorder storage integration tests using an isolated archive."""
 import datetime as dt
+import fcntl
 import os
 import shutil
 from pathlib import Path
@@ -401,6 +402,61 @@ class Retention(unittest.TestCase):
         inventory.assert_called_once_with("cam1")
         self.assertEqual(len(taken), len(slots))
         self.assertLess(segments.visits, 2000)
+    def session(self, session, starts, live=False, size=1024**2):
+        """Numbered segments of one recorder run, each `size` bytes."""
+        directory = self.home / "segments/cam1"
+        directory.mkdir(parents=True, exist_ok=True)
+        lines = [f"kilix-segments 1 {session}"]
+        paths = []
+        for n, start in enumerate(starts):
+            path = directory / f"{session}-{n:06d}.mkv"
+            path.write_bytes(b"x" * size)
+            ns = int(start * 1e9)
+            if live and n == len(starts) - 1:
+                lines.append(f"open {n} {ns}")
+            else:
+                lines.append(f"done {n} {ns} {ns + 60 * 10**9}")
+            paths.append(path)
+        index = directory / f".{session}.kseg"
+        index.write_text("\n".join(lines) + "\n")
+        if live:
+            lease = open(index, "rb")
+            self.addCleanup(lease.close)
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            return paths, lease
+        return paths, None
+
+    def test_saved_cap_covers_continuous_segments(self):
+        """The cap an operator saves is what the hourly job enforces,
+        over the continuous archive as well as events, oldest first, and
+        never on the segment a recorder is writing."""
+        start = self.now - 3600
+        done, _ = self.session("20260101T000000Z-000000a1", [start + 60 * i for i in range(4)])
+        # A second recorder, its clock set back an hour: the oldest by time.
+        live, lease = self.session("20260101T000000Z-000000a2", [start - 3600], live=True)
+        clip = self.media(self.event(start + 30, start + 40), 1024**2)
+        self.assertIn("size cap 2 MB (saved)",
+                      self.run_cli("prune", "--set-cap-mb", 2).stdout)
+        # What the timer runs: no arguments.
+        out = self.run_cli("prune").stdout
+        self.assertIn("size cap 2 MB (saved)", out)
+        self.assertTrue(live[0].exists())
+        # Oldest first across both kinds until 2 MB is left: two segments
+        # and the event between them go; the newer two and the live one,
+        # though the oldest by its clock, stay.
+        self.assertEqual([p.exists() for p in done], [False, False, True, True])
+        self.assertFalse(clip.exists())
+        # A restart, more footage, and the next scheduled run.
+        lease.close()
+        later, _ = self.session("20260101T010000Z-000000a3", [start + 600, start + 660])
+        self.run_cli("prune")
+        # Now finished, the set-back session is the oldest and goes first.
+        self.assertEqual([p.exists() for p in later + done[2:] + live],
+                         [True, True, False, False, False])
+        self.assertEqual(self.run_cli("prune", "--set-cap-mb", "off").stdout.splitlines()[-1],
+                         "no size cap")
+        self.assertIn("no size cap", self.run_cli("prune").stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

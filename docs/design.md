@@ -71,6 +71,12 @@ with their time from the name.
 **Retention is per-camera days with a global size cap behind it.** Days express
 intent, the cap is the guarantee: a camera that simply gets busier produces more
 bytes for the same number of days, so intent alone does not bound size.
+The cap is saved with the cameras, so the hourly job enforces it, and it covers
+everything recorded: events' media and continuous segments, taken oldest first
+across both. Only segments their recorder has finished are candidates, for the
+age rule as for the cap, and the recorder's index decides which those are, not
+a segment's time or name. A clock stepped back or a second recorder in the same
+directory cannot make the segment being written look old enough to delete.
 
 Per-second pulse history follows the camera’s event retention, with a 14-day horizon when event retention is unlimited. Sweep markers follow the source segment horizon; a numbered segment's marker goes when its file does.
 

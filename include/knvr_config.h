@@ -168,6 +168,14 @@ bool knvr_config_list(
     const knvr_config *config, knvr_camera *out, size_t capacity,
     size_t *count);
 
+/*
+ * The operator's global size cap, in MiB, which every `prune` applies
+ * unless told otherwise for one run; 0 is none.  Kept here so the hourly
+ * job, which runs `prune` with no arguments, enforces it too.
+ */
+bool knvr_config_size_cap(const knvr_config *config, uint64_t *megabytes);
+bool knvr_config_set_size_cap(knvr_config *config, uint64_t megabytes);
+
 /* ------------------------------- settings ------------------------------- */
 
 /*

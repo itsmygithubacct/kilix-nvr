@@ -469,60 +469,181 @@ int64_t knvr_clip_segment_retention(const knvr_camera *camera)
     return camera->record == KNVR_RECORD_CONTINUOUS ? (int64_t)camera->retain_days * 86400 : 0;
 }
 
+/* Whether the age rule takes this segment: finished, and ended before the
+ * camera's horizon.  The end, not the start, so footage reaching into the
+ * window stays; and the writer's index, not the clock or the name order,
+ * says it is finished. */
+static bool aged_out(const knvr_camera *camera, const krtsp_segment *segment,
+                     int64_t now)
+{
+    int64_t keep_seconds = knvr_clip_segment_retention(camera);
+
+    return keep_seconds > 0 && segment->finalized &&
+           segment->end_ns / 1000000000LL <= now - keep_seconds;
+}
+
 static bool sweep_camera(const knvr_camera *camera, int64_t now, bool dry_run,
                          knvr_prune_result *result)
 {
-    char segments[KNVR_PATH_MAX];
     char directory[KNVR_PATH_MAX];
-    DIR *handle;
-    struct dirent *entry;
+    size_t count = 0u;
+    krtsp_segment *all;
     bool ok = true;
-    int64_t keep_seconds = knvr_clip_segment_retention(camera);
-    if (keep_seconds <= 0) return true;
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
-        snprintf(directory, sizeof(directory), "%s/%s", segments,
-                 camera->name) < 0) {
+
+    if (knvr_clip_segment_retention(camera) <= 0) return true;
+    all = knvr_clip_segments(camera->name, directory, sizeof(directory), &count);
+    if (all == NULL) {
         return false;
     }
-    handle = opendir(directory);
-    if (handle == NULL) {
-        return errno == ENOENT;
-    }
-    while ((entry = readdir(handle)) != NULL) {
-        char path[KNVR_PATH_MAX];
-        struct stat info;
-
-        if (entry->d_name[0] == '.') {
+    for (size_t i = 0u; i < count; i++) {
+        if (!aged_out(camera, &all[i], now)) {
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s", directory,
-                     entry->d_name) < 0) {
-            continue;
-        }
-        if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
-            continue;
-        }
-        if ((int64_t)info.st_mtime > now - keep_seconds) {
-            continue;
-        }
-        /* The one being written has the newest mtime and is therefore
-         * never old enough to reach here - but it is worth saying why
-         * that is safe rather than leaving it to arithmetic. */
-        if (!dry_run && unlink(path) != 0) {
+        if (!dry_run && !krtsp_segments_remove(directory, &all[i])) {
             if (errno != ENOENT) {
-                fprintf(stderr, "kilix-nvr: cannot remove %s: %s\n", path, strerror(errno));
+                fprintf(stderr, "kilix-nvr: cannot remove %s/%s: %s\n", directory,
+                        all[i].name, strerror(errno));
                 ok = false;
             }
             continue;
         }
         if (result != NULL) {
             result->media_removed++;
-            result->bytes_freed += (uint64_t)info.st_size;
+            result->bytes_freed += all[i].bytes;
         }
-
     }
-    (void)closedir(handle);
+    free(all);
     return ok;
+}
+
+/* ------------------------- segments under the cap ------------------------- */
+
+typedef struct segment_inventory {
+    knvr_camera *cameras;
+    size_t camera_count;
+    int64_t now;
+    char (*directories)[KNVR_PATH_MAX];
+    krtsp_segment *segments;
+    size_t *owners;
+    size_t count;
+} segment_inventory;
+
+static int by_start(const void *left, const void *right)
+{
+    const knvr_size_file *a = left, *b = right;
+
+    if (a->at != b->at) return a->at < b->at ? -1 : 1;
+    return strcmp(a->path, b->path);
+}
+
+/* Every finished segment of every camera with a policy that the age rule
+ * does not already take.  Called under the store's lock. */
+static bool inventory_list(void *context, knvr_size_file **out, size_t *count)
+{
+    segment_inventory *inventory = context;
+    knvr_size_file *files = NULL;
+
+    *out = NULL;
+    *count = 0u;
+    free(inventory->segments);
+    free(inventory->owners);
+    free(inventory->directories);
+    inventory->segments = NULL;
+    inventory->owners = NULL;
+    inventory->count = 0u;
+    inventory->directories = calloc(inventory->camera_count ? inventory->camera_count : 1u,
+                                    sizeof(*inventory->directories));
+    if (inventory->directories == NULL) return false;
+    for (size_t c = 0u; c < inventory->camera_count; c++) {
+        const knvr_camera *camera = &inventory->cameras[c];
+        size_t found = 0u;
+        krtsp_segment *all = knvr_clip_segments(camera->name, inventory->directories[c],
+                                                sizeof(inventory->directories[c]), &found);
+        if (all == NULL) {
+            return false;
+        }
+        size_t room = inventory->count + found;
+        krtsp_segment *segments = realloc(inventory->segments,
+                                          (room ? room : 1u) * sizeof(*segments));
+        size_t *owners = segments != NULL
+                             ? realloc(inventory->owners, (room ? room : 1u) * sizeof(*owners))
+                             : NULL;
+        if (segments != NULL) inventory->segments = segments;
+        if (owners != NULL) inventory->owners = owners;
+        if (segments == NULL || owners == NULL) {
+            free(all);
+            return false;
+        }
+        for (size_t i = 0u; i < found; i++) {
+            if (!all[i].finalized || aged_out(camera, &all[i], inventory->now)) {
+                continue;
+            }
+            inventory->segments[inventory->count] = all[i];
+            inventory->owners[inventory->count++] = c;
+        }
+        free(all);
+    }
+    files = calloc(inventory->count ? inventory->count : 1u, sizeof(*files));
+    if (files == NULL) return false;
+    for (size_t i = 0u; i < inventory->count; i++) {
+        const krtsp_segment *segment = &inventory->segments[i];
+
+        (void)snprintf(files[i].path, sizeof(files[i].path), "%s/%s",
+                       inventory->directories[inventory->owners[i]], segment->name);
+        files[i].at = (int64_t)segment->start;
+        files[i].bytes = segment->bytes;
+        files[i].tag = i;
+    }
+    qsort(files, inventory->count, sizeof(*files), by_start);
+    *out = files;
+    *count = inventory->count;
+    return true;
+}
+
+static bool inventory_remove(void *context, const knvr_size_file *file)
+{
+    segment_inventory *inventory = context;
+
+    if (file->tag >= inventory->count) {
+        errno = EINVAL;
+        return false;
+    }
+    return krtsp_segments_remove(inventory->directories[inventory->owners[file->tag]],
+                                 &inventory->segments[file->tag]);
+}
+
+bool knvr_clip_segment_files(knvr_config *config, int64_t now, knvr_size_files *out)
+{
+    segment_inventory *inventory;
+
+    if (config == NULL || out == NULL) return false;
+    (void)memset(out, 0, sizeof(*out));
+    inventory = calloc(1u, sizeof(*inventory));
+    if (inventory == NULL) return false;
+    if (!knvr_config_retention_cameras(config, &inventory->cameras,
+                                       &inventory->camera_count)) {
+        free(inventory);
+        return false;
+    }
+    inventory->now = now;
+    out->list = inventory_list;
+    out->remove = inventory_remove;
+    out->context = inventory;
+    return true;
+}
+
+void knvr_clip_segment_files_free(knvr_size_files *files)
+{
+    segment_inventory *inventory = files != NULL ? files->context : NULL;
+
+    if (inventory != NULL) {
+        free(inventory->cameras);
+        free(inventory->directories);
+        free(inventory->segments);
+        free(inventory->owners);
+        free(inventory);
+        files->context = NULL;
+    }
 }
 
 bool knvr_clip_prune_segments(knvr_config *config, int64_t now, bool dry_run,
