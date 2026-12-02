@@ -217,3 +217,10 @@ while True:
             os.write(master,b"\x1b[<0;293;100M")
             frames(master,.8)
             assert starts.read_text().splitlines()==["replay"]
+    elif mode=="retired":
+        with sqlite3.connect(root/"nvr/state/events.db") as db:
+            db.executemany("insert into event(camera,started,ended) values('cam2',?,?)",
+                           [(noon+100+i,noon+101+i) for i in range(64)])
+        run("remove",cam)
+        run(*args,"--replay","--render",str(root/"archived.ppm"),"--seconds","5")
+        assert starts.read_text().splitlines()==["replay"]

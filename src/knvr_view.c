@@ -1359,7 +1359,20 @@ int knvr_view(
             state.count++;
         }
     }
-    if (state.count == 0u) {
+    if (options->replay && options->camera != NULL) {
+        knvr_query query;
+        knvr_event event;
+        size_t count = 0;
+        knvr_query_init(&query);
+        if (strlen(options->camera) < sizeof(query.camera)) {
+            snprintf(query.camera, sizeof(query.camera), "%s", options->camera);
+            query.limit = 1;
+            if (knvr_store_events(store, &query, &event, 1, &count) && count) {
+                replay_open(&state, &event);
+            }
+        }
+    }
+    if (state.count == 0u && !state.back.active) {
         (void)fprintf(stderr,
                       options->camera != NULL
                           ? "kilix-nvr: no such camera, or no stream for it\n"
@@ -1367,7 +1380,7 @@ int knvr_view(
                             "`kilix-nvr add <name>`\n");
         return 1;
     }
-    view_detect(&state);
+    if (state.count) view_detect(&state);
 
     if (!headless) {
         kittyts_session_init(&session);
@@ -1387,6 +1400,7 @@ int knvr_view(
                           errno == ENOTSUP
                               ? "this terminal does not support graphics"
                               : strerror(errno));
+            replay_stop(&state.back);
             for (size_t i = 0u; i < state.count; i++) {
                 feed_stop(&state.feeds[i]);
             }
@@ -1405,7 +1419,7 @@ int knvr_view(
             running = false;
         }
     }
-    if (options->replay) {
+    if (options->replay && options->camera == NULL) {
         refresh_events(&state);
         for (size_t i = 0u; i < state.event_count; i++) {
             /* The newest event on the camera that was asked for, rather
@@ -1600,6 +1614,13 @@ int knvr_view(
             if (key.key == 'q' || key.key == KITTYKB_KEY_ESCAPE) {
                 running = false;
                 break;
+            }
+            if (!state.count && key.key == 'l') {
+                running = false;
+                break;
+            }
+            if (!state.count && (key.key == KITTYKB_KEY_TAB || key.key == 'g' || key.key == 'd')) {
+                continue;
             }
             if (key.key == KITTYKB_KEY_TAB || key.key == KITTYKB_KEY_RIGHT) {
                 feed_detector(&state.feeds[state.focus], false);
