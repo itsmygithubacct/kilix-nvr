@@ -362,6 +362,7 @@ class Regression(unittest.TestCase):
         model = p.root / "models/m001"
         model.mkdir()
         (model / "train.json").write_text('{"dataset":"d001"}')
+        (p.root / "datasets/d001").mkdir(parents=True, exist_ok=True)
         folder = p.root / "jobs/test"
         folder.mkdir()
         job = training.Job(p, "test", "evaluate", folder, dict(settings, trainer="/bin/true"),
