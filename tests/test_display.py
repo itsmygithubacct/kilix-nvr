@@ -188,7 +188,7 @@ class DisplayTests(unittest.TestCase):
         src = Mock(api="")
         wall = display.Wall(src)
         wall.results.update({"Kilix cameras": ["front"],
-                             "Kilix events": [["front", stamp, "person"]],
+                             "Kilix events": [["front", stamp, "person", "alert"]],
                              "Kilix object labels": [],
                              "Kilix findings": [["front", stamp, "rat", "pestbook"]]})
         src.archive.side_effect = lambda *a, **k: []
@@ -218,7 +218,7 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(len(times), 2)                                     # one card in each pane
         custom = [(xy, t) for xy, t in panes if xy[1] >= wall.panel_boundary]
         clips = [(xy, t) for xy, t in panes if xy[1] < wall.panel_boundary]
-        under(when, "person", clips)
+        under(when, "Alert · person", clips)
         rat = under(when, "rat", custom)
         camera = next(xy for xy, t in custom if t == "front" and xy[1] > rat[1])
         self.assertEqual(camera[0], rat[0])

@@ -232,6 +232,50 @@ static bool test_a_dry_run_removes_nothing(void)
     return true;
 }
 
+static bool test_activity_retention(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_camera policy;
+    knvr_detection object = {.label = "dog", .active = true};
+    knvr_prune_result result = {0};
+    int64_t start = NOW - HOUR;
+    char names[6][32];
+
+    CHECK(knvr_config_open(&config, ":memory:"));
+    CHECK(knvr_store_open(&store, ":memory:"));
+    CHECK(camera(config, "front", KNVR_RECORD_MOTION, 0));
+    for (int i = 0; i < 6; i++) {
+        time_t at = (time_t)(start + i * 60);
+        CHECK(strftime(names[i], sizeof(names[i]), "%Y-%m-%d_%H.%M.%S.mkv", localtime(&at)));
+        CHECK(segment("front", names[i], at + 59));
+    }
+    CHECK(knvr_store_event_open(store, "front", KNVR_TRIGGER_SOUND, start + 65, &object.event));
+    CHECK(knvr_store_event_close(store, object.event, start + 116));
+    object.at = start + 66;
+    CHECK(knvr_store_add_detection(store, &object));
+    CHECK(knvr_store_motion_sample(store, "front", start + 215, 0.1f, 0, true));
+    CHECK(knvr_store_motion_sample(store, "front", start + 275, 0.1f, 0, false));
+    CHECK(knvr_store_motion_sample(store, "yard", start + 335, 0.1f, 0, true));
+    CHECK(knvr_clip_prune_segments_with_store(config, store, NOW, true, &result));
+    CHECK(result.media_removed == 2 && exists("front", names[4]));
+    CHECK(knvr_clip_prune_segments_with_store(config, store, NOW, false, NULL));
+    CHECK(exists("front", names[0]) && exists("front", names[1]) && exists("front", names[2]));
+    CHECK(exists("front", names[3]) && !exists("front", names[4]) && !exists("front", names[5]));
+
+    CHECK(knvr_config_get(config, "front", &policy));
+    CHECK(knvr_camera_set(&policy, "retain_mode=active_objects", NULL));
+    CHECK(knvr_config_put(config, &policy));
+    object.at = start + 155;
+    object.active = false;
+    CHECK(knvr_store_add_detection(store, &object));
+    CHECK(knvr_clip_prune_segments_with_store(config, store, NOW, false, NULL));
+    CHECK(exists("front", names[0]) && exists("front", names[1]) && !exists("front", names[2]));
+    knvr_config_close(config);
+    knvr_store_close(store);
+    return true;
+}
+
 static bool test_rejections(void)
 {
     CHECK(!knvr_clip_prune_segments(NULL, NOW, false, NULL));
@@ -277,6 +321,7 @@ int main(void)
          test_clips_with_video_days_keeps_the_full_video},
         {"what is left alone", test_what_is_left_alone},
         {"a dry run removes nothing", test_a_dry_run_removes_nothing},
+        {"activity and padding", test_activity_retention},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

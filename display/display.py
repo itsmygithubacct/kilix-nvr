@@ -668,6 +668,7 @@ class Wall:
         # picture and its moment; where it is shown, and the drag so far.
         self.drawing = None
         self.pending_verdicts = {}
+        self.alert_events = set()
         self.subjects = []
         self.findings = []
         self.policies = {}
@@ -746,6 +747,9 @@ class Wall:
         signature = (tuple(map(id, parts)), id(labels), tuple(self.names))
         if signature != self.event_signature:
             self.event_signature = signature
+            self.alert_events = {tuple(row[:2]) for rows in (parts[0], labels)
+                                 for row in rows if len(row) > 3 and row[3] == "alert"}
+            parts[0] = [row[:3] for row in parts[0]]
             self.local_events = {tuple(event) for event in parts[0]}
             names = set(self.names)
             self.events = sorted(
@@ -757,8 +761,8 @@ class Wall:
                 },
                 key=lambda r: (-r[1], r[0], r[2]),
             )
-            extra = {tuple(row) for row in labels
-                     if row[0] in names and row[2].lower() in ANIMATE_LABELS}
+            extra = {tuple(row[:3]) for row in labels if row[0] in names and
+                     (len(row) > 3 or row[2].lower() in ANIMATE_LABELS)}
             self.local_events.update(extra)
             self.subjects = sorted(extra.union(e for e in self.events if e[2].lower() in ANIMATE_LABELS),
                                    key=lambda e: (-e[1], e[0], e[2]))
@@ -1837,7 +1841,9 @@ class Wall:
             if image is not None:
                 picture(image, thumb, cam)
             tx = thumb[2] + pad
-            colour = accent if label == "person" else muted
+            if (cam, stamp) in self.alert_events:
+                label = "Alert · " + label
+            colour = accent if (cam, stamp) in self.alert_events or label == "person" else muted
             d.text((tx, y), cam, font=card_font, fill=ink)
             d.text((tx, y + caption), dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"),
                    font=card_font, fill=colour)
@@ -1880,7 +1886,9 @@ class Wall:
             else:
                 d.text((tx, y), cam, font=card_font, fill=ink)
             stamp_text = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
-            colour = accent if label == "person" else muted
+            if (cam, stamp) in self.alert_events:
+                label = "Alert · " + label
+            colour = accent if (cam, stamp) in self.alert_events or label == "person" else muted
             d.text((tx, y + caption), stamp_text, font=card_font, fill=colour)
             d.text((tx, y + 2 * caption), label, font=card_font, fill=colour)
             self.targets.append(

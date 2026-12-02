@@ -147,6 +147,7 @@ typedef struct camera_run {
     uint64_t outside;      /* motion outside every required zone */
     int64_t second;
     float motion_peak;
+    bool has_regions;
     float sound_peak;
     bool still_saved;
     bool rendered;
@@ -332,7 +333,7 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
     /* A camera told not to watch is decoded and recorded and not
      * differenced, which is what makes `motion=off` cost something less
      * than motion=on rather than exactly the same. */
-    run->options.motion = policy->motion;
+    run->options.motion = policy->motion || policy->record == KNVR_RECORD_MOTION;
     /* ffmpeg's stderr goes to a file, never the terminal: one warning in
      * the alternate screen corrupts a display, and a flaky camera
      * produces plenty. */
@@ -344,7 +345,7 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
      * after the fact, so the ten seconds before an event exist only if
      * something was already recording.  What differs is retention - the
      * segments go early and the clips keep the camera's days. */
-    if (policy->record == KNVR_RECORD_CONTINUOUS ||
+    if (policy->record == KNVR_RECORD_CONTINUOUS || policy->record == KNVR_RECORD_MOTION ||
         policy->record == KNVR_RECORD_CLIPS) {
         char segments[KNVR_PATH_MAX];
 
@@ -469,22 +470,18 @@ static bool write_ppm(const char *path, const uint8_t *bgra, int width,
 }
 
 static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
-                        float motion, float audio)
+                        float motion, bool has_regions)
 {
-    if (motion > run->motion_peak) { run->motion_peak = motion; }
-    if (audio > run->sound_peak) { run->sound_peak = audio; }
-    if (run->second == 0) {
-        run->second = now;
-        return;
+    if (run->second && now != run->second) {
+        (void)knvr_store_motion_sample(store, run->name, run->second, run->motion_peak,
+                                       run->sound_peak, run->has_regions);
+        run->motion_peak = 0.0f;
+        run->sound_peak = 0.0f;
+        run->has_regions = false;
     }
-    if (now == run->second) {
-        return;
-    }
-    (void)knvr_store_pulse(store, run->name, run->second, run->motion_peak,
-                           run->sound_peak);
-    run->motion_peak = 0.0f;
-    run->sound_peak = 0.0f;
     run->second = now;
+    if (motion > run->motion_peak) { run->motion_peak = motion; }
+    run->has_regions |= has_regions;
 }
 
 static void save_still(knvr_store *store, camera_run *run,
@@ -676,6 +673,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
                              int64_t at, bool verbose)
 {
     char zone_of[KNVR_TRACK_MAX][KNVR_STORE_LABEL_MAX];
+    bool active[KNVR_TRACK_MAX];
     int64_t zone_track[KNVR_TRACK_MAX];
     size_t zone_count = 0u;
 
@@ -748,6 +746,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
             (void)knvr_zones_track(run->zones, object->id, &object->box,
                                    monotonic_ms(), &hit);
         }
+        active[zone_count] = object->confirmed && !object->stationary;
         zone_track[zone_count] = object->id;
         zone_of[zone_count][0] = '\0';
         if (hit.settled) {
@@ -801,6 +800,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
         record.track = knvr_tracker_assigned(run->tracker, d);
         for (size_t z = 0u; z < zone_count; z++) {
             if (zone_track[z] == record.track) {
+                record.active = active[z];
                 (void)snprintf(record.zone, sizeof(record.zone), "%.*s",
                                KNVR_STORE_LABEL_MAX - 1, zone_of[z]);
                 break;
@@ -883,7 +883,7 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
         /* A sound with nothing moving still deserves an event: a noise in
          * the dark is exactly what a motion gate cannot see. */
         if (run->event_id == 0 &&
-            knvr_store_event_open(store, run->name, KNVR_TRIGGER_SOUND, at,
+            knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_SOUND, at,
                                   &run->event_id)) {
             run->last_motion = (time_t)at;
             run->still_saved = false;
@@ -994,11 +994,11 @@ static void camera_step(camera_run *run, kod_detector *detector,
                          &count)) {
         /* No new frame.  The second still has to turn over, or a quiet
          * camera's pulse stops rather than reading zero. */
-        write_pulse(run, store, now, 0.0f, 0.0f);
+        write_pulse(run, store, now, 0.0f, false);
         return;
     }
     knvr_watch_get_stats(run->watch, &stats);
-    write_pulse(run, store, now, stats.motion_fraction, 0.0f);
+    write_pulse(run, store, now, stats.motion_fraction, count > 0u);
 
     if (run->ring != NULL) {
         /* Published before anything is drawn on it: a viewer wants the
@@ -1083,7 +1083,7 @@ static void camera_step(camera_run *run, kod_detector *detector,
     }
     if (count > 0u) {
         if (run->event_id == 0) {
-            if (knvr_store_event_open(store, run->name, KNVR_TRIGGER_MOTION,
+            if (knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_MOTION,
                                       now, &run->event_id)) {
                 run->still_saved = false;
                 run->snapshot_score = 0.0;
@@ -1188,7 +1188,7 @@ static void finding_event(void *context, knvr_finding *finding)
             continue;
         }
         if (run->event_id == 0) {
-            if (!knvr_store_event_open(where->store, run->name,
+            if (!knvr_store_event_open_policy(where->store, &run->policy,
                                        KNVR_TRIGGER_DETECTOR, finding->at,
                                        &run->event_id)) {
                 return;
@@ -1510,6 +1510,10 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     for (size_t i = 0u; i < count; i++) {
         knvr_watch_stats stats;
 
+        if (runs[i].second) {
+            knvr_store_motion_sample(store, runs[i].name, runs[i].second, runs[i].motion_peak,
+                                     runs[i].sound_peak, runs[i].has_regions);
+        }
         if (runs[i].event_id != 0) {
             (void)knvr_store_event_close(store, runs[i].event_id,
                                          (int64_t)time(NULL));

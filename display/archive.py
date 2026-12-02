@@ -523,6 +523,27 @@ def read_archive(action, camera="", stamp=""):
                 except sqlite3.OperationalError:
                     row = None
                 return row[0] if row else 0
+            if action in ("subjects", "events") and con.execute(
+                    "SELECT 1 FROM pragma_table_info('event') WHERE name='severity'"
+            ).fetchone():
+                if action == "events":
+                    return con.execute("""
+                        SELECT camera,started,COALESCE(NULLIF(best_label,''),'motion'),severity
+                        FROM event e WHERE review_visible AND EXISTS (
+                            SELECT 1 FROM media WHERE event=e.id AND kind='clip')
+                    """).fetchall()
+                # Include review subjects from segment recordings as well as clips.
+                return con.execute("""
+                    SELECT DISTINCT e.camera,e.started,d.label,e.severity
+                    FROM detection d JOIN event e ON e.id=d.event
+                    WHERE e.review_visible AND (e.detection_labels='' OR
+                        instr(','||e.detection_labels||',', ','||d.label||',')>0 OR
+                        (e.severity='alert' AND instr(','||e.alert_labels||',', ','||d.label||',')>0))
+                    UNION SELECT e.camera,e.started,f.label,e.severity FROM finding f
+                    JOIN event e ON e.id=f.event WHERE f.event<>0 AND e.review_visible AND
+                        (e.detection_labels='' OR instr(','||e.detection_labels||',', ','||f.label||',')>0
+                         OR (e.severity='alert' AND instr(','||e.alert_labels||',', ','||f.label||',')>0))
+                """).fetchall()
             if action == "subjects":
                 return con.execute("""
                     SELECT DISTINCT e.camera,e.started,d.label

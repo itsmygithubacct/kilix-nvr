@@ -117,3 +117,34 @@ camera with video recording and motion detection can use FFmpeg directly.
 
 Run `make test-relay` with those dependencies installed to exercise the
 relay using local synthetic camera feeds.
+
+## Recording retention
+
+To keep a week of activity on the front camera, run:
+
+```sh
+kilix-nvr set front record=motion retain_days=7
+kilix-nvr cameras
+kilix-nvr prune --dry-run
+```
+
+Reload the recorder after changing its policy. In motion recording mode it
+writes continuous segments and runs motion detection. The hourly prune keeps
+whole segments overlapping a detected motion region or an event, including
+ten seconds on either side. A sound or custom detector event can therefore
+preserve video even when the scene is still. Segments written in the last two
+minutes stay in the cache so rotation and detection can finish.
+
+| `retain_mode` | Segments kept inside the retention window |
+| --- | --- |
+| `all` (default) | All segments for continuous recording. With `record=motion`, the motion rule applies. |
+| `motion` | Detected movement or an open or closed event, with padding. |
+| `active_objects` | A confirmed, nonstationary tracked object observed during the segment or its padding. Enable object detection for this mode. |
+
+`kilix-nvr cameras` shows the effective mode. Motion and continuous cameras
+use their existing `retain_days` (14 on a new camera). Zero disables age
+expiry and still applies the selected activity filter. With `record=clips`,
+the two-hour cutting buffer is preserved and the filter applies to full
+video kept longer with `video_days`. Events and snapshots keep their own age
+rules. For footage recorded before activity flags existed, prune uses the
+recorded motion level and treats tracked observations as potentially active.

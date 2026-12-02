@@ -45,6 +45,8 @@ test_a_new_camera_records_continuously(void)
     /* Continuous recording by default, kept for two weeks. */
     CHECK(camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
     CHECK(camera.retain_days == 14);
+    CHECK(strcmp(camera.retain_mode, "all") == 0);
+    CHECK(strcmp(camera.alert_labels, "person,car") == 0);
     CHECK(camera.snapshot_days == KNVR_DEFAULT_SNAPSHOT_DAYS);
     CHECK(camera.min_score > 0.49 && camera.min_score < 0.51);
     CHECK(camera.threshold > 0.69 && camera.threshold < 0.71);
@@ -62,12 +64,24 @@ test_a_new_camera_records_continuously(void)
         CHECK(camera.video_days == 0);
         CHECK(knvr_camera_set(&camera, "video_days=4", &reason));
         CHECK(camera.video_days == 4);
+        CHECK(knvr_camera_set(&camera, "record=motion", &reason));
+        CHECK(strcmp(knvr_camera_retain_mode(&camera), "motion") == 0);
+        CHECK(!knvr_camera_set(&camera, "retain_mode=objects", &reason));
+        CHECK(knvr_camera_set(&camera, "retain_mode=active_objects", &reason));
+        CHECK(knvr_camera_set(&camera, "alert_labels=dog", &reason));
+        CHECK(knvr_camera_set(&camera, "alert_zones=gate", &reason));
+        CHECK(knvr_camera_set(&camera, "detection_labels=car", &reason));
         CHECK(!knvr_camera_set(&camera, "video_days=-1", &reason));
         CHECK(knvr_config_put(config, &camera));
         {
             knvr_camera back;
             CHECK(knvr_config_get(config, "hallway", &back));
             CHECK(back.video_days == 4);
+            CHECK(back.record == KNVR_RECORD_MOTION);
+            CHECK(strcmp(back.retain_mode, "active_objects") == 0);
+            CHECK(strcmp(back.alert_labels, "dog") == 0);
+            CHECK(strcmp(back.alert_zones, "gate") == 0);
+            CHECK(strcmp(back.detection_labels, "car") == 0);
         }
         CHECK(!knvr_camera_set(&camera, "min_score=1.5", &reason));
         CHECK(knvr_camera_set(&camera, "threshold=0.8", &reason));

@@ -39,7 +39,8 @@ typedef enum knvr_record_mode {
     KNVR_RECORD_OFF = 0,
     KNVR_RECORD_STILLS,      /* a frame per event */
     KNVR_RECORD_CLIPS,       /* re-encoded event clips; the later phase */
-    KNVR_RECORD_CONTINUOUS   /* segments, always, with pre-roll for free */
+    KNVR_RECORD_CONTINUOUS,  /* segments, always, with pre-roll for free */
+    KNVR_RECORD_MOTION
 } knvr_record_mode;
 
 /*
@@ -67,6 +68,10 @@ typedef struct knvr_camera {
      * KNVR_DEFAULT_RETAIN_DAYS; 0 means the global size cap is the only
      * limit, which an operator has to ask for. */
     int retain_days;
+    char retain_mode[16];
+    char alert_labels[192];
+    char alert_zones[192];
+    char detection_labels[192];
 
     /* Mask painted with kilix-mask, or empty for none.  Relative to the
      * config directory, so a data directory stays movable. */
@@ -173,6 +178,7 @@ bool knvr_camera_set(
 
 /* The spellings `set` accepts and `cameras` prints, so the two cannot
  * drift apart. */
+const char *knvr_camera_retain_mode(const knvr_camera *camera);
 const char *knvr_record_mode_name(knvr_record_mode mode);
 const char *knvr_detect_policy_name(knvr_detect_policy policy);
 

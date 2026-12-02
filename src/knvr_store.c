@@ -8,6 +8,7 @@
  */
 
 #include "knvr_store.h"
+#include "knvr_config.h"
 #include "knvr_paths.h"
 #include "knvr_sqlite.h"
 
@@ -179,6 +180,43 @@ static const char SCHEMA[] =
  * every addition has to be applied to what is there rather than assumed
  * from the CREATE above.
  */
+/* Snapshot the review lists on each event. Reanalysis, live detections and
+ * findings then classify against the same rules, in the inserting transaction. */
+#define REVIEW_TRIGGER(table, zone_test) \
+    "CREATE TRIGGER IF NOT EXISTS review_" table " AFTER INSERT ON " table \
+    " WHEN NEW.event <> 0 BEGIN " \
+    "UPDATE event SET severity='alert' WHERE id=NEW.event AND " \
+    "instr(','||alert_labels||',', ','||NEW.label||',')>0 AND " zone_test ";" \
+    "UPDATE event SET review_visible=1 WHERE id=NEW.event AND review_visible=0 AND " \
+    "(severity='alert' OR instr(','||detection_labels||',', ','||NEW.label||',')>0); END;"
+
+static bool migrate_review(sqlite3 *db)
+{
+    return knvr_sqlite_add_column(db, "event", "severity", "TEXT") &&
+           knvr_sqlite_add_column(db, "event", "review_visible", "INTEGER NOT NULL DEFAULT 1") &&
+           knvr_sqlite_add_column(db, "event", "alert_labels", "TEXT NOT NULL DEFAULT 'person,car'") &&
+           knvr_sqlite_add_column(db, "event", "alert_zones", "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "event", "detection_labels", "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "detection", "active", "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "pulse", "has_regions", "INTEGER") &&
+           sqlite3_exec(db,
+               "CREATE INDEX IF NOT EXISTS event_by_camera_time ON event(camera,started);"
+               "CREATE INDEX IF NOT EXISTS event_unclassified ON event(id) WHERE severity IS NULL;"
+               "CREATE INDEX IF NOT EXISTS finding_by_event ON finding(event) WHERE event<>0;"
+               "CREATE INDEX IF NOT EXISTS detection_active ON detection(at,event) WHERE active=1;"
+               "UPDATE detection SET active=1 WHERE track>0 AND event IN "
+               "(SELECT id FROM event WHERE severity IS NULL);"
+               "UPDATE event SET severity=CASE WHEN best_label IN ('person','car') OR "
+               "EXISTS(SELECT 1 FROM detection d WHERE d.event=event.id AND label IN ('person','car')) OR "
+               "EXISTS(SELECT 1 FROM finding f WHERE f.event=event.id AND f.event<>0 "
+               "AND label IN ('person','car')) THEN 'alert' ELSE 'detection' END "
+               "WHERE severity IS NULL;"
+               REVIEW_TRIGGER("detection", "(alert_zones='' OR (NEW.zone<>'' AND "
+                              "instr(','||alert_zones||',', ','||NEW.zone||',')>0))")
+               REVIEW_TRIGGER("finding", "alert_zones=''"),
+               NULL, NULL, NULL) == SQLITE_OK;
+}
+
 static bool migrate(sqlite3 *db)
 {
     return knvr_sqlite_add_column(db, "detection", "track",
@@ -190,7 +228,7 @@ static bool migrate(sqlite3 *db)
            knvr_sqlite_add_column(db, "finding", "frame_w",
                                   "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "finding", "frame_h",
-                                  "INTEGER NOT NULL DEFAULT 0");
+                                  "INTEGER NOT NULL DEFAULT 0") && migrate_review(db);
 }
 
 bool knvr_store_open(knvr_store **out, const char *path)
@@ -233,7 +271,9 @@ bool knvr_store_open(knvr_store **out, const char *path)
         free(store);
         return false;
     }
-    if (!migrate(store->db)) {
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK ||
+        !migrate(store->db) ||
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         (void)snprintf(store->error, sizeof(store->error),
                        "cannot bring the event store up to date");
         sqlite3_close(store->db);
@@ -276,9 +316,9 @@ static bool find_open(knvr_store *store, const char *camera, int64_t *id)
     return found;
 }
 
-bool knvr_store_event_open(
+static bool open_event(
     knvr_store *store, const char *camera, knvr_trigger trigger,
-    int64_t at, int64_t *event_id)
+    int64_t at, int64_t *event_id, const knvr_camera *policy)
 {
     sqlite3_stmt *statement = NULL;
     int64_t existing = 0;
@@ -296,14 +336,18 @@ bool knvr_store_event_open(
     }
     if (sqlite3_prepare_v2(
             store->db,
-            "INSERT INTO event (camera, started, trigger, motion_frames) "
-            "VALUES (?1, ?2, ?3, 1);",
+            "INSERT INTO event (camera, started, trigger, motion_frames, severity, "
+            "alert_labels, alert_zones, detection_labels, review_visible) "
+            "VALUES (?1, ?2, ?3, 1, 'detection', ?4, ?5, ?6, ?6='');",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot open an event");
     }
     (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_int64(statement, 2, at);
     (void)sqlite3_bind_int(statement, 3, (int)trigger);
+    sqlite3_bind_text(statement, 4, policy ? policy->alert_labels : "person,car", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 5, policy ? policy->alert_zones : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 6, policy ? policy->detection_labels : "", -1, SQLITE_TRANSIENT);
     if (sqlite3_step(statement) != SQLITE_DONE) {
         sqlite3_finalize(statement);
         return fail_sqlite(store, "cannot open an event");
@@ -313,6 +357,18 @@ bool knvr_store_event_open(
         *event_id = sqlite3_last_insert_rowid(store->db);
     }
     return true;
+}
+
+bool knvr_store_event_open(knvr_store *store, const char *camera, knvr_trigger trigger,
+                           int64_t at, int64_t *event_id)
+{
+    return open_event(store, camera, trigger, at, event_id, NULL);
+}
+
+bool knvr_store_event_open_policy(knvr_store *store, const knvr_camera *policy,
+                                  knvr_trigger trigger, int64_t at, int64_t *event_id)
+{
+    return policy && open_event(store, policy->name, trigger, at, event_id, policy);
 }
 
 bool knvr_store_event_touch(knvr_store *store, int64_t event_id)
@@ -394,8 +450,8 @@ bool knvr_store_add_detection(
     if (sqlite3_prepare_v2(
             store->db,
             "INSERT INTO detection "
-            "(event, at, label, score, x, y, w, h, track, zone) "
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
+            "(event, at, label, score, x, y, w, h, track, zone, active) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot record a detection");
     }
@@ -409,6 +465,7 @@ bool knvr_store_add_detection(
     (void)sqlite3_bind_int(statement, 7, detection->w);
     (void)sqlite3_bind_int(statement, 8, detection->h);
     (void)sqlite3_bind_int64(statement, 9, detection->track);
+    sqlite3_bind_int(statement, 11, detection->active);
     (void)sqlite3_bind_text(statement, 10, detection->zone, -1,
                             SQLITE_TRANSIENT);
     ok = sqlite3_step(statement) == SQLITE_DONE;
@@ -627,9 +684,8 @@ bool knvr_store_objects(
 
 /* -------------------------------- the pulse ------------------------------ */
 
-bool knvr_store_pulse(
-    knvr_store *store, const char *camera, int64_t at, float motion,
-    float audio)
+bool knvr_store_motion_sample(knvr_store *store, const char *camera, int64_t at,
+                              float motion, float audio, bool has_regions)
 {
     sqlite3_stmt *statement = NULL;
     bool ok;
@@ -641,10 +697,11 @@ bool knvr_store_pulse(
      * can offer every frame without knowing which second it is in. */
     if (sqlite3_prepare_v2(
             store->db,
-            "INSERT INTO pulse (camera, at, motion, audio) "
-            "VALUES (?1, ?2, ?3, ?4) "
+            "INSERT INTO pulse (camera, at, motion, audio, has_regions) "
+            "VALUES (?1, ?2, ?3, ?4, ?5) "
             "ON CONFLICT(camera, at) DO UPDATE SET "
             "motion = MAX(pulse.motion, excluded.motion), "
+            "has_regions = MAX(COALESCE(pulse.has_regions,pulse.motion>0), excluded.has_regions), "
             "audio = MAX(pulse.audio, excluded.audio);",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot record the pulse");
@@ -652,10 +709,16 @@ bool knvr_store_pulse(
     (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_int64(statement, 2, at);
     (void)sqlite3_bind_double(statement, 3, (double)motion);
+    sqlite3_bind_int(statement, 5, has_regions);
     (void)sqlite3_bind_double(statement, 4, (double)audio);
     ok = sqlite3_step(statement) == SQLITE_DONE;
     sqlite3_finalize(statement);
     return ok;
+}
+
+bool knvr_store_pulse(knvr_store *store, const char *camera, int64_t at, float motion, float audio)
+{
+    return knvr_store_motion_sample(store, camera, at, motion, audio, motion > 0.0f);
 }
 
 bool knvr_store_pulse_series(
@@ -729,6 +792,7 @@ static void read_event(sqlite3_stmt *statement, knvr_event *out)
     out->ended = sqlite3_column_int64(statement, 3);
     out->trigger = (knvr_trigger)sqlite3_column_int(statement, 4);
     out->motion_frames = sqlite3_column_int64(statement, 5);
+    (void)snprintf(out->severity, sizeof(out->severity), "%s", sqlite3_column_text(statement, 8));
     out->best_score = sqlite3_column_double(statement, 6);
     (void)snprintf(out->best_label, sizeof(out->best_label), "%s",
                    label != NULL ? (const char *)label : "");
@@ -756,7 +820,8 @@ bool knvr_store_events(
     if (sqlite3_prepare_v2(
             store->db,
             "SELECT id, camera, started, ended, trigger, motion_frames, "
-            "best_score, best_label FROM event WHERE "
+            "best_score, best_label, severity FROM event WHERE "
+            "(?7='' OR severity=?7) AND (?8=0 OR review_visible) AND "
             "(?1 = 0 OR started >= ?1) AND (?2 = 0 OR started <= ?2) AND "
             "(?3 = '' OR camera = ?3) AND best_score >= ?4 AND "
             /* An object's zone column is a list, so membership is a
@@ -776,6 +841,8 @@ bool knvr_store_events(
     (void)sqlite3_bind_int(statement, 5,
                            query->limit > 0 ? query->limit : DEFAULT_LIMIT);
     (void)sqlite3_bind_text(statement, 6, query->zone, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 7, query->severity, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement, 8, query->review_only);
     while (sqlite3_step(statement) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_event(statement, &out[total]);
@@ -809,7 +876,7 @@ bool knvr_store_recent_detections(
     if (sqlite3_prepare_v2(
             store->db,
             "SELECT d.event, d.at, d.label, d.score, d.x, d.y, d.w, d.h, "
-            "d.track, d.zone FROM detection d JOIN event e ON d.event = e.id "
+            "d.track, d.zone, d.active FROM detection d JOIN event e ON d.event = e.id "
             "WHERE e.camera = ?1 AND d.at >= ?2 AND d.w > 0 "
             "ORDER BY d.at DESC LIMIT ?3;",
             -1, &statement, NULL) != SQLITE_OK) {
@@ -833,6 +900,7 @@ bool knvr_store_recent_detections(
         out[total].w = sqlite3_column_int(statement, 6);
         out[total].h = sqlite3_column_int(statement, 7);
         out[total].track = sqlite3_column_int64(statement, 8);
+        out[total].active = sqlite3_column_int(statement, 10) != 0;
         (void)snprintf(out[total].zone, sizeof(out[total].zone), "%s",
                        zone != NULL ? (const char *)zone : "");
         total++;
@@ -860,7 +928,7 @@ bool knvr_store_detections(
     }
     if (sqlite3_prepare_v2(
             store->db,
-            "SELECT event, at, label, score, x, y, w, h, track, zone "
+            "SELECT event, at, label, score, x, y, w, h, track, zone, active "
             "FROM detection WHERE event = ?1 ORDER BY at;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot query detections");
@@ -882,6 +950,7 @@ bool knvr_store_detections(
             out[total].w = sqlite3_column_int(statement, 6);
             out[total].h = sqlite3_column_int(statement, 7);
             out[total].track = sqlite3_column_int64(statement, 8);
+            out[total].active = sqlite3_column_int(statement, 10) != 0;
             (void)snprintf(out[total].zone, sizeof(out[total].zone), "%s",
                            zone != NULL ? (const char *)zone : "");
         }
@@ -988,6 +1057,29 @@ static bool remove_event(
     return true;
 }
 
+bool knvr_store_segment_activity(knvr_store *store, const char *camera, int64_t from,
+                                 int64_t to, bool active_objects, bool *keep)
+{
+    sqlite3_stmt *statement = NULL;
+    const char *sql = active_objects ?
+        "SELECT EXISTS(SELECT 1 FROM detection d JOIN event e ON e.id=d.event "
+        "WHERE d.active=1 AND d.at BETWEEN ?2 AND ?3 AND e.camera=?1)" :
+        "SELECT EXISTS(SELECT 1 FROM pulse WHERE camera=?1 AND at BETWEEN ?2 AND ?3 "
+        "AND COALESCE(has_regions,motion>0)) OR EXISTS(SELECT 1 FROM event WHERE camera=?1 AND started<=?3 "
+        "AND (ended=0 OR ended>=?2))";
+    if (!store || !camera || !keep ||
+        sqlite3_prepare_v2(store->db, sql, -1, &statement, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(statement, 2, from);
+    sqlite3_bind_int64(statement, 3, to);
+    bool ok = sqlite3_step(statement) == SQLITE_ROW;
+    if (ok) { *keep = sqlite3_column_int(statement, 0) != 0; }
+    sqlite3_finalize(statement);
+    return ok;
+}
+
 bool knvr_store_prune_age(
     knvr_store *store, const knvr_retention *rule, int64_t now,
     bool dry_run, knvr_prune_result *result)
@@ -1012,7 +1104,7 @@ bool knvr_store_prune_age(
      * is walking is the kind of thing that works until it does not. */
     if (sqlite3_prepare_v2(
             store->db,
-            "SELECT id FROM event WHERE started < ?1 AND "
+            "SELECT id FROM event WHERE ended > 0 AND ended < ?1 AND "
             "(?2 = '' OR camera = ?2) ORDER BY started LIMIT ?3;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot select expired events");
