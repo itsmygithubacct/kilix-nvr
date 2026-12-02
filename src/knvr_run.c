@@ -18,6 +18,7 @@
 #include "knvr_clip.h"
 #include "knvr_custom.h"
 #include "knvr_detect.h"
+#include "knvr_listen.h"
 #include "knvr_paths.h"
 #include "knvr_store.h"
 #include "knvr_track.h"
@@ -195,6 +196,7 @@ typedef struct camera_run {
     char log_path[KNVR_PATH_MAX];
     char sound_log[KNVR_PATH_MAX];
     char classify_log[KNVR_PATH_MAX];
+    krtsp_tls_relay *sound_relay;
 } camera_run;
 
 void knvr_run_options_init(knvr_run_options *options)
@@ -290,7 +292,53 @@ static bool start_listener(camera_run *run)
     if (!resolve_url(run->name, false, sound_url, sizeof(sound_url))) {
         return false;
     }
-    return ksd_open(&run->sound, sound_url, &sound_options);
+    {
+        char error[320];
+
+        if (knvr_listener_open(&run->sound, &run->sound_relay, sound_url,
+                               &sound_options, error, sizeof(error))) {
+            return true;
+        }
+        if (error[0] != '\0' && run->sound_restarts == 0u) {
+            (void)fprintf(stderr, "kilix-nvr: %s: sound: %s\n", run->name,
+                          error);
+        }
+        return false;
+    }
+}
+
+bool knvr_listener_open(ksd_listener **listener, krtsp_tls_relay **relay,
+                        const char *url, const ksd_options *options,
+                        char *error, size_t capacity)
+{
+    krtsp_tls_policy tls;
+    char relayed[KRTSP_URL_MAX + 64];
+
+    *relay = NULL;
+    if (capacity > 0u) {
+        error[0] = '\0';
+    }
+    krtsp_tls_policy_for_url(url, &tls);
+    if (krtsp_tls_needs_relay(url, &tls)) {
+        if (!krtsp_tls_relay_start(relay, url, &tls, relayed,
+                                   sizeof(relayed), error, capacity)) {
+            return false;
+        }
+        url = relayed;
+    }
+    if (!ksd_open(listener, url, options)) {
+        krtsp_tls_relay_stop(*relay);
+        *relay = NULL;
+        return false;
+    }
+    return true;
+}
+
+void knvr_listener_close(ksd_listener *listener, krtsp_tls_relay *relay)
+{
+    /* The provider's FFmpeg first, then the relay it was reading. */
+    ksd_close(listener);
+    krtsp_tls_relay_stop(relay);
 }
 
 /*
@@ -353,7 +401,7 @@ static void camera_stop(camera_run *run)
 {
     knvr_watch_stop(run->watch);
     free(run->offered);
-    ksd_close(run->sound);
+    knvr_listener_close(run->sound, run->sound_relay);
     knvr_tracker_free(run->tracker);
     knvr_zones_free(run->zones);
     /* The producer owns the object, so it unlinks it: a ring left behind
@@ -1059,8 +1107,9 @@ static float listen(camera_run *run, knvr_store *store, bool verbose)
                 (void)fprintf(stderr, "kilix-nvr: %s: %s; retrying\n",
                               run->name, ksd_error(run->sound));
             }
-            ksd_close(run->sound);
+            knvr_listener_close(run->sound, run->sound_relay);
             run->sound = NULL;
+            run->sound_relay = NULL;
             run->sound_backoff = run->sound_backoff > 0
                                      ? run->sound_backoff * 2
                                      : SOUND_RETRY_MIN;

@@ -19,6 +19,7 @@
 #include "knvr_run.h"
 #include "knvr_clip.h"
 
+#include "knvr_listen.h"
 #include "knvr_paths.h"
 #include "knvr_strip.h"
 #include "knvr_track.h"
@@ -101,6 +102,7 @@ typedef struct feed {
     bool online;
     const char *sound_label;
     bool sound_failed;
+    krtsp_tls_relay *sound_relay;
     bool detector_failed;
 } feed;
 
@@ -239,7 +241,9 @@ static bool resolve_url(const char *name, char *out, size_t size)
 
 static void feed_stop(feed *at)
 {
-    ksd_close(at->sound);
+    knvr_listener_close(at->sound, at->sound_relay);
+    at->sound = NULL;
+    at->sound_relay = NULL;
     kod_close(at->detector);
     kmd_detector_free(at->motion);
     /* Never unlinked: the recorder owns the object, and a viewer that
@@ -337,7 +341,15 @@ static bool feed_start(feed *at, const char *name, bool listen)
                                   "classify.log")) {
             sound_options.classifier_log_path = classifier_log;
         }
-        at->sound_failed = !ksd_open(&at->sound, url, &sound_options);
+        {
+            /* Muzzled like the rest: the refusal shows as a failed
+             * listener, and the provider's own log says the rest. */
+            char error[320];
+
+            at->sound_failed = !knvr_listener_open(
+                &at->sound, &at->sound_relay, url, &sound_options, error,
+                sizeof(error));
+        }
     }
     return true;
 }
@@ -457,8 +469,9 @@ static bool feed_step(feed *at, knvr_store *store)
             at->sound_label = NULL;
             at->sound_failed = strcmp(ksd_error(at->sound), "the audio ended") != 0;
             (void)memset(at->scores, 0, sizeof(at->scores));
-            ksd_close(at->sound);
+            knvr_listener_close(at->sound, at->sound_relay);
             at->sound = NULL;
+            at->sound_relay = NULL;
         }
     }
     /*

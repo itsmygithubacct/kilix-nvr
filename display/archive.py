@@ -3,13 +3,20 @@
 import configparser
 import datetime
 from functools import lru_cache
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
+import select
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -365,7 +372,7 @@ def camera_lines(stream):
             yield "\n" if group else line
 
 
-def cameras():
+def camera_sections():
     root = Path(
         os.environ.get("KILIX_RTSP_HOME", "~/.local/gpu_terminal/kilix-rtsp")
     ).expanduser()
@@ -386,10 +393,240 @@ def cameras():
             where = f" at line {line}" if line else ""
             raise ValueError("Invalid camera definitions" + where) from None
     return {
-        m[1]: config[s].get("sub") or config[s].get("main")
+        m[1]: config[s]
         for s in config.sections()
         if (m := re.fullmatch(r'\s*camera\s+"([^"]+)"\s*', s))
     }
+
+
+def cameras():
+    return {
+        name: section.get("sub") or section.get("main")
+        for name, section in camera_sections().items()
+    }
+
+
+# Camera TLS, as kilix-rtsp checks it (its README, "Secure streams").
+# FFmpeg's RTSPS ignores tls_verify, so a checked rtsps:// stream reaches
+# FFmpeg only as plain RTSP through a loopback relay to a connection this
+# code opened and checked.  The settings are tls = verify (default, with an
+# optional tls_ca bundle), tls_pin = sha256:... (implies pin) and
+# tls = insecure.
+
+
+def camera_tls(section):
+    """(mode, ca_file, pin) for a camera section; ValueError if malformed."""
+    mode = section.get("tls")
+    ca = section.get("tls_ca")
+    pin_text = section.get("tls_pin")
+    if mode not in (None, "verify", "pin", "insecure"):
+        raise ValueError("tls must be verify, pin or insecure")
+    pin = None
+    if pin_text is not None:
+        digits = pin_text[7:] if pin_text.lower().startswith("sha256:") else pin_text
+        digits = digits.replace(":", "")
+        if not re.fullmatch(r"[0-9A-Fa-f]{64}", digits):
+            raise ValueError("tls_pin must be a SHA-256 fingerprint")
+        pin = bytes.fromhex(digits)
+        if mode not in (None, "pin"):
+            raise ValueError("tls_pin needs tls = pin")
+        mode = "pin"
+    mode = mode or "verify"
+    if mode == "pin" and pin is None:
+        raise ValueError("tls = pin needs tls_pin")
+    if ca is not None and (mode != "verify" or not ca.startswith("/")):
+        raise ValueError("tls_ca must be an absolute path, with tls = verify")
+    return mode, ca, pin
+
+
+def needs_relay(url, tls):
+    return url.lower().startswith("rtsps://") and tls[0] != "insecure"
+
+
+class TlsRefused(ConnectionError):
+    """The camera's certificate failed the configured check."""
+
+
+class TlsRelay:
+    """A loopback relay to one checked rtsps:// endpoint.
+
+    The first connection is opened and checked here, so a refusal raises
+    TlsRefused before FFmpeg exists.  Each connection FFmpeg makes is
+    joined to its own checked TLS connection; one that fails is closed
+    before a byte reaches the camera.
+    """
+
+    def __init__(self, url, tls, timeout=10):
+        self.mode, ca, self.pin = tls
+        parts = urlsplit(url)
+        self.host = parts.hostname
+        self.port = parts.port or 322
+        if not self.host:
+            raise TlsRefused("cannot read the host of the rtsps:// URL")
+        try:
+            ipaddress.ip_address(self.host)
+            self.literal = True
+        except ValueError:
+            self.literal = False
+        self.timeout = timeout
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if self.mode == "verify":
+            if ca:
+                context.load_verify_locations(cafile=ca)
+            else:
+                context.load_default_certs()
+        else:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        self.context = context
+        self.spare = self.open_checked()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.wake_read, self.wake_write = os.pipe()
+        authority_end = len(parts.scheme) + 3 + len(parts.netloc)
+        userinfo = parts.netloc.rpartition("@")[0]
+        self.local_url = ("rtsp://" + (userinfo + "@" if "@" in parts.netloc else "")
+                          + "127.0.0.1:%d" % self.listener.getsockname()[1]
+                          + url[authority_end:])
+        self.error = None
+        self.threads = []
+        self.closed = False
+        thread = threading.Thread(target=self.accept_loop, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+    def where(self):
+        host = "[%s]" % self.host if ":" in self.host else self.host
+        return "%s:%d" % (host, self.port)
+
+    def open_checked(self):
+        try:
+            raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        except OSError as exc:
+            raise TlsRefused("TLS to %s refused: cannot connect: %s"
+                             % (self.where(), exc.strerror or exc)) from None
+        try:
+            tls = self.context.wrap_socket(
+                raw, server_hostname=None if self.literal and self.mode != "verify"
+                else self.host)
+        except ssl.SSLCertVerificationError as exc:
+            raw.close()
+            raise TlsRefused("TLS to %s refused: certificate rejected: %s"
+                             % (self.where(), exc.verify_message)) from None
+        except (ssl.SSLError, OSError) as exc:
+            raw.close()
+            raise TlsRefused("TLS to %s refused: TLS handshake failed: %s"
+                             % (self.where(), getattr(exc, "reason", None) or exc)) from None
+        if self.mode == "pin":
+            seen = hashlib.sha256(tls.getpeercert(binary_form=True) or b"").digest()
+            if not hmac.compare_digest(seen, self.pin):
+                tls.close()
+                raise TlsRefused(
+                    "TLS to %s refused: certificate fingerprint sha256:%s does not "
+                    "match tls_pin" % (self.where(), ":".join("%02X" % b for b in seen)))
+        return tls
+
+    def accept_loop(self):
+        while True:
+            ready, _, _ = select.select([self.listener, self.wake_read], [], [])
+            if self.wake_read in ready:
+                return
+            try:
+                client, peer = self.listener.accept()
+            except OSError:
+                continue
+            if not peer[0].startswith("127."):
+                client.close()
+                continue
+            camera, self.spare = self.spare, None
+            if camera is None:
+                try:
+                    camera = self.open_checked()
+                except TlsRefused as exc:
+                    self.error = str(exc)
+                    client.close()
+                    continue
+            thread = threading.Thread(target=self.pump, args=(client, camera), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def pump(self, client, camera):
+        # One thread per connection owns both sockets; an SSL object is not
+        # shared between threads, and non-blocking I/O cannot deadlock on a
+        # record that needs the other direction.
+        client.setblocking(False)
+        camera.setblocking(False)
+        up = down = b""
+        camera_closed = False
+        try:
+            while True:
+                progressed = True
+                while progressed:
+                    progressed = False
+                    if not up:
+                        try:
+                            up = client.recv(65536)
+                        except BlockingIOError:
+                            up = b""
+                        else:
+                            if not up:
+                                return  # FFmpeg has gone
+                            progressed = True
+                    if up:
+                        try:
+                            up = up[camera.send(up):]
+                            progressed = True
+                        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            pass
+                    if not down and not camera_closed:
+                        try:
+                            down = camera.recv(65536)
+                        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            down = b""
+                        else:
+                            camera_closed = not down
+                            progressed = True
+                    if down:
+                        try:
+                            down = down[client.send(down):]
+                            progressed = True
+                        except BlockingIOError:
+                            pass
+                    if camera_closed and not down:
+                        return
+                readers = [self.wake_read]
+                writers = []
+                if not up:
+                    readers.append(client)
+                if not down:
+                    readers.append(camera)
+                if down:
+                    writers.append(client)
+                if up:
+                    writers.append(camera)
+                ready, _, _ = select.select(readers, writers, [], 1.0)
+                if self.wake_read in ready:
+                    return
+        except (OSError, ssl.SSLError):
+            return
+        finally:
+            client.close()
+            camera.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        os.write(self.wake_write, b"x")
+        for thread in self.threads:
+            thread.join(timeout=5)
+        self.listener.close()
+        if self.spare is not None:
+            self.spare.close()
+        os.close(self.wake_read)
+        os.close(self.wake_write)
 
 
 def private_input(url):
@@ -413,42 +650,61 @@ def private_input(url):
     except BaseException:
         manifest.close()
         raise
+    # A plain rtsp:// input - a relay included - may not open TLS inside
+    # FFmpeg, which would check nothing; only the explicit opt-out may.
+    protocols = ("file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
+                 if url.lower().startswith("rtsps://") else "file,rtsp,tcp,udp,rtp")
     return ["-f", "concat", "-safe", "0", "-protocol_whitelist",
-            "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto", "-i", "/dev/stdin"], manifest
+            protocols, "-i", "/dev/stdin"], manifest
+
+
+def snapshot(url, tls):
+    """One JPEG frame of a camera to stdout."""
+    relay = None
+    if needs_relay(url, tls):
+        relay = TlsRelay(url, tls)
+        url = relay.local_url
+    source, manifest = private_input(url)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                *source,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=480:-2",
+                "-c:v",
+                "mjpeg",
+                "-threads",
+                "1",
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ],
+            stdin=manifest, timeout=8,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+    except subprocess.CalledProcessError:
+        if relay is not None and relay.error:
+            raise TlsRefused(relay.error) from None
+        raise
+    finally:
+        manifest.close()
+        if relay is not None:
+            relay.close()
 
 
 def read_archive(action, camera="", stamp=""):
     if action == "cameras":
         return list(cameras())
     if action == "snapshot":
-        source, manifest = private_input(cameras()[camera])
-        try:
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    *source,
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=480:-2",
-                    "-c:v",
-                    "mjpeg",
-                    "-threads",
-                    "1",
-                    "-f",
-                    "image2pipe",
-                    "pipe:1",
-                ],
-                stdin=manifest, timeout=8,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        finally:
-            if manifest:
-                manifest.close()
+        section = camera_sections()[camera]
+        snapshot(section.get("sub") or section.get("main"), camera_tls(section))
         return
     if action == "policies":
         # What the camera menu needs to offer the right motion toggle.
@@ -630,6 +886,9 @@ def read_archive(action, camera="", stamp=""):
 
 
 if __name__ == "__main__":
-    result = read_archive(*sys.argv[1:])
+    try:
+        result = read_archive(*sys.argv[1:])
+    except TlsRefused as exc:
+        sys.exit(f"kilix archive: {exc}")
     if result is not None:
         print(json.dumps(result))

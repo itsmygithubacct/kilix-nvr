@@ -76,6 +76,21 @@ def rotate_box(degrees, x, y, w, h):
     return x, y, w, h
 
 
+def tls_input(path):
+    """FFmpeg options that make an https:// recording check its server.
+
+    FFmpeg's HTTPS does not check certificates unless asked.  Ask, against
+    the same trust the Frigate metadata requests use: SSL_CERT_FILE when
+    set, else the system store.
+    """
+    if not str(path).lower().startswith("https://"):
+        return []
+    options = ["-tls_verify", "1"]
+    if os.environ.get("SSL_CERT_FILE"):
+        options += ["-ca_file", os.environ["SSL_CERT_FILE"]]
+    return options
+
+
 def request(url, params=None, raw=False):
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -608,6 +623,7 @@ class Player:
                         "2",
                         "-ss",
                         str(seek),
+                        *tls_input(path),
                         "-i",
                         path,
                         "-an",

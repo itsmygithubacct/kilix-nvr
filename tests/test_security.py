@@ -51,6 +51,18 @@ print(json.dumps([os.getcwd() in map(os.path.abspath, sys.path),
                 job.sync.assert_not_called()
 
 
+    def test_frigate_recordings_check_certificates(self):
+        # FFmpeg's HTTPS accepts any certificate unless asked to check.
+        with patch.dict(os.environ, {"SSL_CERT_FILE": "/tmp/ca.pem"}):
+            self.assertEqual(display.tls_input("https://frigate.example.invalid/a.mp4"),
+                             ["-tls_verify", "1", "-ca_file", "/tmp/ca.pem"])
+        with patch.dict(os.environ):
+            os.environ.pop("SSL_CERT_FILE", None)
+            self.assertEqual(display.tls_input("HTTPS://frigate.example.invalid/a.mp4"),
+                             ["-tls_verify", "1"])
+        self.assertEqual(display.tls_input("/tmp/clip.mp4"), [])
+        self.assertEqual(display.tls_input("http://frigate.example.invalid/a.mp4"), [])
+
     def test_frigate_response_budget(self):
         class Oversized(io.BytesIO):
             def read(self, size=-1):

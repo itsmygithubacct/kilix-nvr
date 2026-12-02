@@ -37,6 +37,18 @@ with tempfile.TemporaryDirectory() as temp:
     assert '[group "both"]' in config.read_text()
     assert list(json.loads(camera("list", "--json"))) == ["side"]
 
+    # Editing a camera's URLs keeps how its certificate is checked.
+    camera("add", "secure", "--stdin", data="rtsps://example.invalid/a\n")
+    pin = "sha256:" + ":".join(["AB"] * 32)
+    with config.open("a") as f:
+        f.write(f"tls_pin = {pin}\n")
+    camera("streams", "secure", "--stdin", data="rtsps://example.invalid/b\n")
+    section = config.read_text().split('[camera "secure"]', 1)[1]
+    assert "main = rtsps://example.invalid/b" in section, section
+    assert f"tls_pin = {pin}" in section, section
+    camera("remove", "secure", "--yes")
+    assert "tls_pin" not in config.read_text()
+
     # Custom detectors through the manager, as both front ends drive it.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "display"))
     os.environ.update(env, KILIX_NVR_EXECUTABLE=str(binary))

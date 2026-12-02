@@ -206,6 +206,8 @@ static int command_check(int argc, char **argv)
     struct timespec started, now;
     struct sigaction action = {0}, old_int, old_term;
     bool fresh = false;
+    bool refused = false;
+    char tls_error[320];
 
     if (argc != 1 && argc != 3) {
         return usage(stderr);
@@ -267,6 +269,8 @@ static int command_check(int argc, char **argv)
             (void)clock_gettime(CLOCK_MONOTONIC, &now);
         } while ((double)(now.tv_sec - started.tv_sec) +
                  (double)(now.tv_nsec - started.tv_nsec) / 1e9 < (double)seconds);
+        refused = !fresh && krtsp_source_tls_error(source, tls_error,
+                                                   sizeof(tls_error));
     }
     krtsp_source_stop(source);
     (void)sigaction(SIGINT, &old_int, NULL);
@@ -274,6 +278,14 @@ static int command_check(int argc, char **argv)
     krtsp_config_free(cameras);
     if (check_interrupted) {
         return 128 + check_interrupted;
+    }
+    if (refused) {
+        /* The certificate, not the network: say which and why. */
+        (void)fprintf(stderr, "kilix-nvr: %s\n"
+                      "kilix-nvr: set tls_ca, tls_pin or tls = insecure for "
+                      "this camera in cameras.conf (docs/configuration.md)\n",
+                      tls_error);
+        return 1;
     }
     if (!fresh) {
         (void)fprintf(stderr, "kilix-nvr: no fresh video within %ld seconds; "

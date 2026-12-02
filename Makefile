@@ -19,7 +19,7 @@ WARNINGS := \
 	-Wstrict-prototypes -Wmissing-prototypes -Wformat=2
 CFLAGS ?= -O2 -g
 override CFLAGS += -std=c11 -fPIC $(WARNINGS)
-LDLIBS += -lsqlite3 -lpthread -lm -lpng
+LDLIBS += -lsqlite3 -lssl -lcrypto -lpthread -lm -lpng
 
 # Vendored and pinned.  The terminal stack is reached through kilix-rtsp's
 # own closure rather than pinned again here: both it and kilix-mask already
@@ -51,6 +51,7 @@ VENDOR_SOURCES := \
 	$(RTSP)/src/krtsp_paths.c \
 	$(RTSP)/src/krtsp_config.c \
 	$(RTSP)/src/krtsp_exec.c \
+	$(RTSP)/src/krtsp_tls.c \
 	$(MOTION)/src/kilix_motion_detect.c \
 	$(MASK)/src/kilix_mask.c \
 	$(KSD)/src/kilix_sound_detect.c \
@@ -200,6 +201,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	python3 tests/test_recorder.py "$(COMMAND)"; \
 	python3 tests/test_open_errors.py "$(COMMAND)"; \
 	python3 tests/test_check.py "$(COMMAND)"; \
+	python3 tests/test_camera_tls.py "$(COMMAND)"; \
 	python3 tests/test_startup.py "$(COMMAND)"; \
 	python3 tests/test_detector_launcher.py; \
 	python3 tests/test_provider_path.py $(BUILD_DIR)/test-provider_path; \
