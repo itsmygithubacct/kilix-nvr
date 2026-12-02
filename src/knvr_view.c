@@ -74,6 +74,10 @@ typedef struct feed {
      * `source` is the fallback for a camera nobody is recording.
      */
     krtsp_frame *attached;
+    /* A replacement for a silent `attached`, held between probes: the
+     * recorder copies frames into a ring only while it has a reader, so
+     * the attachment itself is what gets this ring a fresh frame. */
+    krtsp_frame *candidate;
     krtsp_source *source;
     kmd_detector *motion;
     kod_detector *detector;
@@ -213,6 +217,7 @@ static void feed_stop(feed *at)
     /* Never unlinked: the recorder owns the object, and a viewer that
      * removes it on the way out takes the camera down for everyone. */
     krtsp_frame_free(at->attached);
+    krtsp_frame_free(at->candidate);
     krtsp_source_stop(at->source);
     knvr_ring_free(&at->motion_ring);
     knvr_ring_free(&at->sound_ring);
@@ -457,21 +462,43 @@ static bool feed_step(feed *at, knvr_store *store)
         at->online = false;
         if (at->attached != NULL && now != at->last_probe) {
             char name[KRTSP_FRAME_NAME_MAX];
-            krtsp_frame *candidate = NULL;
             at->last_probe = now;
-            if (knvr_run_ring_name(at->name, name, sizeof(name)) &&
-                krtsp_frame_attach(&candidate, name)) {
+            /* A candidate attached at the previous probe has had a
+             * second to receive a frame; one still silent is dropped and
+             * the name resolved again.  A new one waits for the next
+             * probe, since nothing was published while nobody read. */
+            for (int attempt = 0; attempt < 2; attempt++) {
+                const bool held = at->candidate != NULL;
                 uint64_t sequence = 0;
-                pixels = krtsp_frame_borrow(candidate, &sequence, &age_ms);
-                if (pixels && age_ms < 2000 &&
-                    krtsp_frame_size(candidate) == (size_t)DECODE_W * DECODE_H * 4u) {
+
+                if (!held &&
+                    (!knvr_run_ring_name(at->name, name, sizeof(name)) ||
+                     !krtsp_frame_attach(&at->candidate, name))) {
+                    break;
+                }
+                if (krtsp_frame_size(at->candidate) !=
+                    (size_t)DECODE_W * DECODE_H * 4u) {
+                    krtsp_frame_free(at->candidate);
+                    at->candidate = NULL;
+                    break;
+                }
+                pixels = krtsp_frame_borrow(at->candidate, &sequence, &age_ms);
+                if (pixels && age_ms < 2000) {
                     krtsp_frame_free(at->attached);
-                    at->attached = candidate;
+                    at->attached = at->candidate;
+                    at->candidate = NULL;
                     at->seen = sequence;
-                } else {
-                    krtsp_frame_free(candidate);
+                    break;
+                }
+                if (pixels != NULL) {
+                    krtsp_frame_release(at->candidate);
                     pixels = NULL;
                 }
+                if (!held) {
+                    break;
+                }
+                krtsp_frame_free(at->candidate);
+                at->candidate = NULL;
             }
         }
     }
@@ -507,6 +534,10 @@ static bool feed_step(feed *at, knvr_store *store)
         return false;
     }
     at->last_fresh = now;
+    /* Live again: a held replacement would only keep its recorder copying
+     * frames nobody reads. */
+    krtsp_frame_free(at->candidate);
+    at->candidate = NULL;
     at->frames++;
     at->online = true;
     (void)memcpy(at->frame, pixels,

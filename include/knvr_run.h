@@ -66,6 +66,22 @@ void knvr_run_options_init(knvr_run_options *options);
  */
 bool knvr_run_ring_name(const char *camera, char *out, size_t size);
 
+/*
+ * Copy one decoded frame into a camera's public ring and publish it, but
+ * only while some process is attached to the ring.  True when it was
+ * published.
+ *
+ * Nobody borrows from an unwatched ring, and motion detection reads the
+ * source frame, so the copy - a whole frame per decoded frame per camera -
+ * would do no work.  The ring itself stays for discovery: a reader that
+ * attaches is counted at once and receives the next decoded frame.  The
+ * newest frame already in the ring may be from before it attached, so a
+ * reader that needs a current picture waits for one that is fresh.
+ */
+struct krtsp_frame;
+bool knvr_run_publish_frame(struct krtsp_frame *ring,
+                            const unsigned char *frame);
+
 int knvr_run(knvr_config *config, const knvr_run_options *options);
 
 #ifdef __cplusplus

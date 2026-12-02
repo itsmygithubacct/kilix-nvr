@@ -6,6 +6,8 @@ Why the recorder is shaped the way it is: one decode per camera, models outside 
 published into a shared-memory ring, and everything that wants pixels — motion
 detection, the object detector, the live view, the recorder — reads the same
 frames out of it. Nothing else connects to the camera and nothing else decodes.
+The recorder copies a frame into a camera's public ring only while another
+process is attached to it; an attaching viewer receives the next decoded frame.
 
 The reason is cost, not capability: decoding is the most expensive thing in the
 system, and a second decode produces bytes that are already in memory. Cameras

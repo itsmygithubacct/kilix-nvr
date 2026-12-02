@@ -519,6 +519,27 @@ static bool camera_start(camera_run *run, knvr_store *store, const knvr_camera *
 
 /* ------------------------------- one frame ------------------------------- */
 
+bool knvr_run_publish_frame(krtsp_frame *ring, const uint8_t *frame)
+{
+    uint8_t *back;
+    size_t size;
+    bool dropped = false;
+
+    /* Attachment is counted in the ring's full reader table, and an
+     * attachment it cannot record is refused, so zero means unwatched. */
+    if (ring == NULL || frame == NULL || krtsp_frame_readers(ring) == 0u) {
+        return false;
+    }
+    back = krtsp_frame_back(ring);
+    size = krtsp_frame_size(ring);
+    if (back == NULL || size == 0u) {
+        return false;
+    }
+    (void)memcpy(back, frame, size);
+    krtsp_frame_publish(ring, &dropped);
+    return true;
+}
+
 /* BGRA to a binary PPM.  The one format both feh and the review browser
  * open without a decoder, which is what a still saved at three in the
  * morning has to be. */
@@ -1137,19 +1158,10 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
     knvr_watch_get_stats(run->watch, &stats);
     write_pulse(run, store, now, stats.motion_fraction, audio);
 
-    if (run->ring != NULL) {
-        /* Published before anything is drawn on it: a viewer wants the
-         * camera's frame, and what a recorder thinks about it arrives
-         * through the store. */
-        uint8_t *back = krtsp_frame_back(run->ring);
-        const size_t size = krtsp_frame_size(run->ring);
-        bool dropped = false;
-
-        if (back != NULL && size > 0u) {
-            (void)memcpy(back, frame, size);
-            krtsp_frame_publish(run->ring, &dropped);
-        }
-    }
+    /* Published before anything is drawn on it: a viewer wants the
+     * camera's frame, and what a recorder thinks about it arrives through
+     * the store. */
+    (void)knvr_run_publish_frame(run->ring, frame);
 
     /*
      * Preclusive zones act at the gate, which is where ZoneMinder puts
