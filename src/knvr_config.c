@@ -363,6 +363,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
     if (config == NULL || camera == NULL || !name_is_safe(camera->name)) {
         return false;
     }
+    if (!camera->motion && camera->detect != KNVR_DETECT_OFF)
+        return fail(config, "object detection requires motion=on");
     if (sqlite3_prepare_v2(
             config->db,
             "UPDATE camera SET record = ?2, detect = ?3, motion = ?4, "
@@ -670,6 +672,12 @@ bool knvr_camera_set(
             if (reason != NULL) {
                 *reason = "that object list is too long";
             }
+            return false;
+        }
+        size_t length = strlen(value);
+        if (length > 0 && (value[0] == ',' || value[length - 1] == ',' ||
+                           strstr(value, ",,") != NULL)) {
+            if (reason != NULL) *reason = "objects contains an empty label";
             return false;
         }
         (void)snprintf(copy, sizeof(copy), "%s", value);

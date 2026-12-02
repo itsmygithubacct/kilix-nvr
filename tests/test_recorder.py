@@ -406,6 +406,17 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                               "WHERE name IN ('cam2','cam3')").fetchall()
             self.assertEqual(rows, [(3, 1, 14)] * 2)
 
+    def test_final_detection_policy_can_submit_a_crop(self):
+        for args in (("motion=off","detect=always"), ("objects=,,,",),
+                     ("objects=person,,car",), ("objects=person,",)):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.command("set", "cam1", *args)
+        self.command("set", "cam1", "motion=off", "detect=off")
+        self.command("set", "cam1", "detect=always", "motion=on", "objects=", "record=off")
+        self.env["KILIX_OBJECT_DETECTOR"] = str(Path(__file__).with_name("fake_detect.py").resolve())
+        result = self.command("run", "--no-publish", "--seconds", "2")
+        self.assertRegex(result.stdout, r"detector: [1-9][0-9]* crops")
+
 
 if __name__ == "__main__":
     unittest.main()

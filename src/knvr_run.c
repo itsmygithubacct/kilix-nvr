@@ -496,8 +496,8 @@ static bool camera_start(camera_run *run, knvr_store *store, const knvr_camera *
      * camera's ring, which is the promise the name makes and the runner
      * could not keep until the ring could say who was reading it.
      */
-    run->detects = policy->detect == KNVR_DETECT_ALWAYS;
-    run->on_view = policy->detect == KNVR_DETECT_ON_VIEW;
+    run->detects = policy->motion && policy->detect == KNVR_DETECT_ALWAYS;
+    run->on_view = policy->motion && policy->detect == KNVR_DETECT_ON_VIEW;
     if (options->publish) {
         char ring[KRTSP_FRAME_NAME_MAX];
 
@@ -1449,7 +1449,7 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     int detector_delay = 0;
     int64_t detector_retry_ms = 0;
     for (size_t i = 0; i < count; i++) {
-        if (runs[i].policy.detect != KNVR_DETECT_OFF) wants_detector = true;
+        if (runs[i].policy.motion && runs[i].policy.detect != KNVR_DETECT_OFF) wants_detector = true;
     }
 
     {
