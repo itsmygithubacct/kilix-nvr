@@ -1012,7 +1012,7 @@ bool knvr_store_prune_age(
      * is walking is the kind of thing that works until it does not. */
     if (sqlite3_prepare_v2(
             store->db,
-            "SELECT id FROM event WHERE started < ?1 AND "
+            "SELECT id FROM event WHERE ended > 0 AND ended < ?1 AND "
             "(?2 = '' OR camera = ?2) ORDER BY started LIMIT ?3;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot select expired events");
@@ -1069,7 +1069,7 @@ bool knvr_store_prune_size(
         uint64_t before;
 
         if (sqlite3_prepare_v2(
-                store->db, "SELECT id FROM event ORDER BY started LIMIT 1;",
+                store->db, "SELECT id FROM event WHERE ended > 0 ORDER BY started LIMIT 1;",
                 -1, &statement, NULL) != SQLITE_OK) {
             return fail_sqlite(store, "cannot select the oldest event");
         }
