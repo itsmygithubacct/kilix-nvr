@@ -1254,7 +1254,12 @@ class Job:
         dataset = self.args.get("dataset")
         if dataset is None:
             dataset = json.loads((model_dir / "train.json").read_text())["dataset"]
+        if not isinstance(dataset, str) or not re.fullmatch(r"d[0-9]{3,}", dataset):
+            raise Problem("Expected a frozen dataset version in this project.")
         dataset_dir = project / "datasets" / dataset
+        if (dataset_dir.is_symlink() or not dataset_dir.is_dir()
+                or dataset_dir.resolve().parent != project.resolve() / "datasets"):
+            raise Problem("Dataset directory lies outside the project or is missing.")
         words = shlex.split(self.settings.get("trainer") or "kilix-train-yolox")
         if words == ["kilix-train-yolox"] and not shutil.which(words[0]) and trainer_script():
             words = [sys.executable, str(trainer_script())]
