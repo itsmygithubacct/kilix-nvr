@@ -6,8 +6,6 @@ from functools import lru_cache
 import json
 import os
 import re
-import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -78,15 +76,19 @@ def detector_labels(name):
         try:
             for line in (ROOT / "state/service.env").read_text().splitlines():
                 if line.split("=", 1)[0].strip() == key:
-                    command = line.split("=", 1)[1].strip().strip('"')
+                    command = line.split("=", 1)[1].strip()
+                    if command.startswith('"') and command.endswith('"'):
+                        # Undo the outer EnvironmentFile quoting emitted by quote_value.
+                        command = re.sub(r'\\(["\\])', r'\1', command[1:-1])
         except OSError:
             pass
-    command = command or shutil.which("kilix-detect-" + name, path=os.pathsep.join(
-        [os.environ.get("PATH", ""), str(Path("~/.local/bin").expanduser())]))
-    if not command:
-        raise FileNotFoundError(f"no kilix-detect-{name}")
-    out = subprocess.run(shlex.split(command) + ["--labels"], capture_output=True, text=True,
-                         timeout=60, check=True).stdout
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([env.get("PATH", ""), str(Path("~/.local/bin").expanduser())])
+    if command:
+        env[key] = command
+    binary = env.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
+    out = subprocess.run([binary, "detector", "labels", name], env=env,
+                         capture_output=True, text=True, timeout=60, check=True).stdout
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 

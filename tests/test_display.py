@@ -794,6 +794,7 @@ class DisplayTests(unittest.TestCase):
             (root / "state/service.env").write_text(f"KILIX_DETECTOR_PETS={script}\n")
             with patch.object(archive, "ROOT", root), patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("KILIX_DETECTOR_PETS", None)
+                os.environ["KILIX_NVR_EXECUTABLE"] = str(BINARY)
                 self.assertEqual(archive.drawn_frame("yard", "100.0"), root / "labels/yard-100.png")
                 self.assertIsNone(archive.drawn_frame("yard", 101))
                 self.assertEqual(archive.detector_labels("pets"), ["Bella", "Rover"])

@@ -46,6 +46,7 @@
 /* An attachment that wanted the detector longer ago than this has moved
  * on; it no longer holds its place in the queue. */
 #define WANT_STALE_MS 3000
+#define NOTIFY_ARGV_CAPACITY 16
 #define LABEL_PROBE_SECONDS 10
 
 /* -------------------------------- commands ------------------------------- */
@@ -70,22 +71,33 @@ bool knvr_custom_command(const char *name, char *storage, size_t size,
     variable[at] = '\0';
     words = getenv(variable);
     if (words != NULL && words[0] != '\0') {
-        char *save = NULL;
-
-        /* Split on spaces with no quoting, as KILIX_OBJECT_DETECTOR is. */
-        if (strlen(words) >= size) {
-            return false;
-        }
-        (void)snprintf(storage, size, "%s", words);
-        for (char *word = strtok_r(storage, " ", &save); word != NULL;
-             word = strtok_r(NULL, " ", &save)) {
-            if (count + 1u >= capacity) {
-                return false;
+        char *dst = storage;
+        if (strlen(words) >= size) return false;
+        while (*words) {
+            while (isspace((unsigned char)*words)) words++;
+            if (!*words) break;
+            if (count >= KOD_ARGV_MAX || count + 1 >= capacity) return false;
+            argv[count++] = dst;
+            char quote = 0;
+            while (*words && (quote || !isspace((unsigned char)*words))) {
+                char c = *words++;
+                if (quote && c == quote) {
+                    quote = 0;
+                } else if (!quote && (c == '\'' || c == '"')) {
+                    quote = c;
+                } else if (c == '\\' && quote != '\'') {
+                    if (!*words) return false;
+                    if (!quote || *words == '"' || *words == '\\') c = *words++;
+                    *dst++ = c;
+                } else {
+                    *dst++ = c;
+                }
             }
-            argv[count++] = word;
+            if (quote) return false;
+            *dst++ = '\0';
         }
         argv[count] = NULL;
-        return count > 0u;
+        return count > 0u && argv[0][0] != '\0';
     }
     {
         char tool[KNVR_DETECTOR_NAME_MAX + 16];
@@ -440,7 +452,7 @@ void knvr_custom_announce(const knvr_finding *finding)
     (void)snprintf(at, sizeof(at), "%lld", (long long)finding->at);
     if (notify != NULL && notify[0] != '\0') {
         char storage[1024];
-        const char *argv[KNVR_CUSTOM_WORDS_MAX];
+        const char *argv[NOTIFY_ARGV_CAPACITY];
         const char *environment[] = {
             "KNVR_CAMERA", finding->camera, "KNVR_DETECTOR", finding->detector,
             "KNVR_LABEL", finding->label, "KNVR_SCORE", score,
@@ -451,7 +463,7 @@ void knvr_custom_announce(const knvr_finding *finding)
         if (strlen(notify) < sizeof(storage)) {
             (void)snprintf(storage, sizeof(storage), "%s", notify);
             for (char *word = strtok_r(storage, " ", &save);
-                 word != NULL && count + 1u < KNVR_CUSTOM_WORDS_MAX;
+                 word != NULL && count + 1u < NOTIFY_ARGV_CAPACITY;
                  word = strtok_r(NULL, " ", &save)) {
                 argv[count++] = word;
             }

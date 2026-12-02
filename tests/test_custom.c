@@ -151,6 +151,33 @@ static bool test_command_resolution(void)
     CHECK(strcmp(argv[0], "python3") == 0);
     CHECK(strcmp(argv[2], "--fast") == 0);
     CHECK(argv[3] == NULL);
+    FILE *tool = fopen("build/test provider", "w");
+    CHECK(tool != NULL);
+    CHECK(fputs("#!/bin/sh\n"
+                "for expected in a b c d e f g h i j k l; do\n"
+                "  [ \"$1\" = \"$expected\" ] || exit 1\n  shift\ndone\n"
+                "if [ \"$1\" = --labels ]; then echo fixture; exit; fi\n"
+                "exec python3 tests/fixture_providers.py object\n", tool) >= 0);
+    CHECK(fclose(tool) == 0 && chmod("build/test provider", 0700) == 0);
+    const char *command = "'build/test provider' a b c d e f g h i j k l";
+    CHECK(setenv("KILIX_DETECTOR_LICENCE_PLATES", command, 1) == 0);
+    char labels[64];
+    knvr_custom_probe_labels("licence-plates", labels, sizeof(labels));
+    CHECK(strcmp(labels, "fixture") == 0);
+    CHECK(knvr_custom_command("licence-plates", storage, sizeof(storage), argv, KNVR_CUSTOM_WORDS_MAX));
+    kod_options options;
+    kod_detector *engine = NULL;
+    kod_options_init(&options);
+    options.argv = argv;
+    CHECK(kod_open(&engine, &options));
+    static uint8_t pixels[320 * 320 * 4];
+    kod_box boxes[KOD_BOX_MAX];
+    size_t seen = 0;
+    CHECK(kod_detect(engine, pixels, 320, 320, boxes, KOD_BOX_MAX, &seen));
+    CHECK(seen > 0);
+    kod_close(engine);
+    CHECK(setenv("KILIX_DETECTOR_LICENCE_PLATES", "a b c d e f g h i j k l m n", 1) == 0);
+    CHECK(!knvr_custom_command("licence-plates", storage, sizeof(storage), argv, KNVR_CUSTOM_WORDS_MAX));
     CHECK(unsetenv("KILIX_DETECTOR_LICENCE_PLATES") == 0);
 
     CHECK(knvr_custom_command("licence-plates", storage, sizeof(storage),

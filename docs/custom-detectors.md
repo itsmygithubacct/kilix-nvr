@@ -23,7 +23,7 @@ the answer. A detector that says nothing gets `class N`.
 
 A detector called `plates` is found the same way the main one is:
 
-1. `KILIX_DETECTOR_PLATES`, split on spaces (dashes in the name become `_`);
+1. `KILIX_DETECTOR_PLATES`, up to 13 whitespace-separated words, with single or double quotes for spaces (dashes in the name become `_`);
 2. else `kilix-detect-plates` beside the binary, in the checkout's `tools/`,
    or on `PATH`.
 

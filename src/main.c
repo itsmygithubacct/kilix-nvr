@@ -638,6 +638,15 @@ int main(int argc, char **argv)
     if (strcmp(command, "--selftest") == 0) {
         return selftest();
     }
+    if (strcmp(command, "detector") == 0 && argc == 4 &&
+        strcmp(argv[2], "labels") == 0) {
+        char labels[KNVR_DETECTOR_LABELS_MAX];
+        knvr_custom_probe_labels(argv[3], labels, sizeof(labels));
+        if (!labels[0]) return 1;
+        for (char *c = labels; *c; c++) if (*c == ',') *c = '\n';
+        puts(labels);
+        return 0;
+    }
     if (strcmp(command, "check") == 0) {
         return command_check(argc - 2, argv + 2);
     }
