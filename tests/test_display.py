@@ -151,6 +151,21 @@ class DisplayTests(unittest.TestCase):
         wall.tick()
         self.assertEqual(wall.finding_info[first][1], "disagree")
 
+    def test_queue_playback_save_dialog(self):
+        wall = display.Wall(Mock())
+        wall.names = ["cam1"]
+        wall.events = []
+        wall.local_events = set()
+        row = (100, 110, "Recording", "sample.mkv", "Kilix")
+        wall.player.play = Mock()
+        wall.open_recording("cam1", row)
+        wall.draw(1600, 900, ImageFont.truetype("DejaVuSans.ttf", 16))
+        box, action, args = next(t for t in wall.targets if t[2] == ("cam1", ("row", row)))
+        with patch.object(subprocess, "run", side_effect=OSError("chooser unavailable")):
+            action(*args)
+        self.assertEqual(wall.command, ("Save as…", "cam1", ("row", row)))
+        self.assertEqual(wall.selected, row)
+
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
         with patch.object(
@@ -683,7 +698,7 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual([a[0] for _, a in seeks], [-3, -2, -1, 1, 2, 3])
             loop = next(box for box, action, _ in wall.targets if action == wall.player.toggle_loop)
             self.assertLess(seeks[0][0][1], loop[1])  # the seek row sits above
-            self.assertTrue(any(action == wall.save_as for _, action, _ in wall.targets))
+            self.assertTrue(any(action == wall.request_save_as for _, action, _ in wall.targets))
             wall.player.skip = Mock()
             wall.input(3, 0, 0, 0xE006)
             wall.input(3, 0, 0, 0xE007)

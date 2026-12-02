@@ -1585,7 +1585,7 @@ class Wall:
                       for speed in (0.25, 0.5, 1, 2, 4)),
                 ]
                 if row[4] != "Timelapse":
-                    controls.append(("Save as…", self.save_as, (self.camera, ("row", row))))
+                    controls.append(("Save as…", self.request_save_as, (self.camera, ("row", row))))
                 seeks = [(f"{'‹' if s < 0 else '›'} {abs(s)}s", self.player.skip, (s,))
                          for s in (-3, -2, -1, 1, 2, 3)]
                 buttons = [(i, len(controls), h - 3 * line, c) for i, c in enumerate(controls)]
@@ -2126,6 +2126,9 @@ class Wall:
     def message(self, message):
         self.feedback = message
         self.feedback_until = time.monotonic() + 8
+
+    def request_save_as(self, camera, selection):
+        self.command = ("Save as…", camera, selection)
 
     def save_as(self, camera, selection):
         if self.export_job is not None:
