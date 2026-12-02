@@ -91,7 +91,8 @@ when you add the camera, and you can change any of them afterwards:
 
 | capability | values | on a new camera |
 | --- | --- | --- |
-| record | `none` / `stills` / `clips` / `continuous` | **`none`** |
+| record | `off` / `stills` / `clips` / `continuous` / `motion` | **`continuous`** |
+| retain mode | `all` / `motion` / `active_objects` | `all` |
 | pre-roll | seconds, `continuous` only | 10 s |
 | motion detection | on / off (right-click a live tile to toggle) | **on** |
 | object detection | `off` / `always` / `on-view` | off |
@@ -101,10 +102,11 @@ when you add the camera, and you can change any of them afterwards:
 | zone map | a kilix-mask file | — |
 | decode size | W×H | camera's substream |
 | container | `mkv` / `mp4` / `mov` | `mkv` |
-| retain days | days this camera keeps | — |
+| retain days | days this camera keeps | 14 |
 
-**A newly added camera is viewable and records nothing.** Nothing starts
-consuming disk without being asked for.
+For a week of motion footage, use `kilix-nvr set front record=motion retain_days=7`.
+See [recording retention](docs/configuration.md#recording-retention) and
+[review severity](docs/zones-and-tracking.md#review-severity).
 
 Object detection implies motion detection, which is its gate. Motion detection
 on its own is a complete configuration — events for movement, without ever

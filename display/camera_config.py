@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 NAME = re.compile(r"[a-zA-Z0-9_-]{1,63}")
 HEADER = re.compile(r'^\s*\[\s*(camera|group)\s+"([^"]+)"\s*\]\s*$')
 FIELDS = {
-    "record": ("Recording", ("off", "stills", "clips", "continuous")),
+    "record": ("Recording", ("off", "stills", "clips", "continuous", "motion")),
     "detect": ("Object detection", ("off", "always", "on-view")),
     "motion": ("Motion detection", ("off", "on")),
     "audio": ("Record audio", ("off", "on")),
@@ -26,6 +26,10 @@ FIELDS = {
     "threshold": ("Object threshold (0-1)", ()),
     "objects": ("Objects to keep (comma list, empty = all)", ()),
     "video_days": ("Full video retention days with clips (0 = pre-roll only)", ()),
+    "retain_mode": ("Segment retention", ("all", "motion", "active_objects")),
+    "alert_labels": ("Alert labels", ()),
+    "alert_zones": ("Required alert zones", ()),
+    "detection_labels": ("Detection labels (empty = all)", ()),
 }
 # Free-text fields that are whole numbers of days, for a spin box.
 DAY_FIELDS = ("retain_days", "snapshot_days", "video_days")
@@ -164,15 +168,17 @@ class Manager:
             raise Problem(
                 p.stderr.strip() or p.stdout.strip() or "Camera command failed."
             )
-        return p.stdout.strip()
+        return p.stdout.rstrip("\n")
 
     def policies(self):
         rows = {}
         for line in self.native("cameras", "--settings").splitlines():
             name, *values = line.split("\t")
             # A recorder older than video_days prints one field fewer.
-            if len(values) == len(FIELDS) - 1:
+            if len(values) == 10:
                 values.append("0")
+            if len(values) == 11:
+                values.extend(("all", "person,car", "", ""))
             rows[name] = dict(zip(FIELDS, values, strict=True))
         return rows
 

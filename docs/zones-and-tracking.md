@@ -40,3 +40,31 @@ Policy rides in each region's attributes, so a zone map is self-describing:
 The point tested is the middle of the box's bottom edge — where the thing
 touches the ground. A centroid puts a tall person in the zone their chest is
 over, which for a camera looking down a drive is routinely the wrong one.
+
+## Review severity
+
+Each event starts as a detection. A matching observation promotes it to an
+alert for the rest of the event, even if another label has a higher score.
+Review uses the camera policy in effect when the event opened.
+
+```sh
+kilix-nvr set front detect=always objects=person,car,dog \
+    alert_labels=person,car alert_zones=gate,door detection_labels=dog
+kilix-nvr events --camera front --severity alert
+kilix-nvr events --camera front --severity detection
+```
+
+In this example a person or car must settle in either named zone to raise an
+alert. A dog anywhere makes the event eligible for detection review. Zone
+matching uses the zone of the same observation as the label. Sound and
+custom detector findings linked to an event can match a label when the alert
+zone list is empty. The object detector's `objects` list and score thresholds
+still apply before review classification.
+
+The default alert labels are `person,car`. Empty `alert_labels=` disables
+alerts. Empty `alert_zones=` allows alerts anywhere. By default
+`detection_labels=` includes every event, including motion alone. A list
+limits detection review to events with a matching label. Alerts always appear.
+The camera wall marks alerts on event cards, and the terminal review and
+event lists show severity. Existing events use the default person/car rule
+during migration.
