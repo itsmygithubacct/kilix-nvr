@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -209,6 +210,16 @@ class SharedTpuTests(unittest.TestCase):
         with self.assertRaisesRegex(self.serve.Unavailable, "cannot be opened"):
             client.open(self.tmp / "model.tflite")
         client.close()
+
+    def test_rejects_foreign_peer_before_sending(self):
+        (self.tmp / "run").mkdir(mode=0o700)
+        with patch.object(self.serve.socket, "socket") as factory:
+            sock = factory.return_value
+            sock.getsockopt.return_value = self.serve.struct.pack("3i", 1, os.getuid() + 1, 0)
+            with self.assertRaisesRegex(self.serve.Unavailable, "owner"):
+                self.serve.Client(start=False)
+            sock.sendall.assert_not_called()
+            sock.close.assert_called_once()
 
     def test_no_runtime_means_unavailable(self):
         os.environ["KILIX_CORAL_SERVE"] = str(self.tmp / "missing")

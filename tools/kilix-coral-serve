@@ -108,16 +108,20 @@ class Client:
         deadline = time.monotonic() + wait
         started = False
         while True:
-            if path.exists():
-                try:
-                    private_parent(path)
-                except PermissionError as error:
-                    raise Unavailable(str(error)) from None
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                private_parent(path, create=start)
                 sock.connect(str(path))
+                credentials = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                              struct.calcsize("3i"))
+                _, uid, _ = struct.unpack("3i", credentials)
+                if uid != os.geteuid():
+                    raise PermissionError("unexpected Coral socket peer owner")
                 self.sock = sock
                 break
+            except PermissionError as error:
+                sock.close()
+                raise Unavailable(str(error)) from None
             except OSError:
                 sock.close()
                 if start and not started:
