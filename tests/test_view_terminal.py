@@ -241,6 +241,19 @@ while True:
             assert 'decoder-ready' not in (logs/'classify.log').read_text()
         with sqlite3.connect(root/"nvr/state/events.db") as db:
             assert db.execute("select max(audio) from pulse").fetchone()[0] >= .49
+    elif mode=="slowsound":
+        # R4-23: a classifier that takes seconds per window must not hold
+        # up the picture; the view reads its listener without blocking.
+        fake.write_text(fake.read_text().replace("if '-vn' in sys.argv:\n    sys.exit(1)",
+            "if '-vn' in sys.argv:\n    while True:\n        sys.stdout.buffer.write(bytes([0,64])*16000); sys.stdout.buffer.flush(); time.sleep(.05)"))
+        classifier=root/"classifier"
+        classifier.write_text("#!/usr/bin/env python3\nimport struct,sys,time\nwhile len(sys.stdin.buffer.read(32000))==32000:\n    time.sleep(4)\n    sys.stdout.buffer.write(struct.pack('<120f',2,.99,0,0,0,0,*([0]*114)));sys.stdout.buffer.flush()\n")
+        classifier.chmod(0o700)
+        env["KILIX_SOUND_CLASSIFIER"]=str(classifier)
+        with terminal(args,env) as (master,slave,proc):
+            wait_for_frame(master)
+            shown=frames(master,3)
+            assert len(shown)>=10,len(shown)
     elif mode=="drag":
         with terminal([*args,"--replay"],env) as (master,slave,proc):
             frames(master,.8)

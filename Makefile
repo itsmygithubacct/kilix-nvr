@@ -220,6 +220,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	python3 tests/test_view_terminal.py headless "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py drag "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py soundlogs "$(COMMAND)"; \
+	python3 tests/test_view_terminal.py slowsound "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py retired "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py picture "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py paused "$(COMMAND)"; \
