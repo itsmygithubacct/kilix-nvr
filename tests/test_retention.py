@@ -178,6 +178,27 @@ class Retention(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT at FROM pulse").fetchall(), [(fresh,)])
         self.assertEqual(self.db.execute("SELECT segment FROM swept").fetchall(), [(name(fresh),)])
 
+    def test_session_segment_markers(self):
+        """Markers for session-numbered segments go with their files."""
+        self.run_cli("set", "cam1", "record=clips", "retain_days=0")
+        session = dt.datetime.fromtimestamp(self.now - 60, dt.timezone.utc).strftime(
+            "%Y%m%dT%H%M%SZ") + "-0a0b0c0d"
+        kept, gone = f"{session}-000001.mkv", f"{session}-000000.mkv"
+        directory = self.home / "segments/cam1"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / kept).write_bytes(b"x" * 64)
+        with self.db:
+            for segment in (kept, gone):
+                self.db.execute("INSERT INTO swept(camera,detector,segment) "
+                                "VALUES('cam1','test',?)", (segment,))
+            # Another camera's marker is not this camera's to clear.
+            self.db.execute("INSERT INTO swept(camera,detector,segment) "
+                            "VALUES('cam2','test',?)", (gone,))
+        self.run_cli("prune")
+        self.assertTrue((directory / kept).exists())
+        self.assertEqual(sorted(self.db.execute("SELECT camera, segment FROM swept")),
+                         [("cam1", kept), ("cam2", gone)])
+
 
     def test_delete_failure(self):
         at = self.now - 30 * DAY
