@@ -91,4 +91,6 @@ was first marked.
 In `kilix-nvr review`, new items carry a `*` and reviewed items are dimmed.
 Press `m` to mark the selected item reviewed (or new again) and move to the
 next one, `a` to cycle all, alerts and detections, and `u` to show only new
-items. The live view's event list uses the same marker.
+items. The live view's event list uses the same marker. On the camera wall a new
+event's card shows a dot before its time, and its right-click menu offers
+**Mark reviewed** or **Mark new**.

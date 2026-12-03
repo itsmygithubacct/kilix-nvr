@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import select
+import sqlite3
 import struct
 import termios
 from pathlib import Path
@@ -692,6 +693,95 @@ class DisplayTests(unittest.TestCase):
         rat = under(when, "rat", custom)
         camera = next(xy for xy, t in custom if t == "front" and xy[1] > rat[1])
         self.assertEqual(camera[0], rat[0])
+
+    def test_review_marks_on_cards(self):
+        """New recorder events carry a dot; the card menu marks them
+        reviewed (or new again) where the recorder keeps them."""
+        from PIL import ImageDraw
+        stamp = time.mktime((2026, 11, 30, 21, 5, 7, 0, 0, -1))
+        src = Mock(api="")
+        wall = display.Wall(src)
+        try:
+            events = [["front", stamp, "person", "alert", 0, 17],
+                      ["front", stamp - 60, "dog", "detection", 1, 16]]
+            wall.results.update({"Kilix cameras": ["front"], "Kilix events": events,
+                                 "Kilix object labels": [], "Kilix findings": []})
+            src.archive.side_effect = lambda action, *a, **k: (
+                events if action == "events" else ["front"] if action == "cameras" else [])
+            src.snapshot.side_effect = OSError("offline")
+            src.nvr = Mock(return_value="marked 1 reviewed")
+            wall.tick()
+            wall.cached_thumbnail = lambda *a, **k: None
+            self.assertIs(wall.reviewed("front", stamp), False)
+            self.assertIs(wall.reviewed("front", stamp - 60), True)
+            self.assertIsNone(wall.reviewed("front", stamp - 120))
+            drawn = []
+            original = ImageDraw.ImageDraw.text
+
+            def record(self, xy, text, *args, **kwargs):
+                drawn.append(text)
+                return original(self, xy, text, *args, **kwargs)
+
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            wall.expanded_cameras.add("front")
+            with patch.object(ImageDraw.ImageDraw, "text", record):
+                wall.draw(1000, 800, font)
+            self.assertIn("● 11/30 21:05:07", drawn)
+            self.assertIn(time.strftime("%m/%d %H:%M:%S", time.localtime(stamp - 60)), drawn)
+            event = ("front", stamp, "person")
+            wall.context = (10, 10, "front", ("event", event))
+            wall.draw(1000, 800, font)
+            menu = [action for _, action in wall.context_targets]
+            self.assertIn("Mark reviewed", menu)
+            box = [b for b, a in wall.context_targets if a == "Mark reviewed"][0]
+            wall.input(1, box[0] + 1, box[1] + 1, 0)
+            self.assertIsNone(wall.command)
+            wall.pool.shutdown(wait=True)
+            wall.pool = display.concurrent.futures.ThreadPoolExecutor(4)
+            src.nvr.assert_called_once_with(["reviewed", "17"])
+            self.assertIs(wall.reviewed("front", stamp), True)
+            # The mark holds while the recorder still reports the old state.
+            wall.tick()
+            wall.pool.shutdown(wait=True)
+            wall.pool = display.concurrent.futures.ThreadPoolExecutor(4)
+            wall.tick()
+            self.assertIs(wall.reviewed("front", stamp), True)
+            self.assertIn(("front", stamp), wall.pending_reviews)
+            # ...and is let go once the recorder agrees.
+            events[0] = ["front", stamp, "person", "alert", 1, 17]
+            wall.results["Kilix events"] = [list(row) for row in events]
+            wall.tick()
+            self.assertNotIn(("front", stamp), wall.pending_reviews)
+            self.assertIs(wall.reviewed("front", stamp), True)
+            wall.context = (10, 10, "front", ("event", event))
+            wall.draw(1000, 800, font)
+            self.assertIn("Mark new", [action for _, action in wall.context_targets])
+            # A failed mark reverts and says why.
+            src.nvr = Mock(side_effect=OSError("no such command"))
+            wall.mark_reviewed(event, False)
+            wall.pool.shutdown(wait=True)
+            wall.pool = display.concurrent.futures.ThreadPoolExecutor(4)
+            self.assertIs(wall.reviewed("front", stamp), True)
+            self.assertIn("review mark", wall.feedback)
+        finally:
+            wall.pool.shutdown()
+
+    def test_archive_reports_review_state(self):
+        import archive
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, KILIX_NVR_HOME=tmp)
+            subprocess.run([BINARY, "events"], env=env, check=True, capture_output=True)
+            with sqlite3.connect(Path(tmp) / "state/events.db") as db:
+                db.execute("INSERT INTO event(id,camera,started,severity) VALUES(5,'front',100,'alert')")
+                db.execute("INSERT INTO media(event,kind,path) VALUES(5,'clip','/tmp/clip.mkv')")
+                db.execute("INSERT INTO detection(event,at,label,score,x,y,w,h) "
+                           "VALUES(5,100,'person',0.9,1,1,4,4)")
+            subprocess.run([BINARY, "reviewed", "5"], env=env, check=True, capture_output=True)
+            with patch.object(archive, "ROOT", Path(tmp)):
+                event, = archive.read_archive("events")
+                subject, = archive.read_archive("subjects")
+            self.assertEqual(list(event), ["front", 100, "person", "alert", 1, 5])
+            self.assertEqual(list(subject), ["front", 100, "person", "alert", 1, 5])
 
     def test_custom_detector_groups(self):
         now = time.time()

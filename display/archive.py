@@ -990,20 +990,25 @@ def read_archive(action, camera="", stamp=""):
             if action in ("subjects", "events") and con.execute(
                     "SELECT 1 FROM pragma_table_info('event') WHERE name='severity'"
             ).fetchone():
+                # ...then whether it was reviewed and the event's id, for
+                # marking it; a store from before review state has neither.
+                state = (",e.reviewed<>0,e.id" if con.execute(
+                    "SELECT 1 FROM pragma_table_info('event') WHERE name='reviewed'"
+                ).fetchone() else "")
                 if action == "events":
-                    return con.execute("""
-                        SELECT camera,started,COALESCE(NULLIF(best_label,''),'motion'),severity
-                        FROM event e WHERE review_visible AND EXISTS (
+                    return con.execute(f"""
+                        SELECT e.camera,e.started,COALESCE(NULLIF(e.best_label,''),'motion'),e.severity
+                        {state} FROM event e WHERE review_visible AND EXISTS (
                             SELECT 1 FROM media WHERE event=e.id AND kind='clip')
                     """).fetchall()
                 # Include review subjects from segment recordings as well as clips.
-                return con.execute("""
-                    SELECT DISTINCT e.camera,e.started,d.label,e.severity
+                return con.execute(f"""
+                    SELECT DISTINCT e.camera,e.started,d.label,e.severity{state}
                     FROM detection d JOIN event e ON e.id=d.event
                     WHERE e.review_visible AND (e.detection_labels='' OR
                         instr(','||e.detection_labels||',', ','||d.label||',')>0 OR
                         (e.severity='alert' AND instr(','||e.alert_labels||',', ','||d.label||',')>0))
-                    UNION SELECT e.camera,e.started,f.label,e.severity FROM finding f
+                    UNION SELECT e.camera,e.started,f.label,e.severity{state} FROM finding f
                     JOIN event e ON e.id=f.event WHERE f.event<>0 AND e.review_visible AND
                         (e.detection_labels='' OR instr(','||e.detection_labels||',', ','||f.label||',')>0
                          OR (e.severity='alert' AND instr(','||e.alert_labels||',', ','||f.label||',')>0))

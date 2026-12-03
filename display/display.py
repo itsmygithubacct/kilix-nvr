@@ -830,6 +830,10 @@ class Wall:
         self.drawing = None
         self.pending_verdicts = {}
         self.alert_events = set()
+        # (camera, start) -> (event id, reviewed) for the recorder's events,
+        # with marks made here kept until the recorder reports them.
+        self.event_review = {}
+        self.pending_reviews = {}
         self.subjects = []
         self.findings = []
         self.policies = {}
@@ -926,6 +930,14 @@ class Wall:
             self.event_signature = signature
             self.alert_events = {tuple(row[:2]) for rows in (parts[0], labels)
                                  for row in rows if len(row) > 3 and row[3] == "alert"}
+            review = {tuple(row[:2]): (row[5], bool(row[4])) for rows in (parts[0], labels)
+                      for row in rows if len(row) > 5}
+            for key, pending in self.pending_reviews.copy().items():
+                if key not in review or review[key] == pending:
+                    self.pending_reviews.pop(key, None)
+                else:
+                    review[key] = pending
+            self.event_review = review
             parts[0] = [row[:3] for row in parts[0]]
             self.local_events = {tuple(event) for event in parts[0]}
             names = set(self.names)
@@ -1212,6 +1224,29 @@ class Wall:
                 self.finding_info[finding] = info
                 self.message("Could not save the verdict: " + str(exc))
             self.next["Kilix findings"] = 0
+        self.pool.submit(send)
+
+    def reviewed(self, camera, stamp):
+        """True or False for a recorder event's review state, None when the
+        recorder does not say (a Frigate event, or an older recorder)."""
+        state = self.event_review.get((camera, stamp))
+        return None if state is None else state[1]
+
+    def mark_reviewed(self, event, reviewed):
+        """Mark a recorder event reviewed, or new again, where it is stored."""
+        key = tuple(event[:2])
+        ident, before = self.event_review[key]
+        self.pending_reviews[key] = self.event_review[key] = (ident, reviewed)
+
+        def send():
+            try:
+                self.sources.nvr(["reviewed", *([] if reviewed else ["--clear"]), str(int(ident))])
+            except (OSError, subprocess.SubprocessError) as exc:
+                self.pending_reviews.pop(key, None)
+                self.event_review[key] = (ident, before)
+                self.message("Could not save the review mark: " + str(exc))
+            self.event_signature = None
+            self.next["Kilix events"] = self.next["Kilix object labels"] = 0
         self.pool.submit(send)
 
     def request_retrain(self, detector):
@@ -1537,6 +1572,8 @@ class Wall:
                         elif selection[0] == "finding" and (
                                 action[:1] in "✓✗" or action == "Clear verdict"):
                             self.give_verdict(action, selection[1])
+                        elif selection[0] == "event" and action in ("Mark reviewed", "Mark new"):
+                            self.mark_reviewed(selection[1], action == "Mark reviewed")
                         else:
                             self.command = (action, *self.context[2:])
                         break
@@ -2076,8 +2113,11 @@ class Wall:
             if (cam, stamp) in self.alert_events:
                 label = "Alert · " + label
             colour = accent if (cam, stamp) in self.alert_events or label == "person" else muted
+            if self.reviewed(cam, stamp):
+                colour = muted
             d.text((tx, y), cam, font=card_font, fill=ink)
-            d.text((tx, y + caption), dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"),
+            d.text((tx, y + caption), review_mark(self.reviewed(cam, stamp)) +
+                   dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S"),
                    font=card_font, fill=colour)
             d.text((tx, y + 2 * caption), label, font=card_font, fill=colour)
             self.targets.append((box, self.open_subject, (item,)))
@@ -2119,10 +2159,13 @@ class Wall:
                 )
             else:
                 d.text((tx, y), cam, font=card_font, fill=ink)
-            stamp_text = dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
+            stamp_text = review_mark(self.reviewed(cam, stamp)) + \
+                dt.datetime.fromtimestamp(stamp).strftime("%m/%d %H:%M:%S")
             if (cam, stamp) in self.alert_events:
                 label = "Alert · " + label
             colour = accent if (cam, stamp) in self.alert_events or label == "person" else muted
+            if self.reviewed(cam, stamp):
+                colour = muted
             d.text((tx, y + caption), stamp_text, font=card_font, fill=colour)
             d.text((tx, y + 2 * caption), label, font=card_font, fill=colour)
             self.targets.append(
@@ -2226,6 +2269,8 @@ class Wall:
                                            self.findings)
             elif selection[1] is not None:
                 options.append("Save as…")
+                if selection[0] == "event" and self.reviewed(*selection[1][:2]) is not None:
+                    options.append("Mark new" if self.reviewed(*selection[1][:2]) else "Mark reviewed")
             if camera in self.local and selection[0] != "add":
                 policy = self.policies.get(camera) if isinstance(self.policies, dict) else None
                 if policy:
@@ -2385,6 +2430,12 @@ class Wall:
             self.export_path = result.read_text()
         self.message("Saving to " + self.export_path)
         self.export_job = self.pool.submit(copy_media, item, self.export_path, self.sources)
+
+
+def review_mark(reviewed):
+    """The dot before a new recorder event's time; nothing once reviewed or
+    when the recorder keeps no review state."""
+    return "● " if reviewed is False else ""
 
 
 def verdict_text(info, label):

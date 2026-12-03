@@ -300,6 +300,11 @@ Motion clips and camera recordings share the same playback controls. Click
 **1×**, **2×** or **4×**. Click the timeline to seek, including while paused.
 At the end, **Replay** starts the same footage from the beginning.
 
+A motion clip or detection the recorder has not seen reviewed shows a dot
+before its time. Right-click it and choose **Mark reviewed** (or **Mark new**);
+the mark is stored with the recorder's events and shared with `kilix-nvr
+reviewed`, the terminal review and the browser.
+
 Right-click a live tile, playback picture, motion clip or recording to open the
 camera's graphical menu. **Save as…** opens the Kilix desktop file picker in
 the viewing user's Downloads folder. Choose a different folder or filename to
