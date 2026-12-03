@@ -372,6 +372,45 @@ class DisplayTests(unittest.TestCase):
         wall.go_live()
         self.assertIsNone(wall.player.row)
 
+    def test_go_live_during_loop_restart(self):
+        """R5-10: a worker deciding to loop must not restart after Go Live."""
+        import threading
+        checking, proceed = threading.Event(), threading.Event()
+
+        class Row(tuple):
+            # The worker compares its row with the player's just before it
+            # restarts: hold it there while Go Live runs.
+            def __eq__(self, other):
+                if not checking.is_set():
+                    checking.set()
+                    proceed.wait(2)
+                return tuple.__eq__(self, other)
+            __hash__ = tuple.__hash__
+
+        frame = bytes(640 * 360 * 3)
+        def launch(*a, **kw):
+            proc = Mock()
+            reads = [frame, b""] if not checking.is_set() else [b""]
+            proc.stdout.read.side_effect = lambda n: reads.pop(0) if reads else b""
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            return proc
+        player = display.Player(Mock(host=None))
+        player.loop = True
+        row = Row((0, 10, "Recording", "clip.mkv", "Frigate"))
+        with patch.object(subprocess, "Popen", side_effect=launch):
+            player.play(row)
+            self.assertTrue(checking.wait(2))
+            go_live = threading.Thread(target=player.stop)
+            go_live.start()
+            time.sleep(0.2)
+            proceed.set()
+            go_live.join(2)
+            time.sleep(0.3)
+            self.assertIsNone(player.row)
+            self.assertIsNone(player.frame)
+            player.stop()
+
     def test_event_clip_and_selected_label_frame(self):
         src = display.Sources({})
         wall = display.Wall(src)
