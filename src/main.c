@@ -70,6 +70,10 @@ static int usage(FILE *stream)
         "  timelapse [status|set|capture|play|export|install-timer]\n"
         "                          a still per camera each day (default 15:00), played back\n"
         "  web [user NAME|install-service]  open the authenticated browser interface\n"
+        "  notify [check|install-service]  send events to hooks and MQTT\n"
+        "                          (docs/integrations.md)\n");
+    (void)fprintf(
+        stream,
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
         "  backup <new-dir>        copy the recorder home, event history included,\n"
         "                          safely while it records (cameras.conf excluded)\n"
@@ -618,7 +622,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (strcmp(command, "relay-worker") == 0 || strcmp(command, "web") == 0 ||
-        strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
+        strcmp(command, "notify") == 0 || strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
         strcmp(command, "train") == 0 || strcmp(command, "timelapse") == 0 ||
         strcmp(command, "backup") == 0 || strcmp(command, "restore") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
@@ -641,6 +645,7 @@ int main(int argc, char **argv)
                              : strcmp(command, "camera") == 0  ? "manage.py"
                              : strcmp(command, "train") == 0 ? "train_ui.py"
                              : strcmp(command, "web") == 0 ? "web.py"
+                             : strcmp(command, "notify") == 0 ? "notify.py"
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
                              : strcmp(command, "backup") == 0 ||
                                        strcmp(command, "restore") == 0 ? "backup.py"

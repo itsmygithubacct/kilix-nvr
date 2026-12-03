@@ -14,6 +14,8 @@ kilix-nvr watch     <name>          # run one camera, honouring its config
 kilix-nvr web user NAME             # create a browser login or reset its password
 kilix-nvr web                       # serve the browser UI on loopback, port 8971
 kilix-nvr web install-service       # enable the optional web user service
+kilix-nvr notify [check]            # run hooks for events (docs/integrations.md)
+kilix-nvr notify install-service    # enable the optional notification user service
 kilix-nvr events    [--since ...]   # query what happened
 kilix-nvr review                    # review interface
 kilix-nvr play      <event-id>      # print the footage path; use view --replay to browse by time

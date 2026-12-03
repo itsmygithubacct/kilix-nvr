@@ -94,7 +94,9 @@ A live or motion finding also:
   and a `clips` camera cuts a clip of it as it would for motion.
 - **runs `KILIX_NVR_NOTIFY`**, if set: a command (split on spaces) given
   `KNVR_CAMERA`, `KNVR_DETECTOR`, `KNVR_LABEL`, `KNVR_SCORE`, `KNVR_AT` and
-  `KNVR_MODE` in its environment. It is not waited for.
+  `KNVR_MODE` in its environment. It is not waited for. For every event
+  kind, with filters and cooldowns, see `kilix-nvr notify`
+  ([integrations](integrations.md)).
 - **creates a Frigate event**, if `KILIX_NVR_FRIGATE_URL` is set, with
   `POST /api/events/<camera>/<label>/create` (sub label: the detector),
   on the Frigate camera of the same name. Use an `https://` URL (curl checks
