@@ -244,6 +244,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	python3 tests/test_timelapse.py "$(COMMAND)"; \
 	python3 tests/test_backup.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
+	if [ -e .git ]; then python3 tests/check_vendor_pins.py; fi; \
 	printf '\nall test suites passed\n'
 
 test-install: $(COMMAND)
