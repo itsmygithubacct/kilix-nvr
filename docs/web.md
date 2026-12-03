@@ -16,9 +16,11 @@ The web listener is off by default. It uses the Python standard library,
 Pillow for live JPEG encoding, the installed recorder display library and
 FFmpeg/ffprobe for archived media. The recorder and browser service must
 share the same recorder account, data directories and shared-memory namespace.
-The web process reads the recorder's event index. It keeps salted scrypt
-password hashes, session and API token digests and review marks in private
-`state/web.db` under `KILIX_NVR_HOME`.
+The web process reads the recorder's event index and writes only review
+marks to it. It keeps salted scrypt password hashes and session and API
+token digests in private `state/web.db` under `KILIX_NVR_HOME`. Review marks
+an earlier version kept in `web.db` move to the event index the next time
+the web interface starts.
 
 ## Run at login
 
@@ -67,12 +69,18 @@ recorder.example {
   settings. An offline camera or a recorder running with `--no-publish` has
   no preview. Opening a tile reads only the shared ring.
 - **Review** lists events and custom detector findings newest first. Filter
-  by camera, type, exact label, zone or recorder-local date. A person or car
-  makes an event an alert. To require one of several zones for that label,
-  start with e.g. `kilix-nvr web --required-zone yard`. Repeat the option for
-  additional zones. Other events appear as detections. Custom findings show
-  their detector and label. Their thumbnails use a labelled frame or retained
-  footage when available. **Mark reviewed** persists across logins.
+  by camera, type, review state, exact label, zone or recorder-local date.
+  Alerts and detections follow each camera's `alert_labels`, `alert_zones`
+  and `detection_labels` (see
+  [review severity](zones-and-tracking.md#review-severity)). To further limit
+  alerts to some zones, start with e.g. `kilix-nvr web --required-zone yard`
+  and repeat the option for additional zones; an alert outside them appears
+  as a detection. Custom findings show their detector and label. Their
+  thumbnails use a labelled frame or retained footage when available. New
+  items have a yellow edge. **Mark reviewed** and **Mark new** change one
+  item; **Mark all reviewed** marks every new item the current camera, type,
+  label, zone and date filters list. Marks are shared with `kilix-nvr
+  reviewed`, the terminal review and the camera wall.
 - **Recordings** opens a camera and date. The green timeline shows retained
   intervals. Select a time or choose a recording, then press **Play**. The
   player seeks within the prepared MP4. Segment markers use the recorder's

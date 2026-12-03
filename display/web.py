@@ -52,6 +52,20 @@ def initialize():
         """)
 
 
+def migrate_marks():
+    """Move review marks the browser kept privately into the event store,
+    where the CLI, terminal review and camera wall read them too."""
+    with closing(database()) as web:
+        marks = web.execute("SELECT type,id,camera,at FROM reviewed").fetchall()
+        if not marks or not (archive.ROOT / "state/events.db").exists():
+            return
+        with media.writable() as db:
+            for kind, ident, camera, at in marks:
+                media.set_reviewed(db, kind, ident, camera, at, True, time.time())
+        with web:
+            web.execute("DELETE FROM reviewed")
+
+
 def derive(password, salt):
     return hashlib.scrypt(password.encode(), salt=salt, n=2**15, r=8, p=1, maxmem=64<<20)
 
@@ -204,24 +218,26 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(True, **{"Set-Cookie": self.cookie(token, LIFETIME)})
 
     def mark_reviewed(self, q):
-        finding = q["kind"] == "finding"
-        table, stamp = ("finding", "at") if finding else ("event", "started")
-        key = (int(q["id"]), q["camera"], int(q["at"]))
-        with media.index() as idx:
-            if not idx or not idx.execute(
-                    f"SELECT 1 FROM {table} WHERE id=? AND camera=? AND {stamp}=?", key).fetchone():
+        reviewed = q.get("reviewed", "1")
+        if reviewed not in ("0", "1"):
+            raise ValueError
+        with media.writable() as db:
+            if not media.set_reviewed(db, q["kind"], int(q["id"]), q["camera"], int(q["at"]),
+                                      reviewed == "1", time.time()):
                 raise FileNotFoundError
-        with closing(database()) as db, db:
-            db.execute("INSERT OR IGNORE INTO reviewed VALUES(?,?,?,?)", (table, *key))
         return self.reply(True)
+
+    def mark_all_reviewed(self, q):
+        """Every new item the same filters would list."""
+        rows = media.review(dict(q, reviewed="new", offset="0"), self.server.zones, limit=None)
+        now = time.time()
+        with media.writable() as db:
+            marked = sum(media.set_reviewed(db, r["kind"], r["id"], r["camera"], r["at"], True, now)
+                         for r in rows)
+        return self.reply(dict(marked=marked))
 
     def review(self, q):
         rows = media.review(q, self.server.zones)
-        with closing(database()) as db:
-            for r in rows[:100]:
-                key = ("finding" if r["kind"] == "finding" else "event", r["id"], r["camera"], r["at"])
-                r["reviewed"] = bool(db.execute("""SELECT 1 FROM reviewed WHERE
-                    type=? AND id=? AND camera=? AND at=?""", key).fetchone())
         return self.reply(dict(items=rows[:100], more=len(rows) > 100))
 
     def live(self, route, camera):
@@ -295,6 +311,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(True, **{"Set-Cookie": self.cookie("", 0)})
             if route == "/api/reviewed":
                 return self.mark_reviewed(q)
+            if route == "/api/reviewed-all":
+                return self.mark_all_reviewed(q)
         elif route == "/api/cameras":
             return self.reply(self.server.cameras())
         elif route == "/api/review":
@@ -418,6 +436,7 @@ def main():
         tls.load_cert_chain(args.tls_cert, args.tls_key)
     if args.action == "install-service":
         return install(args)
+    migrate_marks()
     with Server((args.bind, args.port), args.secure_cookie, args.required_zone, tls,
                 args.api_without_token) as server:
         host = f"[{args.bind}]" if ":" in args.bind else args.bind

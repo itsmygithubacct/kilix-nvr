@@ -21,8 +21,11 @@
 <label class="reviewFilter">Type<select id="kind"><option value="">All activity</option>
 <option value="alert">Alerts</option><option value="detection">Detections</option>
 <option value="finding">Custom findings</option></select></label>
+<label class="reviewFilter">Show<select id="reviewed"><option value="">New and reviewed</option>
+<option value="new">New only</option><option value="seen">Reviewed only</option></select></label>
 <label class="reviewFilter">Label<input id="label"></label>
 <label class="reviewFilter">Zone<input id="zone"></label>
-<button id="apply">Apply</button></form>
+<button id="apply">Apply</button>
+<button id="markAll" class="reviewFilter" type="button">Mark all reviewed</button></form>
 <div id="content"></div><button id="more" hidden>Load more</button>
 </section></main></body></html>

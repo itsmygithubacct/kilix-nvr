@@ -103,20 +103,25 @@ async function render() {
 }
 async function review() {
     const g = version, q = {offset};
-    for (const key of ["camera","date","kind","label","zone"]) q[key] = $(key).value;
+    for (const key of ["camera","date","kind","reviewed","label","zone"]) q[key] = $(key).value;
     const data = await (await api("review",q)).json();
     if (g !== version) return;
     for (const r of data.items) {
-        const card = node("article",undefined,"event"), img = node("img"), details = node("div");
+        const card = node("article",undefined,r.reviewed ? "event" : "event new"), img = node("img"), details = node("div");
         img.alt = "Snapshot unavailable"; img.loading = "lazy";
         img.src = url("thumbnail",{id:r.id,kind:r.kind});
         details.append(node("strong",r.camera+" · "+r.labels.join(", ")),node("br"),
             node("small",[new Date(r.at*1000).toLocaleString(),r.kind,r.detector,...r.zones].filter(Boolean).join(" · ")));
-        const mark = node("button",r.reviewed ? "Reviewed" : "Mark reviewed");
-        mark.disabled = r.reviewed;
+        const mark = node("button");
+        const show = () => {
+            mark.textContent = r.reviewed ? "Mark new" : "Mark reviewed";
+            card.classList.toggle("new", !r.reviewed);
+        };
+        show();
         mark.onclick = run(async () => {
-            await api("reviewed",{id:String(r.id), at:String(r.at), camera:r.camera, kind:r.kind},true);
-            mark.textContent = "Reviewed"; mark.disabled = true;
+            await api("reviewed",{id:String(r.id), at:String(r.at), camera:r.camera, kind:r.kind,
+                                  reviewed:r.reviewed ? "0" : "1"},true);
+            r.reviewed = !r.reviewed; show();
         });
         card.append(img,details,mark); $("content").append(card);
     }
@@ -124,6 +129,13 @@ async function review() {
     offset += data.items.length;
     $("more").hidden = !data.more;
 }
+$("markAll").onclick = run(async () => {
+    const q = {};
+    for (const key of ["camera","date","kind","label","zone"]) q[key] = $(key).value;
+    const {marked} = await (await api("reviewed-all",q,true)).json();
+    await render();
+    $("status").textContent = marked + (marked === 1 ? " item" : " items") + " marked reviewed.";
+});
 $("more").onclick = run(async () => { $("more").disabled = true; try { await review(); } finally { $("more").disabled = false; } });
 async function recordings() {
     const camera = $("camera").value, date = $("date").value, g = version;

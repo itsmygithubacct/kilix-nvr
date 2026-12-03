@@ -180,3 +180,7 @@ video {
 output {
     font-variant-numeric: tabular-nums;
 }
+
+.event.new {
+    border-left: 4px solid #e0b252;
+}

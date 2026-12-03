@@ -50,6 +50,22 @@ class WebTests(unittest.TestCase):
                        (cls.camera, cls.at, str(photo)))
             db.execute("INSERT INTO finding(camera,detector,at,label,score) VALUES(?,'custom',?,'bird',1)",
                        (cls.camera, cls.at))
+            # Review state: the store decides alert or detection from the
+            # camera's own lists, and hides what detection_labels excludes.
+            for ident, label, zone, extra in [
+                    (2, "dog", "", {}),
+                    (3, "person", "", {}),
+                    (4, "dog", "yard", {"alert_labels": "dog"}),
+                    (5, "cat", "", {"detection_labels": "dog", "review_visible": 0}),
+                    (6, "dog", "", {})]:
+                columns = ",".join(["id", "camera", "started", "ended", *extra])
+                db.execute(f"INSERT INTO event({columns}) VALUES({','.join('?' * (4 + len(extra)))})",
+                           (ident, cls.camera, cls.at + ident, cls.at + ident + 2, *extra.values()))
+                db.execute("""INSERT INTO detection(event,at,label,score,x,y,w,h,zone)
+                    VALUES(?,?,?,0.9,1,1,8,8,?)""", (ident, cls.at + ident, label, zone))
+        # A mark the browser kept before the store held review state.
+        with sqlite3.connect(cls.store/"state/web.db") as db:
+            db.execute("INSERT INTO reviewed VALUES('event',6,?,?)", (cls.camera, cls.at + 6))
         folder = cls.store/"segments"/cls.camera
         folder.mkdir(parents=True)
         for delta, color in [(0, "red"), (2, "blue")]:
@@ -122,6 +138,43 @@ class WebTests(unittest.TestCase):
             path = "/api/thumbnail?" + urlencode(dict(kind=item["kind"],id=item["id"]))
             self.assertTrue(self.request(path)[1].startswith(b"\xff\xd8"))
         self.assertEqual(self.request("/api/frame?camera=..")[0].status, 404)
+
+    def test_review_state(self):
+        def items(**filters):
+            data = json.loads(self.request("/api/review?" + urlencode(filters))[1])
+            return {r["id"]: r for r in data["items"] if r["kind"] != "finding"}
+        def stored(ident):
+            with sqlite3.connect(self.store/"state/events.db") as db:
+                return db.execute("SELECT reviewed FROM event WHERE id=?", (ident,)).fetchone()[0]
+        seen = items(camera=self.camera)
+        self.assertNotIn(5, seen)                     # excluded by detection_labels
+        self.assertEqual(seen[2]["kind"], "detection")
+        self.assertEqual(seen[3]["kind"], "detection")  # person outside --required-zone
+        self.assertEqual(seen[4]["kind"], "alert")      # the camera alerts on dogs
+        self.assertTrue(seen[6]["reviewed"])            # migrated from web.db
+        self.assertGreater(stored(6), 0)
+        self.assertFalse(seen[2]["reviewed"])
+        # The CLI and the browser share one mark.
+        subprocess.run([BINARY, "reviewed", "2"], env=self.env, check=True, capture_output=True)
+        self.assertTrue(items(camera=self.camera)[2]["reviewed"])
+        args = {k: str(seen[3][k]) for k in ("at", "id", "kind", "camera")}
+        self.assertEqual(self.request("/api/reviewed", args)[0].status, 200)
+        self.assertGreater(stored(3), 0)
+        self.assertNotIn(3, items(camera=self.camera, reviewed="new"))
+        self.assertEqual(self.request("/api/reviewed", dict(args, reviewed="0"))[0].status, 200)
+        self.assertEqual(stored(3), 0)
+        self.assertIn(3, items(camera=self.camera, reviewed="new"))
+        self.assertEqual(self.request("/api/reviewed", dict(args, at="1"))[0].status, 404)
+        # Mark every new detection on the camera's day; alerts stay new.
+        date = datetime.date.fromtimestamp(self.at).isoformat()
+        res, body = self.request("/api/reviewed-all",
+                                 dict(camera=self.camera, date=date, kind="detection"))
+        self.assertEqual(res.status, 200)
+        self.assertGreaterEqual(json.loads(body)["marked"], 1)
+        self.assertGreater(stored(3), 0)
+        self.assertFalse(items(camera=self.camera)[4]["reviewed"])
+        self.assertEqual(stored(4), 0)
+        self.assertEqual(self.request("/api/reviewed-all", dict(kind="bogus"))[0].status, 400)
 
     def test_timeline_play_export(self):
         q = urlencode(dict(camera=self.camera,date=datetime.date.fromtimestamp(self.at).isoformat()))
