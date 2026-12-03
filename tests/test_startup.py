@@ -253,6 +253,39 @@ sys.exit(0 if valid else 1)
         sweep = self.home / ".config/systemd/user/kilix-nvr-prune.service"
         self.assertIn("EnvironmentFile=-" + str(config / "kilix.env"), sweep.read_text())
 
+    def test_service_status_and_remove_leave_the_recordings(self):
+        self.assertEqual(self.run_nvr("service", "install").returncode, 0)
+        units = self.home / ".config/systemd/user"
+        installed = sorted(p.name for p in units.glob("kilix-nvr*"))
+        self.assertEqual(installed, ["kilix-nvr-prune.service", "kilix-nvr-prune.timer",
+                                     "kilix-nvr.service"])
+        footage = self.home / ".local/gpu_terminal/kilix-nvr/segments/cam1/clip.mkv"
+        footage.parent.mkdir(parents=True)
+        footage.write_bytes(b"recorded")
+        self.calls.write_text("")
+        status = self.run_nvr("service", "status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertIn(["--user", "status", "kilix-nvr.service"], calls)
+        self.assertIn(["--user", "list-timers", "kilix-nvr-prune.timer"], calls)
+        self.assertFalse(any(verb in call for call in calls
+                             for verb in ("stop", "disable", "enable", "start")))
+
+        self.calls.write_text("")
+        removed = self.run_nvr("service", "remove")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        for unit in ("kilix-nvr.service", "kilix-nvr-prune.timer"):
+            self.assertLess(calls.index(["--user", "stop", unit]),
+                            calls.index(["--user", "disable", unit]))
+        self.assertEqual(calls[-1], ["--user", "daemon-reload"])
+        self.assertEqual(list(units.glob("kilix-nvr*")), [])
+        self.assertIn("untouched", removed.stdout)
+        self.assertEqual(footage.read_bytes(), b"recorded")
+        # Removing again is not an error: there is nothing left to stop.
+        again = self.run_nvr("service", "remove")
+        self.assertEqual(again.returncode, 0, again.stderr)
+
     def test_service_manager_errors_survive_an_unusable_policy_store(self):
         self.assertEqual(self.run_nvr("service", "install").returncode, 0)
         self.env["KILIX_NVR_HOME"] = str(self.bin / "systemctl")
