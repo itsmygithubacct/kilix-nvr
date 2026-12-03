@@ -112,7 +112,8 @@ TESTS := $(BUILD_DIR)/test-view_archive $(BUILD_DIR)/test-clip $(BUILD_DIR)/test
 
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
-	relay.py training.py train_ui.py timelapse.py backup.py screensaver.py web.py web_archive.py web_live.py web.html web.js web.css
+	relay.py training.py train_ui.py timelapse.py backup.py screensaver.py web.py web_archive.py web_live.py web.html web.js web.css \
+	mqtt.py
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
 DISPLAY_OUTPUT := $(addprefix $(DISPLAY_DIR)/,$(DISPLAY_FILES)) $(DISPLAY_DIR)/terminal.so \
 	$(DISPLAY_DIR)/frames.so
@@ -234,6 +235,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	sh tests/test_wall_module_objects.sh "$(DISPLAY_DIR)/terminal.so"; \
 	python3 tests/test_archive.py; \
 	$(WALL_TEST_ENV) python3 tests/test_web.py "$(COMMAND)"; \
+	python3 tests/test_mqtt.py; \
 	python3 tests/test_security.py; \
 	python3 tests/test_sweep.py "$(COMMAND)"; \
 	python3 tests/test_yolox_trainer.py; \
