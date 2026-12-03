@@ -184,6 +184,7 @@ static bool test_frames_are_copied_only_while_watched(void)
 {
     enum { READERS = 31 };
     static uint8_t frame[(size_t)WIDTH * HEIGHT * 4u];
+    char camera[64];
     char name[128];
     krtsp_frame *ring = NULL;
     krtsp_frame *readers[READERS] = {NULL};
@@ -193,7 +194,11 @@ static bool test_frames_are_copied_only_while_watched(void)
     uint64_t sequence = 0u;
     const uint8_t *seen;
 
-    CHECK(knvr_run_ring_name("test-run-idle", name, sizeof(name)));
+    /* Per process, like the ring test above: a concurrent run of this
+     * binary must not attach to, count readers on or unlink this ring. */
+    (void)snprintf(camera, sizeof(camera), "test-run-idle-%ld",
+                   (long)getpid());
+    CHECK(knvr_run_ring_name(camera, name, sizeof(name)));
     CHECK(krtsp_frame_init_shared(&ring, name, WIDTH, HEIGHT, 2));
     (void)memset(frame, 0x11, sizeof(frame));
 
