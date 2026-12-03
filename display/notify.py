@@ -22,11 +22,12 @@ from collections import OrderedDict
 from pathlib import Path
 
 import archive
+import notify_mqtt
 
 KINDS = ("motion", "object", "zone", "sound", "custom")
 RULE_KEYS = {"name", "command", "kinds", "cameras", "labels", "zones", "severity",
              "min_score", "cooldown", "timeout"}
-TOP_KEYS = {"poll_seconds", "catch_up_seconds", "notify"}
+TOP_KEYS = {"poll_seconds", "catch_up_seconds", "notify", "mqtt"}
 HOOKS_MAX = 4
 
 
@@ -120,7 +121,11 @@ def load_config(path):
         raise ConfigError("notify must be a list of rules")
     config = dict(poll=number(raw.get("poll_seconds", 1), "poll_seconds", 0.05, 60),
                   catch_up=number(raw.get("catch_up_seconds", 600), "catch_up_seconds"),
-                  rules=[parse_rule(rule, i) for i, rule in enumerate(rules)])
+                  rules=[parse_rule(rule, i) for i, rule in enumerate(rules)], mqtt=None)
+    if raw.get("mqtt") is not None:
+        def error(message):
+            raise ConfigError(message)
+        config["mqtt"] = notify_mqtt.parse(raw["mqtt"], error, private_file)
     return config
 
 
@@ -424,7 +429,27 @@ def describe(config):
     lines = [f"{len(config['rules'])} notification rule(s)"]
     for rule in config["rules"]:
         lines.append(f"  {rule['name']}: {', '.join(rule['kinds'])} -> {rule['command'][0]}")
+    lines.append(notify_mqtt.describe(config["mqtt"]) if config["mqtt"] else "MQTT off")
     return "\n".join(lines)
+
+
+class CameraNames:
+    """Configured cameras, read at most once a minute."""
+
+    def __init__(self):
+        self.names, self.expires, self.problem = set(), 0.0, None
+
+    def __call__(self):
+        if time.monotonic() >= self.expires:
+            self.expires = time.monotonic() + 60
+            try:
+                self.names = set(archive.cameras())
+                self.problem = None
+            except (OSError, ValueError) as exc:
+                if str(exc) != self.problem:
+                    self.problem = str(exc)
+                    log(f"camera definitions unavailable: {exc}")
+        return self.names
 
 
 class Service:
@@ -433,12 +458,23 @@ class Service:
         self.follower = Follower(archive.ROOT / "state/events.db",
                                  archive.ROOT / "state/notify-cursor.json", config["catch_up"])
         self.notifier = Notifier(config["rules"])
+        self.publisher = None
+        if config["mqtt"]:
+            self.publisher = notify_mqtt.Publisher(config["mqtt"], archive.ROOT, CameraNames(), log)
         self.stopping = False
 
     def step(self):
-        changes, occurrences = self.follower.poll()
+        now = time.time()
+        changes, occurrences = self.follower.poll(now)
         self.notifier.handle(occurrences)
         self.notifier.reap()
+        if self.publisher:
+            db = self.follower.connect()
+            try:
+                self.publisher.step(changes, db, now)
+            finally:
+                if db is not None:
+                    db.close()
         self.follower.save_cursor()
         return changes
 
@@ -456,6 +492,8 @@ class Service:
                     problem = str(exc)
                     log(f"event index unavailable: {problem}")
             time.sleep(self.config["poll"])
+        if self.publisher:
+            self.publisher.close()
 
 
 def main():

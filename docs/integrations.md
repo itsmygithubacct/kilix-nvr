@@ -1,8 +1,9 @@
 # Notifications and integrations
 
-`kilix-nvr notify` sends what the recorder finds to other programs. It
-follows the recorder's event index read-only and is a separate process: it
-can be stopped, restarted or misconfigured without affecting recording.
+`kilix-nvr notify` sends what the recorder finds to other programs: hook
+commands and an MQTT broker, with Home Assistant discovery. It follows the
+recorder's event index read-only and is a separate process: it can be
+stopped, restarted or misconfigured without affecting recording.
 
 ```sh
 kilix-nvr notify check            # validate the settings file and list its rules
@@ -111,3 +112,92 @@ occurrences unless it should run twice.
 
 Values come from camera names, zone names and labels, which the operator
 chooses. Quote them in shell scripts.
+
+## MQTT
+
+Add an `mqtt` object to the same file to publish events and camera state to
+a broker. The topics follow Frigate's in spirit, under a prefix of their own
+so the two can share a broker:
+
+```json
+{
+  "mqtt": {
+    "host": "broker.example.invalid",
+    "port": 8883,
+    "tls": true,
+    "ca_file": "/etc/ssl/certs/broker-ca.pem",
+    "username": "kilix",
+    "password_file": "~/.config/kilix-nvr/mqtt-password"
+  }
+}
+```
+
+| setting | default | meaning |
+| --- | --- | --- |
+| `host` | required | broker host name or address |
+| `port` | 1883, or 8883 with TLS | broker port |
+| `tls` | `false` | connect with TLS, checking the certificate and host name |
+| `ca_file` | system trust store | trust only this CA bundle |
+| `cert_file`, `key_file` | none | client certificate for brokers that require one |
+| `username` | none | user name |
+| `password_file` | none | file holding the password |
+| `client_id` | `kilix-nvr` | MQTT client identifier |
+| `topic_prefix` | `kilix` | first topic level |
+| `qos` | 0 | 1 makes each publish wait for the broker's acknowledgement |
+| `keepalive` | 60 | seconds between keepalive pings, 5 to 3600 |
+| `labels` | `["person", "car"]` | object labels that always have a count topic |
+| `active_seconds` | 5 | how recently an object must have been seen to count |
+| `snapshots` | `true` | publish event snapshots |
+| `discovery` | `true` | publish Home Assistant discovery configuration |
+| `discovery_prefix` | `homeassistant` | Home Assistant's discovery prefix |
+| `node_id` | `kilix_nvr` | discovery node and unique ID prefix |
+
+The password file must belong to the recorder's account with mode 0600, and
+so must a client key. The password is read once at start, sent only in the
+MQTT CONNECT packet and never logged or shown by `kilix-nvr notify check`.
+Without `tls` the password and everything published cross the network in
+the clear; use TLS for a broker on another machine.
+
+### Topics
+
+| topic | payload |
+| --- | --- |
+| `kilix/available` | `online`, or `offline` on exit and as the last will (retained) |
+| `kilix/events` | `{"type": "new"\|"update"\|"end", "before": ..., "after": ...}` |
+| `kilix/<camera>/<label>` | number of tracked objects with the label now (retained) |
+| `kilix/<camera>/all` | number of tracked objects now (retained) |
+| `kilix/<camera>/<label>/snapshot` | JPEG of the latest event's best detection (retained) |
+| `kilix/<camera>/motion` | `ON` while the camera has an open event, else `OFF` (retained) |
+| `kilix/<camera>/audio/<class>` | `ON` while the sound class was heard recently (retained) |
+
+Characters other than letters, digits, `_`, `-` and `.` in camera names and
+labels become `_` in topics. Count topics appear for the configured `labels`
+and for every label seen since start; sound topics for every class heard.
+
+An event's `after` has `id`, `camera`, `label` (best object, else loudest
+sound, custom label or `motion`), `kind` (`object`, `sound`, `custom` or
+`motion`), `score`, `top_score`, `start_time`, `end_time` (null while
+open), `labels`, `sounds`, `zones`, `entered_zones`, `severity`,
+`has_snapshot` and `has_clip`. A live or motion custom finding is published
+as a `new` and an `end` with `id` `finding-<n>`, `kind` `custom` and the
+detector as `sub_label`. Times are Unix seconds.
+
+Snapshots are the recorder's PNG converted to JPEG when Pillow is installed,
+and published as PNG otherwise. Only files under the recorder's data
+directory are read.
+
+When the broker is unreachable, the command retries with a backoff of up to
+a minute and logs each distinct failure once. Up to 200 event messages wait
+for the connection to return. With `qos` 0 a message written just before a
+connection drops can still be lost; set `qos` to 1 if every event must
+arrive. After a reconnection all retained state is published again.
+
+### Home Assistant
+
+With `discovery` on, each camera appears in Home Assistant as a device
+with a motion binary sensor, a count sensor and a snapshot camera for each
+label, and a binary sensor for each sound class it has heard. All of them
+are unavailable while `kilix/available` is `offline`. Discovery messages
+are retained, so Home Assistant finds the entities after its own restart.
+Remove a device in Home Assistant and clear its retained `config` topics
+on the broker to forget a camera.

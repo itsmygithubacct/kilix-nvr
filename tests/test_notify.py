@@ -1,6 +1,8 @@
 """Event notifications: the follower, rules and cooldowns, and the command."""
 import json
 import os
+import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +23,8 @@ sys.path.insert(0, str(HERE.parent / "display"))
 sys.path.insert(0, str(HERE))
 
 import notify  # noqa: E402
+import notify_mqtt  # noqa: E402
+from fake_mqtt_broker import Broker  # noqa: E402
 
 
 def fresh_store(folder):
@@ -294,6 +298,266 @@ class CommandTests(unittest.TestCase):
                                  env=env, capture_output=True, text=True)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("must have mode", refused.stderr)
+
+
+def mqtt_settings(port, **extra):
+    raw = dict({"host": "127.0.0.1", "port": port}, **extra)
+    return notify_mqtt.parse(raw, lambda m: (_ for _ in ()).throw(notify.ConfigError(m)),
+                             notify.private_file)
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self):
+        folder = Path(tempfile.mkdtemp(dir=ROOT))
+        self.root = folder
+        self.db = fresh_store(folder)
+        self.broker = Broker()
+        self.addCleanup(self.broker.stop)
+        self.logged = []
+        self.clock = [1000.0]
+        self.now = time.time()
+        self.follower = notify.Follower(self.db, folder / "state/cursor.json")
+        self.publisher = notify_mqtt.Publisher(
+            # QoS 1: each publish returns once the broker has it, so the
+            # broker's state can be checked straight after a step.
+            mqtt_settings(self.broker.port, labels=["person"], qos=1), folder,
+            lambda: {"cam1", "cam 2"}, self.logged.append, clock=lambda: self.clock[0])
+        self.addCleanup(self.publisher.client.close)
+
+    def step(self):
+        changes, _ = self.follower.poll(self.now)
+        db = self.follower.connect()
+        try:
+            self.publisher.step(changes, db, self.now)
+        finally:
+            db.close()
+        return changes
+
+    def events(self):
+        return [json.loads(m[1]) for m in self.broker.published("kilix/events")]
+
+    def test_topics_and_discovery(self):
+        self.step()
+        retained = self.broker.retained
+        self.assertTrue(self.broker.wait(lambda b: "kilix/cam_2/motion" in b.retained))
+        self.assertEqual(retained["kilix/available"], b"online")
+        self.assertEqual(retained["kilix/cam1/person"], b"0")
+        self.assertEqual(retained["kilix/cam1/motion"], b"OFF")
+        config = json.loads(retained["homeassistant/binary_sensor/kilix_nvr/kilix_nvr_cam1_motion/config"])
+        self.assertEqual((config["state_topic"], config["availability_topic"], config["device_class"]),
+                         ("kilix/cam1/motion", "kilix/available", "motion"))
+        self.assertEqual(config["device"]["name"], "cam1")
+        count = json.loads(retained["homeassistant/sensor/kilix_nvr/kilix_nvr_cam1_person_count/config"])
+        self.assertEqual(count["state_topic"], "kilix/cam1/person")
+        camera = json.loads(retained["homeassistant/camera/kilix_nvr/kilix_nvr_cam1_person_snapshot/config"])
+        self.assertEqual(camera["topic"], "kilix/cam1/person/snapshot")
+
+        picture = self.root / "snapshots/shot.png"
+        picture.parent.mkdir()
+        from PIL import Image
+        Image.new("RGB", (32, 24), "green").save(picture)
+        event = open_event(self.db, "cam1", self.now)
+        detect(self.db, event, self.now, "person", 0.9)
+        detect(self.db, event, self.now, "dog", 0.8, boxed=False)
+        write(self.db, """INSERT INTO object(event,track,camera,label,score,first_seen,last_seen)
+                          VALUES(?,1,'cam1','person',0.9,?,?)""", event, self.now, self.now)
+        write(self.db, """INSERT INTO object(event,track,camera,label,score,first_seen,last_seen)
+                          VALUES(?,2,'cam1','cat',0.7,?,?)""", event, self.now, self.now)
+        write(self.db, "INSERT INTO snapshot(event,camera,at,label,score,path) VALUES(?,?,?,?,?,?)",
+              event, "cam1", self.now, "person", 0.9, str(picture))
+        self.step()
+        self.assertEqual(retained["kilix/cam1/person"], b"1")
+        self.assertEqual(retained["kilix/cam1/cat"], b"1")
+        self.assertEqual(retained["kilix/cam1/all"], b"2")
+        self.assertEqual(retained["kilix/cam1/motion"], b"ON")
+        self.assertEqual(retained["kilix/cam1/audio/dog"], b"ON")
+        self.assertIn("homeassistant/sensor/kilix_nvr/kilix_nvr_cam1_cat_count/config", retained)
+        self.assertIn("homeassistant/binary_sensor/kilix_nvr/kilix_nvr_cam1_sound_dog/config", retained)
+        self.assertTrue(retained["kilix/cam1/person/snapshot"].startswith(b"\xff\xd8"))
+        new, = self.events()
+        self.assertEqual((new["type"], new["before"], new["after"]["id"], new["after"]["label"],
+                          new["after"]["has_snapshot"]), ("new", None, str(event), "person", True))
+        snapshots = len(self.broker.published("kilix/cam1/person/snapshot"))
+        published = len(self.broker.published())
+        self.step()
+        self.assertEqual(len(self.broker.published()), published)
+
+        write(self.db, "UPDATE event SET ended=? WHERE id=?", int(self.now) + 4, event)
+        self.step()
+        self.assertEqual([e["type"] for e in self.events()], ["new", "update", "end"])
+        self.assertEqual(retained["kilix/cam1/person"], b"0")
+        self.assertEqual(retained["kilix/cam1/motion"], b"OFF")
+        self.assertEqual(retained["kilix/cam1/audio/dog"], b"OFF")
+        self.assertEqual(len(self.broker.published("kilix/cam1/person/snapshot")), snapshots)
+
+        outside = ROOT / "outside.png"
+        Image.new("RGB", (8, 8)).save(outside)
+        other = open_event(self.db, "cam1", self.now)
+        detect(self.db, other, self.now, "person", 0.9)
+        write(self.db, "INSERT INTO snapshot(event,camera,at,label,score,path) VALUES(?,?,?,?,?,?)",
+              other, "cam1", self.now, "person", 0.9, str(outside))
+        self.step()
+        self.assertEqual(len(self.broker.published("kilix/cam1/person/snapshot")), snapshots)
+
+        self.publisher.close()
+        self.assertTrue(self.broker.wait(lambda b: b.disconnects == 1))
+        self.assertEqual(retained["kilix/available"], b"offline")
+
+    def test_reconnects_and_keeps_events(self):
+        self.step()
+        self.broker.drop_clients()
+        event = open_event(self.db, "cam1", self.now)
+        deadline = time.monotonic() + 5
+        while self.publisher.client.connected and time.monotonic() < deadline:
+            self.step()
+            time.sleep(0.02)
+        self.assertFalse(self.publisher.client.connected)
+        self.assertEqual(self.logged[-1].split(";")[0], "MQTT: lost the connection to the broker")
+        self.clock[0] += 1
+        self.step()
+        self.assertTrue(self.publisher.client.connected)
+        self.assertTrue(self.broker.wait(lambda b: len(b.connects) == 2))
+        self.assertEqual([e["after"]["id"] for e in self.events()], [str(event)])
+        topics = [m[0] for m in self.broker.published()]
+        self.assertEqual(topics.count("kilix/available"), 2)
+        self.assertEqual(topics.count("kilix/cam1/motion"), 2)
+
+    def test_unreachable_broker_backs_off(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        publisher = notify_mqtt.Publisher(mqtt_settings(port), self.root, set, self.logged.append,
+                                          clock=lambda: self.clock[0])
+        for _ in range(3):
+            publisher.step([("new", None, {"id": "1"})], None, self.now)
+        self.assertEqual(len(self.logged), 1)
+        self.assertEqual(publisher.backoff, 2.0)
+        self.assertEqual(len(publisher.queue), 3)
+
+
+class MqttConfigTests(unittest.TestCase):
+    def config(self, mqtt, secret="hunter2-secret", secret_mode=0o600):
+        folder = Path(tempfile.mkdtemp(dir=ROOT))
+        password = folder / "password"
+        password.write_text(secret + "\n")
+        password.chmod(secret_mode)
+        mqtt = {k: (str(password) if v == "PASSWORD" else v) for k, v in mqtt.items()}
+        path = folder / "notify.json"
+        path.write_text(json.dumps({"mqtt": mqtt}))
+        path.chmod(0o600)
+        return path
+
+    def test_password_file(self):
+        path = self.config({"host": "broker.example.invalid", "tls": True, "username": "nvr",
+                            "password_file": "PASSWORD"})
+        config = notify.load_config(path)
+        self.assertEqual(config["mqtt"]["password"], "hunter2-secret")
+        self.assertEqual(config["mqtt"]["port"], 8883)
+        shown = subprocess.run([BINARY, "notify", "--config", str(path), "check"], env=ENV,
+                               capture_output=True, text=True, check=True).stdout
+        self.assertIn("MQTT broker broker.example.invalid:8883 over TLS, user nvr with a password",
+                      shown)
+        self.assertNotIn("hunter2", shown)
+
+    def test_refused(self):
+        for mqtt, mode, words in [
+            ({"host": "b", "username": "nvr", "password_file": "PASSWORD"}, 0o640, "mode 0600"),
+            ({"host": "b", "password_file": "PASSWORD"}, 0o600, "needs mqtt.username"),
+            ({"port": 1883}, 0o600, "mqtt.host"),
+            ({"host": "b", "topic_prefix": "a/#"}, 0o600, "topic_prefix"),
+            ({"host": "b", "ca_file": "/etc/ssl/ca.pem"}, 0o600, "tls"),
+            ({"host": "b", "qos": 2}, 0o600, "qos"),
+            ({"host": "b", "pasword_file": "x"}, 0o600, "unknown setting pasword_file"),
+        ]:
+            with self.assertRaises(notify.ConfigError) as caught:
+                notify.load_config(self.config(mqtt, secret_mode=mode))
+            self.assertIn(words, str(caught.exception))
+            self.assertNotIn("hunter2", str(caught.exception))
+
+
+class MqttCommandTests(unittest.TestCase):
+    def run_command(self, port, subscribe=None):
+        home = Path(tempfile.mkdtemp(dir=ROOT))
+        env = dict(ENV, KILIX_NVR_HOME=str(home / "nvr"))
+        db = fresh_store(home / "nvr")
+        password = home / "password"
+        password.write_text("s3cret-for-broker\n")
+        password.chmod(0o600)
+        config = home / "notify.json"
+        config.write_text(json.dumps({"poll_seconds": 0.1, "mqtt": {
+            "host": "127.0.0.1", "port": port, "username": "nvr",
+            "password_file": str(password), "keepalive": 5}}))
+        config.chmod(0o600)
+        process = subprocess.Popen([BINARY, "notify", "--config", str(config)], env=env,
+                                   stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not (home / "nvr/state/notify-cursor.json").exists() and \
+                    time.monotonic() < deadline:
+                time.sleep(0.05)
+            if subscribe:
+                subscribe()
+            event = open_event(db, "cam1", int(time.time()))
+            detect(db, event, int(time.time()), "person", 0.9)
+            return process, event
+        except BaseException:
+            process.kill()
+            raise
+
+    def stop(self, process):
+        process.terminate()
+        _, errors = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, errors)
+        self.assertNotIn("s3cret", errors)
+        return errors
+
+    def test_publishes_through_the_command(self):
+        broker = Broker(users={"nvr": "s3cret-for-broker"})
+        self.addCleanup(broker.stop)
+        process, event = self.run_command(broker.port)
+        try:
+            self.assertTrue(broker.wait(lambda b: any(m[0] == "kilix/events" for m in b.messages)))
+        finally:
+            errors = self.stop(process)
+        self.assertIn("connected to the MQTT broker", errors)
+        self.assertEqual(json.loads(broker.published("kilix/events")[0][1])["after"]["id"], str(event))
+        self.assertEqual(broker.retained["kilix/available"], b"offline")
+        self.assertEqual(broker.disconnects, 1)
+        self.assertEqual(broker.connects[0]["will"], ("kilix/available", b"offline", True))
+
+    @unittest.skipUnless(shutil.which("mosquitto") and shutil.which("mosquitto_sub"),
+                         "mosquitto is not installed")
+    def test_real_broker(self):
+        folder = Path(tempfile.mkdtemp(dir=ROOT))
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        (folder / "m.conf").write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\n")
+        broker = subprocess.Popen(["mosquitto", "-c", str(folder / "m.conf")],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(broker.wait)
+        self.addCleanup(broker.terminate)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+        listener = []
+
+        def subscribe():
+            listener.append(subprocess.Popen(
+                ["mosquitto_sub", "-h", "127.0.0.1", "-p", str(port), "-t", "kilix/events",
+                 "-C", "1", "-W", "15"], stdout=subprocess.PIPE, text=True))
+            time.sleep(0.5)
+        process, event = self.run_command(port, subscribe)
+        try:
+            line = listener[0].communicate(timeout=20)[0]
+        finally:
+            self.stop(process)
+        self.assertEqual(json.loads(line)["after"]["id"], str(event))
 
 
 if __name__ == "__main__":

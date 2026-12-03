@@ -73,7 +73,7 @@ kilix-nvr service install
 | `kilix-nvr cameras` / `check NAME` | What each camera is doing; verify fresh video without recording. |
 | `kilix-nvr view [NAME]` | One camera, or every configured camera in a grid (`g`, Tab, `q`). |
 | `kilix-nvr web` | Open the optional [browser interface](docs/web.md) for live cameras, review, playback and MP4 export. |
-| `kilix-nvr notify` | Run hooks for motion, objects, zones, sound and custom findings, with filters and cooldowns ([integrations](docs/integrations.md)). |
+| `kilix-nvr notify` | Run hooks and publish MQTT with Home Assistant discovery for motion, objects, zones, sound and custom findings ([integrations](docs/integrations.md)). |
 | `kilix-nvr run [NAME...]` / `watch NAME` | Run camera policies until stopped, or one camera in the foreground. |
 | `kilix-nvr service install` | Install the user recorder service and the hourly retention timer. |
 | `kilix-nvr events` / `review` / `play` / `clip` / `objects` | Query, browse, play back and cut events, and list their tracked objects. |
@@ -160,7 +160,7 @@ The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yol
 - [docs/configuration.md](docs/configuration.md): dependencies, where
   inference runs, data locations and the camera secret file.
 - [docs/integrations.md](docs/integrations.md): event notifications through
-  hook commands.
+  hook commands and MQTT, with Home Assistant discovery.
 
 ## Related repositories
 
