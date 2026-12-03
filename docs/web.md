@@ -17,7 +17,7 @@ Pillow for live JPEG encoding, the installed recorder display library and
 FFmpeg/ffprobe for archived media. The recorder and browser service must
 share the same recorder account, data directories and shared-memory namespace.
 The web process reads the recorder's event index. It keeps salted scrypt
-password hashes, session token digests and review marks in private
+password hashes, session and API token digests and review marks in private
 `state/web.db` under `KILIX_NVR_HOME`.
 
 ## Run at login
@@ -88,3 +88,60 @@ recorder.example {
   space under the recorder's state directory for the encoded parts and MP4.
   Files are removed when the request finishes. The newest segment becomes
   available once it passes the archive adapter's 65-second age threshold.
+
+## JSON API
+
+The same listener serves a read-only JSON API under `/api/v1/` for scripts
+and home automation. Every route is `GET` and nothing changes the recorder.
+Create a token for each client; it is printed once and only its digest is
+kept in `state/web.db`.
+
+```sh
+kilix-nvr web token add home-assistant   # prints the token
+kilix-nvr web token list                 # names and creation times
+kilix-nvr web token remove home-assistant
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8971/api/v1/events?limit=10
+```
+
+A browser session also works, so the routes can be opened while signed in.
+`kilix-nvr web` starts once a login or a token exists.
+
+| route | returns |
+| --- | --- |
+| `/api/v1/cameras` | `[{"name", "latest_url"}]` |
+| `/api/v1/cameras/NAME/latest.jpg` | the camera's current preview frame |
+| `/api/v1/events` | `{"items": [...], "more": bool}`, newest first |
+| `/api/v1/events/ID` | one event with its tracked `objects` and linked `findings` |
+| `/api/v1/events/ID/snapshot.jpg` | full-size snapshot, else the still or a frame of its footage |
+| `/api/v1/events/ID/clip.mp4` | H.264 MP4 of the event's retained footage, to now while open |
+| `/api/v1/findings` | custom detector findings, `{"items": [...], "more": bool}` |
+| `/api/v1/findings/ID/snapshot.jpg` | the finding's labelled frame or footage |
+
+Events have the fields of the MQTT `kilix/events` messages
+([integrations](integrations.md#topics)) plus `snapshot_url` and
+`clip_url`. Filter `/api/v1/events` with `camera`, `label`, `zone`,
+`severity`, `after` and `before` (Unix seconds, start time), and
+`/api/v1/findings` with `camera`, `detector`, `label`, `after` and
+`before`. Page with `limit` (1 to 1000, default 100) and `offset`; `more`
+is true when another page exists. Clip exports share the two-export limit
+with the browser, so a third answers 429.
+
+### Listening address
+
+The listener binds to 127.0.0.1 unless `--bind ADDRESS` names another IP
+address. Off loopback it serves only HTTPS, and needs `--tls-cert FILE` and
+`--tls-key FILE`. Session cookies are then marked Secure. Every API request
+needs a token or a session wherever the listener is bound.
+
+```sh
+kilix-nvr web --bind 192.0.2.10 --tls-cert /path/fullchain.pem --tls-key /path/key.pem
+```
+
+`--api-without-token` lets any client of a loopback listener read the API
+without a token, for a client on the recorder itself. Other accounts on the
+same machine can then read events, pictures and footage, and so can anyone
+reaching a reverse proxy that forwards to the listener. Do not combine it
+with a proxy. The option is refused with a non-loopback `--bind`, and the
+browser interface still requires a login.
+
+Options given before `install-service` are kept in the user service.

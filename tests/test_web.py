@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import secrets
+import ssl
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from urllib.parse import urlencode
 from PIL import Image
 
 BINARY = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 class WebTests(unittest.TestCase):
@@ -169,14 +171,146 @@ class WebTests(unittest.TestCase):
         res.close()
         conn.close()
 
+    def api(self, path, token=None, cookie=False, method="GET"):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        headers = {"Authorization": "Bearer " + token} if token else {}
+        if cookie:
+            headers["Cookie"] = self.cookie
+        conn.request(method, path, headers=headers)
+        result = conn.getresponse()
+        body = result.read()
+        conn.close()
+        return result, body
+
+    def token(self, change, name, check=True):
+        return subprocess.run([BINARY, "web", "token", change, name], env=self.env, text=True,
+                              capture_output=True, check=check).stdout.strip()
+
+    def test_api(self):
+        res, _ = self.api("/api/v1/events")
+        self.assertEqual(res.status, 401)
+        self.assertIn("Bearer", res.getheader("WWW-Authenticate"))
+        token = self.token("add", "home-assistant")
+        self.assertGreaterEqual(len(token), 40)
+        self.assertNotIn(token.encode(), (self.store/"state/web.db").read_bytes())
+        listed = subprocess.run([BINARY, "web", "token", "list"], env=self.env, text=True,
+                                capture_output=True, check=True).stdout
+        self.assertIn("home-assistant", listed)
+        self.assertNotIn(token, listed)
+        self.assertEqual(self.api("/api/v1/events", token+"x")[0].status, 401)
+        self.assertEqual(self.api("/api/v1/events", method="POST", token=token)[0].status, 405)
+        self.assertEqual(self.api("/api/cameras", token)[0].status, 401)
+
+        cameras = json.loads(self.api("/api/v1/cameras", token)[1])
+        self.assertEqual(cameras, [dict(name=self.camera,
+                                        latest_url=f"/api/v1/cameras/{self.camera}/latest.jpg")])
+        listing = json.loads(self.api("/api/v1/events", token)[1])
+        self.assertFalse(listing["more"])
+        event, = listing["items"]
+        self.assertEqual((event["id"], event["camera"], event["label"], event["kind"],
+                          event["zones"], event["start_time"], event["end_time"],
+                          event["has_snapshot"]),
+                         ("1", self.camera, "car", "object", ["yard"], self.at, self.at+4, True))
+        for query, count in [("camera=other", 0), ("label=car", 1), ("label=bus", 0),
+                             ("zone=yard", 1), (f"after={self.at+1}", 0),
+                             (f"before={self.at+1}", 1), ("limit=1", 1)]:
+            items = json.loads(self.api("/api/v1/events?"+query, token)[1])["items"]
+            self.assertEqual(len(items), count, query)
+        for query in ("limit=0", "limit=1001", "offset=-1", "after=x"):
+            self.assertEqual(self.api("/api/v1/events?"+query, token)[0].status, 400, query)
+        self.assertEqual(json.loads(self.api("/api/v1/events", cookie=True)[1])["items"][0]["id"], "1")
+
+        detail = json.loads(self.api("/api/v1/events/1", token)[1])
+        self.assertEqual(detail["snapshot_url"], "/api/v1/events/1/snapshot.jpg")
+        self.assertEqual(self.api("/api/v1/events/999", token)[0].status, 404)
+        self.assertEqual(self.api("/api/v1/events/1/other", token)[0].status, 404)
+        res, picture = self.api("/api/v1/events/1/snapshot.jpg", token)
+        self.assertEqual(res.getheader("Content-Type"), "image/jpeg")
+        out = self.root/"api-snapshot.jpg"
+        out.write_bytes(picture)
+        with Image.open(out) as image:
+            self.assertEqual(image.size, (64, 48))
+        finding, = json.loads(self.api("/api/v1/findings?detector=custom", token)[1])["items"]
+        self.assertEqual((finding["label"], finding["sub_label"]), ("bird", "custom"))
+        self.assertFalse(json.loads(self.api("/api/v1/findings?label=cat", token)[1])["items"])
+        res, picture = self.api(finding["snapshot_url"], token)
+        self.assertEqual(res.status, 200)
+        self.assertTrue(picture.startswith(b"\xff\xd8"))
+        res, movie = self.api("/api/v1/events/1/clip.mp4", token)
+        self.assertEqual((res.status, res.getheader("Content-Type")), (200, "video/mp4"))
+        self.assertIn(b"ftyp", movie[:32])
+        self.assertEqual(self.api("/api/v1/cameras/..%2F/latest.jpg", token)[0].status, 404)
+
+        self.token("remove", "home-assistant")
+        self.assertEqual(self.api("/api/v1/events", token)[0].status, 401)
+        self.assertNotEqual(subprocess.run([BINARY, "web", "token", "remove", "home-assistant"],
+                                           env=self.env, capture_output=True).returncode, 0)
+
+    def serve(self, *options):
+        proc = subprocess.Popen([BINARY, "web", "--port", "0", *options], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stderr.close)
+        line = proc.stdout.readline()
+        return line, int(line.rsplit(b":", 1)[1])
+
+    def test_listener_choices(self):
+        for options, words in [
+            (["--bind", "192.0.2.1"], "needs --tls-cert"),
+            (["--bind", "localhost"], "IP address"),
+            (["--bind", "192.0.2.1", "--api-without-token", "--tls-cert", "c", "--tls-key", "k"],
+             "only for a loopback"),
+            (["--tls-cert", "c"], "go together"),
+        ]:
+            run = subprocess.run([BINARY, "web", *options], env=self.env, text=True,
+                                 capture_output=True)
+            self.assertNotEqual(run.returncode, 0, options)
+            self.assertIn(words, run.stderr, options)
+
+        _, port = self.serve("--api-without-token")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        conn.request("GET", "/api/v1/cameras")
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.request("GET", "/api/cameras")
+        self.assertEqual(conn.getresponse().status, 401)
+        conn.close()
+
+        from tls_camera import CA, FIXTURES
+        token = self.token("add", "tls-client")
+        self.addCleanup(self.token, "remove", "tls-client", False)
+        line, port = self.serve("--tls-cert", str(FIXTURES/"good.pem"),
+                                "--tls-key", str(FIXTURES/"good.key"))
+        self.assertTrue(line.startswith(b"Listening at https://127.0.0.1:"))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(CA))
+        conn = http.client.HTTPSConnection("localhost", port, timeout=15, context=context)
+        conn.request("GET", "/api/v1/cameras", headers={"Authorization": "Bearer "+token})
+        self.assertEqual(conn.getresponse().status, 200)
+        conn.close()
+        plain = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        with self.assertRaises((http.client.HTTPException, OSError)):
+            plain.request("GET", "/api/v1/cameras")
+            plain.getresponse()
+        plain.close()
+        login = http.client.HTTPSConnection("localhost", port, timeout=15, context=context)
+        login.request("POST", "/api/login", json.dumps({"name": "operator", "password": self.password}),
+                      {"X-Kilix-Request": "1"})
+        self.assertIn("Secure", login.getresponse().getheader("Set-Cookie"))
+        login.close()
+
     def test_service(self):
         stub = self.root/"systemctl"
         stub.write_text("#!/bin/sh\nexit 0\n")
         stub.chmod(0o700)
         env = dict(self.env, PATH=str(self.root)+":"+self.env["PATH"])
-        subprocess.run([BINARY,"web","--secure-cookie","install-service"],env=env,check=True)
+        subprocess.run([BINARY,"web","--secure-cookie","--api-without-token","install-service"],
+                       env=env,check=True)
         unit = self.root/"config/systemd/user/kilix-nvr-web.service"
         self.assertIn("--secure-cookie",unit.read_text())
+        self.assertIn('"--bind" "127.0.0.1"',unit.read_text())
+        self.assertIn('"--api-without-token"',unit.read_text())
         self.assertIn(str(self.store),unit.read_text())
 
 

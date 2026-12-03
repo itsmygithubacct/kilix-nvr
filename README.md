@@ -72,7 +72,7 @@ kilix-nvr service install
 | `kilix-nvr add NAME` / `set NAME k=v...` | Add policy for a camera from `cameras.conf`, or change any capability. |
 | `kilix-nvr cameras` / `check NAME` | What each camera is doing; verify fresh video without recording. |
 | `kilix-nvr view [NAME]` | One camera, or every configured camera in a grid (`g`, Tab, `q`). |
-| `kilix-nvr web` | Open the optional [browser interface](docs/web.md) for live cameras, review, playback and MP4 export. |
+| `kilix-nvr web` | Open the optional [browser interface](docs/web.md) for live cameras, review, playback and MP4 export, with a read-only JSON API. |
 | `kilix-nvr notify` | Run hooks and publish MQTT with Home Assistant discovery for motion, objects, zones, sound and custom findings ([integrations](docs/integrations.md)). |
 | `kilix-nvr run [NAME...]` / `watch NAME` | Run camera policies until stopped, or one camera in the foreground. |
 | `kilix-nvr service install` | Install the user recorder service and the hourly retention timer. |

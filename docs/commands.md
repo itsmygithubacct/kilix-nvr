@@ -14,6 +14,7 @@ kilix-nvr watch     <name>          # run one camera, honouring its config
 kilix-nvr web user NAME             # create a browser login or reset its password
 kilix-nvr web                       # serve the browser UI on loopback, port 8971
 kilix-nvr web install-service       # enable the optional web user service
+kilix-nvr web token add|remove|list [NAME]  # read-only JSON API tokens
 kilix-nvr notify [check]            # hooks and MQTT for events (docs/integrations.md)
 kilix-nvr notify install-service    # enable the optional notification user service
 kilix-nvr events    [--since ...]   # query what happened
@@ -181,6 +182,7 @@ USB Coral"); `serve --status` says what it has loaded.
 
 ## Browser interface
 
-Use `kilix-nvr web --port PORT` to change the loopback port. Place options
-before `install-service` to persist them. See [Browser access](web.md) for
+Use `kilix-nvr web --port PORT` to change the loopback port, and `--bind`
+with `--tls-cert` and `--tls-key` to serve HTTPS on another address. Place
+options before `install-service` to persist them. See [Browser access](web.md) for
 HTTPS proxy setup, live view, review filters, recordings and MP4 export.

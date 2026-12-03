@@ -92,7 +92,8 @@ def media_path(path):
     return file
 
 
-def thumbnail(kind, ident):
+def thumbnail(kind, ident, width=320):
+    """A JPEG of an event or finding, `width` pixels wide or full size for None."""
     with index() as db:
         if not db:
             raise FileNotFoundError
@@ -103,22 +104,22 @@ def thumbnail(kind, ident):
                 drawn = archive.drawn_frame(camera, at)
                 path, offset = (drawn, 0) if drawn else archive.footage_at(camera, at)
                 if path:
-                    return picture(media_path(path), offset)
+                    return picture(media_path(path), offset, width)
         else:
             if has_table(db, "snapshot"):
                 row = db.execute("""SELECT s.path FROM snapshot s JOIN event e ON e.id=s.event
                     AND e.camera=s.camera AND s.at>=e.started WHERE e.id=?""", (ident,)).fetchone()
                 if row and Path(row[0]).is_file():
-                    return picture(media_path(row[0]), 0)
+                    return picture(media_path(row[0]), 0, width)
             for path, in db.execute("""SELECT path FROM media WHERE event=?
                     AND kind IN ('clip','still') ORDER BY kind='still' DESC""", (ident,)):
                 if Path(path).is_file():
-                    return picture(media_path(path), 0)
+                    return picture(media_path(path), 0, width)
             row = db.execute("SELECT camera,started FROM event WHERE id=?", (ident,)).fetchone()
             if row:
                 path, offset = archive.footage_at(*row)
                 if path:
-                    return picture(media_path(path), offset)
+                    return picture(media_path(path), offset, width)
     raise FileNotFoundError("Picture unavailable")
 
 
@@ -127,8 +128,9 @@ def ffmpeg(*args, **kwargs):
                           stderr=subprocess.DEVNULL, check=True, timeout=300, **kwargs)
 
 
-def picture(path, offset):
-    data = ffmpeg("-ss", str(offset), "-i", path, "-frames:v", "1", "-vf", "scale=320:-2",
+def picture(path, offset, width=320):
+    scale = ["-vf", f"scale={width}:-2"] if width else []
+    data = ffmpeg("-ss", str(offset), "-i", path, "-frames:v", "1", *scale,
                   "-threads", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-",
                   stdout=subprocess.PIPE).stdout
     if not data:

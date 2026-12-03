@@ -3,11 +3,14 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
 import shutil
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -20,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import archive
+import web_api
 import web_archive as media
 import web_live
 
@@ -43,6 +47,8 @@ def initialize():
             CREATE TABLE IF NOT EXISTS session(token BLOB PRIMARY KEY,name TEXT,expires INTEGER);
             CREATE TABLE IF NOT EXISTS reviewed(type TEXT,id INTEGER,camera TEXT,at INTEGER,
                 PRIMARY KEY(type,id,camera,at));
+            CREATE TABLE IF NOT EXISTS token(name TEXT PRIMARY KEY,digest BLOB UNIQUE,
+                created INTEGER);
         """)
 
 
@@ -64,6 +70,28 @@ def token_hash(token):
     return hashlib.sha256(token.encode()).digest()
 
 
+def add_token(name):
+    """A new API token for `name`, shown once; only its digest is kept."""
+    if not name.strip() or len(name) > 128 or any(ord(c) < 32 for c in name):
+        raise ValueError("Name the token with up to 128 printable characters")
+    token = secrets.token_urlsafe(32)
+    with closing(database()) as db, db:
+        db.execute("INSERT OR REPLACE INTO token VALUES(?,?,?)",
+                   (name, token_hash(token), int(time.time())))
+    return token
+
+
+def remove_token(name):
+    with closing(database()) as db, db:
+        if not db.execute("DELETE FROM token WHERE name=?", (name,)).rowcount:
+            raise ValueError(f"No token named {name}")
+
+
+def tokens():
+    with closing(database()) as db:
+        return db.execute("SELECT name,created FROM token ORDER BY name").fetchall()
+
+
 def login(name, password):
     with closing(database()) as db, db:
         row = db.execute("SELECT salt,hash FROM user WHERE name=?", (name,)).fetchone()
@@ -77,16 +105,35 @@ def login(name, password):
         return token if inserted.rowcount else None
 
 
+def loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        raise ValueError("--bind takes an IP address") from None
+
+
 class Server(ThreadingHTTPServer):
-    def __init__(self, address, secure=False, zones=()):
+    def __init__(self, address, secure=False, zones=(), tls=None, open_api=False):
         self.inventory_lock = threading.Lock()
         self.inventory = []
         self.inventory_expires = 0
-        self.secure = secure
+        self.secure = secure or tls is not None
         self.zones = set(zones)
         self.encoders = threading.BoundedSemaphore(2)
         self.logins = threading.BoundedSemaphore(2)
+        self.open_api = open_api
+        self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
         super().__init__(address, Handler)
+        if tls is not None:
+            # The handshake runs in the request's thread, under its timeout,
+            # so a client that never finishes it cannot hold up accept().
+            self.socket = tls.wrap_socket(self.socket, server_side=True,
+                                          do_handshake_on_connect=False)
+
+    def handle_error(self, request, client_address):
+        # A client that drops or fails the TLS handshake is not a server fault.
+        if not isinstance(sys.exc_info()[1], (ssl.SSLError, ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
 
     def cameras(self):
         with self.inventory_lock:
@@ -128,6 +175,18 @@ class Handler(BaseHTTPRequestHandler):
         with closing(database()) as db:
             return db.execute("SELECT name FROM session WHERE token=? AND expires>?",
                               (self.token(), time.time())).fetchone()
+
+    def api_client(self):
+        """A bearer token, a browser session or, when the operator chose
+        it, any client of a loopback listener."""
+        if self.server.open_api:
+            return True
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and token.strip():
+            with closing(database()) as db:
+                return db.execute("SELECT 1 FROM token WHERE digest=?",
+                                  (token_hash(token.strip()),)).fetchone() is not None
+        return self.signed_in() is not None
 
     def cookie(self, value, age):
         return (f"kilix_session={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict"
@@ -182,15 +241,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
     def recording(self, route, camera, q):
+        at = float(q["start"])
+        source = q["source"] if route == "/api/play" else ""
+        end = at + 1 if route == "/api/play" else float(q["end"])
+        disposition = "inline" if route == "/api/play" else 'attachment; filename="recording.mp4"'
+        return self.send_export(camera, at, end, source, disposition)
+
+    def send_export(self, camera, at, end, source, disposition):
         if not self.server.encoders.acquire(False):
             return self.reply("Another export is running. Try again shortly.", status=429)
         try:
             with tempfile.TemporaryDirectory(dir=archive.ROOT / "state") as tmp:
-                at = float(q["start"])
-                source = q["source"] if route == "/api/play" else ""
-                end = at + 1 if route == "/api/play" else float(q["end"])
                 output = media.export(camera, at, end, Path(tmp), source)
-                disposition = "inline" if route == "/api/play" else 'attachment; filename="recording.mp4"'
                 with output.open("rb") as f:
                     self.headers_for(200, "video/mp4", output.stat().st_size,
                                      **{"Content-Disposition": disposition})
@@ -206,6 +268,13 @@ class Handler(BaseHTTPRequestHandler):
         if not post and route in FILES:
             file, mime = FILES[route]
             return self.reply((ASSETS / file).read_bytes(), mime)
+        if route.startswith("/api/v1/"):
+            if post:
+                return self.reply("The API is read-only", status=405, Allow="GET")
+            if not self.api_client():
+                return self.reply("Token required", status=401,
+                                  **{"WWW-Authenticate": 'Bearer realm="kilix-nvr"'})
+            return web_api.dispatch(self, route, q)
         if post:
             if self.headers.get("X-Kilix-Request") != "1":
                 return self.reply("Request header required", status=403)
@@ -249,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_api(self, post):
         try:
             self.dispatch(post)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError):
             pass
         except FileNotFoundError:
             self.reply("Media unavailable", status=404)
@@ -273,9 +342,15 @@ def install(args):
             raise ValueError("Control character in service configuration")
         return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
 
-    command = [os.environ["KILIX_NVR_EXECUTABLE"], "web", "--port", str(args.port)]
+    command = [os.environ["KILIX_NVR_EXECUTABLE"], "web", "--port", str(args.port),
+               "--bind", args.bind]
     if args.secure_cookie:
         command.append("--secure-cookie")
+    if args.tls_cert:
+        command += ["--tls-cert", str(Path(args.tls_cert).resolve()),
+                    "--tls-key", str(Path(args.tls_key).resolve())]
+    if args.api_without_token:
+        command.append("--api-without-token")
     for zone in args.required_zone:
         command.extend(["--required-zone", zone])
     unit = units / "kilix-nvr-web.service"
@@ -293,9 +368,17 @@ def main():
     p.add_argument("--port", type=int, default=8971)
     p.add_argument("--secure-cookie", action="store_true", help="HTTPS reverse proxy")
     p.add_argument("--required-zone", action="append", default=[], help="restrict person/car alerts")
+    p.add_argument("--bind", default="127.0.0.1", help="listen address (default 127.0.0.1)")
+    p.add_argument("--tls-cert", help="serve HTTPS with this certificate chain")
+    p.add_argument("--tls-key", help="private key for --tls-cert")
+    p.add_argument("--api-without-token", action="store_true",
+                   help="let loopback clients read /api/v1/ without a token")
     sub = p.add_subparsers(dest="action")
     sub.add_parser("user", help="create user or reset password").add_argument("name")
-    sub.add_parser("install-service", help="enable the loopback web user service")
+    token = sub.add_parser("token", help="manage read-only API tokens")
+    token.add_argument("change", choices=["add", "remove", "list"])
+    token.add_argument("name", nargs="?")
+    sub.add_parser("install-service", help="enable the web user service")
     args = p.parse_args()
     os.umask(0o077)
     initialize()
@@ -305,13 +388,40 @@ def main():
             raise ValueError("Passwords differ")
         set_user(args.name, password)
         return
+    if args.action == "token":
+        if args.change == "list":
+            for name, created in tokens():
+                print(f"{name}\t{time.strftime('%Y-%m-%d %H:%M', time.localtime(created))}")
+            return
+        if not args.name:
+            raise ValueError(f"kilix-nvr web token {args.change} NAME")
+        if args.change == "add":
+            print(add_token(args.name))
+        else:
+            remove_token(args.name)
+        return
     with closing(database()) as db:
-        if not db.execute("SELECT 1 FROM user LIMIT 1").fetchone():
-            raise ValueError("Create a local login with kilix-nvr web user NAME")
+        if not db.execute("SELECT 1 FROM user UNION ALL SELECT 1 FROM token LIMIT 1").fetchone():
+            raise ValueError("Create a local login with kilix-nvr web user NAME "
+                             "or an API token with kilix-nvr web token add NAME")
+    if bool(args.tls_cert) != bool(args.tls_key):
+        raise ValueError("--tls-cert and --tls-key go together")
+    local = loopback(args.bind)
+    if not local and not args.tls_cert:
+        raise ValueError("Listening beyond loopback needs --tls-cert and --tls-key")
+    if args.api_without_token and not local:
+        raise ValueError("--api-without-token is only for a loopback --bind")
+    tls = None
+    if args.tls_cert:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(args.tls_cert, args.tls_key)
     if args.action == "install-service":
         return install(args)
-    with Server(("127.0.0.1", args.port), args.secure_cookie, args.required_zone) as server:
-        print(f"Listening at http://127.0.0.1:{server.server_port}", flush=True)
+    with Server((args.bind, args.port), args.secure_cookie, args.required_zone, tls,
+                args.api_without_token) as server:
+        host = f"[{args.bind}]" if ":" in args.bind else args.bind
+        print(f"Listening at {'https' if tls else 'http'}://{host}:{server.server_port}", flush=True)
         server.serve_forever()
 
 

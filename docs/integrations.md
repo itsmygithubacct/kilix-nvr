@@ -4,6 +4,8 @@
 commands and an MQTT broker, with Home Assistant discovery. It follows the
 recorder's event index read-only and is a separate process: it can be
 stopped, restarted or misconfigured without affecting recording.
+For pulling events, pictures and clips on request, `kilix-nvr web` serves a
+read-only [JSON API](web.md#json-api).
 
 ```sh
 kilix-nvr notify check            # validate the settings file and list its rules
