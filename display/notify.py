@@ -259,6 +259,7 @@ class Follower:
         objects, sounds = {}, {}
         snapshot = db.execute("SELECT path FROM snapshot WHERE event=?", (row["id"],)).fetchone()
         snapshot = snapshot[0] if snapshot else None
+        best = {}       # (kind, label, zone) -> best score in this event
         for found in db.execute(DETECTIONS, (row["id"],)):
             label, zone, score = found["label"], found["zone"], found["score"]
             target = objects if found["boxed"] else sounds
@@ -267,9 +268,13 @@ class Follower:
             if found["boxed"] and zone:
                 keys.append(("zone", label, zone))
             for key in keys:
-                if score > state["seen"].get(key, -1.0):
-                    state["seen"][key] = score
-                    occurrences.append(self.occurrence(row, key[0], label, score, key[2], snapshot))
+                best[key] = max(score, best.get(key, 0.0))
+        # One occurrence per subject, at its best score: a label seen in
+        # several zones is still one object.
+        for key, score in best.items():
+            if score > state["seen"].get(key, -1.0):
+                state["seen"][key] = score
+                occurrences.append(self.occurrence(row, key[0], key[1], score, key[2], snapshot))
         after = describe_event(db, row, objects, sounds, snapshot)
         before = state["after"]
         if before is None:

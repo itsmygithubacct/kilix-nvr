@@ -85,7 +85,7 @@ class FollowerTests(unittest.TestCase):
         found = {(o["kind"], o["label"], o["zone"]) for o in occurrences}
         self.assertEqual(found, {("motion", "motion", ""), ("object", "person", ""),
                                  ("zone", "person", "yard"), ("sound", "dog", "")})
-        person = max((o for o in occurrences if o["kind"] == "object"), key=lambda o: o["score"])
+        person, = (o for o in occurrences if o["kind"] == "object")
         self.assertAlmostEqual(person["score"], 0.8)
         self.assertEqual(person["severity"], "alert")
         (kind, before, after), = changes
