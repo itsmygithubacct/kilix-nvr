@@ -314,9 +314,18 @@ $(BUILD_DIR)/test-cpp-api: tests/test_cpp_api.cc $(STATIC_LIB) $(VENDOR_OBJECTS)
 
 # One suite per canonical library, including the keyboard bundled in input.
 COMPONENTS := $(RTSP) $(MOTION) $(MASK) $(KSD) $(KOD) $(KTS) $(KFB) $(KIN) $(KKB) $(SR) $(RTSP)/third_party/kitty-pty-broker
-.PHONY: test-components test-integration
+.PHONY: test-components test-integration test-build
 test-components:
 	@set -e; for component in $(COMPONENTS); do $(MAKE) -C "$$component" test; done
 
-test-integration: test test-components
-	python3 tests/check_vendor_pins.py
+test-integration: test test-components test-build
+
+# Build, packaging and isolation checks. Each builds or installs on its
+# own, several from scratch, so they run here rather than in make test.
+BUILD_TESTS := test_component_suites test_build_inputs test_editor_rebuild \
+	test_provider_install test_isolated_runs test_sanitize_install
+test-build:
+	@set -e; for check in $(BUILD_TESTS); do \
+		printf '\n== tests/%s.sh ==\n' "$$check"; \
+		BUILD_DIR="$(BUILD_DIR)" sh "tests/$$check.sh"; \
+	done

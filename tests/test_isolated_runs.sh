@@ -3,16 +3,17 @@
 # directories, must not share fixtures, rings or binaries.
 set -eu
 root=$(pwd)
+build=$(cd "$root" && mkdir -p "${BUILD_DIR:-build}" && cd "${BUILD_DIR:-build}" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # Concurrent cross-process ring tests must not attach to each other's ring.
-make --no-print-directory build/test-run >/dev/null
+make --no-print-directory "$build/test-run" >/dev/null
 mkdir "$work/ring"
 i=0
 while test "$i" -lt 8; do
 	(cd "$work/ring" && for n in 1 2 3 4 5; do
-		"$root/build/test-run" >/dev/null 2>&1 || echo fail; done) \
+		"$build/test-run" >/dev/null 2>&1 || echo fail; done) \
 		>"$work/ring/$i.out" &
 	i=$((i + 1))
 done
