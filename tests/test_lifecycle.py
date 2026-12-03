@@ -88,6 +88,9 @@ exec {FFMPEG} "$@"
                     "KILIX_OBJECT_DETECTOR": f"{sys.executable} {ROOT / 'tests/fake_detect.py'}",
                     "KILIX_SOUND_CLASSIFIER": "/bin/false",
                     "KITTYFB_SKIP_PROBE": "1", "KITTYFB_TRANSPORT": "inline"}
+        # Inside tmux the screens wrap graphics in passthrough sequences
+        # that first_frame() does not parse; the fixture is a bare terminal.
+        self.env.pop("TMUX", None)
         self.command("add", self.camera)
         self.command("set", self.camera, "record=clips", "detect=always",
                      "sound_events=off")
