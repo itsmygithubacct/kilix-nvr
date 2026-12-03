@@ -167,6 +167,30 @@ while True:
             os.write(master,b"\x1b")
             frames(master,.6)
             assert proc.poll()==0
+    elif mode=="reviewmark":
+        def reviewed():
+            with sqlite3.connect(root/"nvr/state/events.db") as db:
+                return db.execute("select reviewed from event where camera=?",(cam,)).fetchone()[0]
+        assert reviewed()==0
+        with terminal(["review"],env) as (master,slave,proc):
+            wait_for_frame(master)
+            os.write(master,b"m")
+            frames(master,.6)
+            assert reviewed()>0
+            # New items only: the list is empty, so m marks nothing.
+            os.write(master,b"u")
+            frames(master,.4)
+            os.write(master,b"m")
+            frames(master,.4)
+            assert reviewed()>0
+            os.write(master,b"u")
+            frames(master,.4)
+            os.write(master,b"m")
+            frames(master,.6)
+            assert reviewed()==0
+            os.write(master,b"q")
+            frames(master,.6)
+            assert proc.poll()==0
     elif mode=="hangup":
         for disconnect_input in (True, False):
             reader,keyboard=pty.openpty()

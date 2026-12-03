@@ -1453,12 +1453,17 @@ static void draw_events(sr_canvas *canvas, const view *state, int x, int y,
         if (event->best_score > 0.0) {
             colour = strcmp(event->severity, "alert") == 0 ? LIVE
                                                               : 0x00FFB020u;
-            (void)snprintf(line, sizeof(line), "%s %-10s %s %s %.2f", stamp,
+            (void)snprintf(line, sizeof(line), "%c%s %-10s %s %s %.2f",
+                           event->reviewed != 0 ? ' ' : '*', stamp,
                            event->camera, event->severity, event->best_label,
                            event->best_score);
         } else {
-            (void)snprintf(line, sizeof(line), "%s %-10s %s motion", stamp,
+            (void)snprintf(line, sizeof(line), "%c%s %-10s %s motion",
+                           event->reviewed != 0 ? ' ' : '*', stamp,
                            event->camera, event->severity);
+        }
+        if (event->reviewed != 0) {
+            colour = DIM;
         }
         sr_text(canvas, (float)(x + 8), (float)row, line, colour, 1.0f, 1);
         row += 18;

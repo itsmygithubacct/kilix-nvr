@@ -92,20 +92,25 @@ static void draw_list(
                          (float)ROW_HEIGHT, PICKED, 1.0f);
         }
         format_when(event->started, when, sizeof(when));
+        /* New items carry a star; what has been looked at steps back. */
+        const char mark = event->reviewed != 0 ? ' ' : '*';
         if (event->best_score > 0.0) {
             /* What it was matters more than that something moved, so the
              * label is what the eye lands on. */
             colour = strcmp(event->severity, "alert") == 0 ? PERSON
                                                               : MARK;
-            (void)snprintf(line, sizeof(line), "%-14s %-10s %s %s %.2f",
-                           when, event->camera, event->severity, event->best_label,
+            (void)snprintf(line, sizeof(line), "%c%-14s %-10s %s %s %.2f",
+                           mark, when, event->camera, event->severity, event->best_label,
                            event->best_score);
         } else {
-            (void)snprintf(line, sizeof(line), "%-14s %-10s %s motion %llds",
-                           when, event->camera, event->severity,
+            (void)snprintf(line, sizeof(line), "%c%-14s %-10s %s motion %llds",
+                           mark, when, event->camera, event->severity,
                            (long long)(event->ended > 0
                                            ? event->ended - event->started
                                            : 0));
+            colour = DIM;
+        }
+        if (event->reviewed != 0) {
             colour = DIM;
         }
         sr_text(frame, 8.0f, (float)y, line, colour, 1.0f, 1);
@@ -179,6 +184,37 @@ static void draw_still(sr_canvas *frame, const sr_canvas *still,
     }
 }
 
+/* Which items the list shows: every severity or one, new ones or all. */
+typedef struct review_filter {
+    int severity;   /* 0 all, 1 alerts, 2 detections */
+    bool unreviewed;
+} review_filter;
+
+static const char *const SEVERITY_NAMES[] = {"all", "alerts", "detections"};
+
+static bool load_events(knvr_store *store, const review_filter *filter,
+                        knvr_event *events, size_t *count)
+{
+    knvr_query query;
+
+    knvr_query_init(&query);
+    query.review_only = true;
+    query.limit = EVENTS_MAX;
+    if (filter->severity == 1) {
+        (void)snprintf(query.severity, sizeof(query.severity), "alert");
+    } else if (filter->severity == 2) {
+        (void)snprintf(query.severity, sizeof(query.severity), "detection");
+    }
+    query.reviewed = filter->unreviewed ? KNVR_REVIEWED_NO : KNVR_REVIEWED_ANY;
+    if (!knvr_store_events(store, &query, events, EVENTS_MAX, count)) {
+        return false;
+    }
+    if (*count > EVENTS_MAX) {
+        *count = EVENTS_MAX;
+    }
+    return true;
+}
+
 int knvr_review(knvr_store *store)
 {
     kittyts_session session;
@@ -207,15 +243,10 @@ int knvr_review(knvr_store *store)
     if (events == NULL) {
         return 1;
     }
-    knvr_query query;
-    knvr_query_init(&query);
-    query.review_only = true;
-    if (!knvr_store_events(store, &query, events, EVENTS_MAX, &count)) {
+    review_filter filter = {0, false};
+    if (!load_events(store, &filter, events, &count)) {
         free(events);
         return 1;
-    }
-    if (count > EVENTS_MAX) {
-        count = EVENTS_MAX;
     }
     (void)memset(&still, 0, sizeof(still));
 
@@ -272,6 +303,11 @@ int knvr_review(knvr_store *store)
 
             /* Loaded on selection rather than up front: a day of events
              * is a day of images, and the reviewer looks at one. */
+            if (event == NULL && have_still) {
+                sr_canvas_free(&still);
+                have_still = false;
+                object_count = 0u;
+            }
             if (event != NULL && event->id != shown) {
                 if (have_still) {
                     sr_canvas_free(&still);
@@ -291,8 +327,15 @@ int knvr_review(knvr_store *store)
             draw_still(&frame, have_still ? &still : NULL, event);
             draw_objects(&frame, objects, object_count, LIST_WIDTH + 8,
                          height - 110);
-            sr_text(&frame, 8.0f, (float)(height - 16),
-                    "up/down select   q quit", DIM, 1.0f, 1);
+            {
+                char help[128];
+
+                (void)snprintf(help, sizeof(help),
+                               "up/down select  m reviewed  a %s  u %s  q quit",
+                               SEVERITY_NAMES[filter.severity],
+                               filter.unreviewed ? "new only" : "new+seen");
+                sr_text(&frame, 8.0f, (float)(height - 16), help, DIM, 1.0f, 1);
+            }
             if (!sr_pack_rgba(&frame, rgba,
                               (size_t)width * (size_t)height * 4u) ||
                 !kittyts_present(&session, rgba, width, height)) {
@@ -327,6 +370,34 @@ int knvr_review(knvr_store *store)
                 if (picked > 0u) {
                     picked--;
                 }
+                dirty = true;
+            } else if (key.key == 'm' && count > 0u) {
+                knvr_event *event = &events[picked];
+                const bool mark = event->reviewed == 0;
+
+                if (knvr_store_set_reviewed(store, event->id, mark,
+                                            (int64_t)time(NULL))) {
+                    event->reviewed = mark ? (int64_t)time(NULL) : 0;
+                    /* Stay put in the list that is on screen; a filtered
+                     * view drops it on the next reload, not under the
+                     * reviewer's cursor. */
+                    if (mark && picked + 1u < count) {
+                        picked++;
+                    }
+                }
+                dirty = true;
+            } else if (key.key == 'a' || key.key == 'u') {
+                if (key.key == 'a') {
+                    filter.severity = (filter.severity + 1) % 3;
+                } else {
+                    filter.unreviewed = !filter.unreviewed;
+                }
+                if (!load_events(store, &filter, events, &count)) {
+                    count = 0u;
+                }
+                picked = 0u;
+                top = 0u;
+                shown = -1;
                 dirty = true;
             }
             {

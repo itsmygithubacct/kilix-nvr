@@ -229,6 +229,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	python3 tests/test_view_terminal.py resize "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py hangup "$(COMMAND)"; \
 	python3 tests/test_view_terminal.py keys "$(COMMAND)"; \
+	python3 tests/test_view_terminal.py reviewmark "$(COMMAND)"; \
 	python3 tests/test_lifecycle.py "$(COMMAND)"; \
 	python3 tests/test_manage.py "$(COMMAND)"; \
 	$(WALL_TEST_ENV) python3 tests/test_display.py "$(COMMAND)"; \
