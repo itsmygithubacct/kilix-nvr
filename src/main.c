@@ -69,6 +69,9 @@ static int usage(FILE *stream)
         "  camera --help           list scriptable camera-management commands\n"
         "  timelapse [status|set|capture|play|export|install-timer]\n"
         "                          a still per camera each day (default 15:00), played back\n"
+        "  export <name> --from T --until T [--speed N] [-o OUT.mp4]\n"
+        "                          retained footage between two times as an MP4,\n"
+        "                          sped up N times into a timelapse (e.g. 60)\n"
         "  web [user NAME|install-service]  open the authenticated browser interface\n"
         "  notify [check|install-service]  send events to hooks and MQTT\n"
         "                          (docs/integrations.md)\n");
@@ -633,7 +636,8 @@ int main(int argc, char **argv)
     if (strcmp(command, "relay-worker") == 0 || strcmp(command, "web") == 0 ||
         strcmp(command, "notify") == 0 || strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
         strcmp(command, "train") == 0 || strcmp(command, "timelapse") == 0 ||
-        strcmp(command, "backup") == 0 || strcmp(command, "restore") == 0) {
+        strcmp(command, "backup") == 0 || strcmp(command, "restore") == 0 ||
+        strcmp(command, "export") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
         if (n <= 0 || (size_t)n >= sizeof(binary) - 1) return 1;
@@ -658,6 +662,7 @@ int main(int argc, char **argv)
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
                              : strcmp(command, "backup") == 0 ||
                                        strcmp(command, "restore") == 0 ? "backup.py"
+                             : strcmp(command, "export") == 0 ? "fast_export.py"
                                                              : "display.py";
         const char *locations[] = {"display", ".", "../libexec/kilix-nvr"};
         for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {

@@ -78,6 +78,7 @@ kilix-nvr service install
 | `kilix-nvr service install` | Install the user recorder service and the hourly retention timer. |
 | `kilix-nvr events` / `review` / `play` / `clip` / `objects` | Query, browse, play back and cut events, and list their tracked objects. |
 | `kilix-nvr reanalyze EVENT` | Re-run detection over stored footage. |
+| `kilix-nvr export NAME --from T --until T [--speed N]` | Export retained footage between two times as an MP4, optionally as a timelapse ([docs/timelapse.md](docs/timelapse.md)). |
 | `kilix-nvr zones NAME` / `zone add\|remove\|paint NAME ...` | List and edit a camera's painted zones. |
 | `kilix-nvr prune` | Apply retention. |
 | `kilix-nvr backup DIR` / `restore DIR` | Copy the recorder root with its event history while it records, and put it back ([backup and restore](docs/configuration.md#archive-backup-and-restore)). |

@@ -111,7 +111,7 @@ TESTS := $(BUILD_DIR)/test-view_archive $(BUILD_DIR)/test-clip $(BUILD_DIR)/test
 .PHONY: all test test-relay test-relay-slow test-install sanitize install clean
 
 DISPLAY_DIR := $(BUILD_DIR)/display
-DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
+DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py fast_export.py save_picker.py \
 	relay.py training.py train_ui.py timelapse.py backup.py screensaver.py web.py web_archive.py web_live.py web.html web.js web.css \
 	mqtt.py notify.py notify_mqtt.py event_json.py web_api.py
 TRAIN_TOOLS := kilix-yolox-detect kilix-train-yolox
@@ -247,6 +247,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	python3 tests/test_retention.py "$(COMMAND)"; \
 	python3 tests/test_timelapse.py "$(COMMAND)"; \
 	python3 tests/test_backup.py "$(COMMAND)"; \
+	python3 tests/test_fast_export.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
 	if [ -e .git ]; then python3 tests/check_vendor_pins.py; fi; \
 	printf '\nall test suites passed\n'

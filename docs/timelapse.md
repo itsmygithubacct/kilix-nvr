@@ -23,3 +23,32 @@ and plays in the camera pane at 8 pictures a second, looping.
 
 Stills are stored under `<KILIX_NVR_HOME>/timelapse/<camera>/` and
 settings in `state/timelapse.json`. Retention never deletes them.
+
+## A stretch of footage, sped up
+
+`kilix-nvr export` turns any retained interval into an MP4, at real time or
+sped up. A working day at 60x is ten minutes of video:
+
+    kilix-nvr export driveway --from 08:00 --until 18:00 --speed 60 -o day.mp4
+    kilix-nvr export driveway --date 2026-12-01 --from 08:00 --until 18:00 --speed 60
+    kilix-nvr export driveway --from 2026-12-01T22:00 --until 2026-12-02T06:00 --speed 600
+    kilix-nvr export driveway --from 08:00 --until 08:05 -o visitor.mp4    # real time
+
+Times are the recorder's local time: `HH:MM[:SS]` on `--date` (today by
+default; an end before the start runs past midnight), a full
+`YYYY-MM-DDTHH:MM`, or Unix seconds. `--speed` is 1 to 3600. The footage is
+the same the browser's range export uses: continuous segments wherever
+they cover an instant, event clips filling the rest, and gaps left out, so
+a night with no recordings does not become minutes of black.
+
+At real time the export keeps the sound. Sped up it is silent H.264 at
+`--fps` (default 30) frames a second, at the camera's size unless `--width`
+says otherwise. When each output frame stands for a second or more of
+footage (`speed / fps >= 1`) only keyframes are decoded, which is what makes
+a day at 60x take minutes; a camera with a long keyframe interval then
+repeats pictures, and `--every-frame` decodes everything instead. The file
+is written beside the output under a temporary name and renamed when
+complete, mode 0600. Without `-o` it is named after the camera, start and
+speed in the current directory.
+
+The browser's **Export MP4** form has the same choice as **Speed**.

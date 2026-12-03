@@ -23,6 +23,7 @@ kilix-nvr reviewed  <event>...      # mark review items seen; --clear makes them
 kilix-nvr play      <event-id>      # print the footage path; use view --replay to browse by time
 kilix-nvr reanalyze <event>         # re-run detection over stored footage
 kilix-nvr clip      <event>         # cut it out of the segments, -c copy
+kilix-nvr export    <name> --from 08:00 --until 18:00 --speed 60  # timelapse of retained footage
 kilix-nvr objects   <event>         # the things it was, not the frames
 kilix-nvr zones     <name>          # a camera's zones and what they do
 kilix-nvr zone      add|remove|paint <name> ...

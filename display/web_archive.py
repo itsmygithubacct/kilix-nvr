@@ -178,9 +178,9 @@ def thumbnail(kind, ident, width=320):
     raise FileNotFoundError("Picture unavailable")
 
 
-def ffmpeg(*args, **kwargs):
+def ffmpeg(*args, timeout=300, **kwargs):
     return subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *args],
-                          stderr=subprocess.DEVNULL, check=True, timeout=300, **kwargs)
+                          stderr=subprocess.DEVNULL, check=True, timeout=timeout, **kwargs)
 
 
 def picture(path, offset, width=320):
@@ -227,7 +227,10 @@ def recordings(camera, start, end):
     return sorted(rows)
 
 
-def export(camera, start, end, folder, source=""):
+def cuts(camera, start, end, source=""):
+    """The retained footage between start and end, as (begin, finish, file,
+    file start, width, height, has audio) in time order: segments wherever
+    they cover an instant, clips filling the rest, gaps left out."""
     if not (math.isfinite(start) and math.isfinite(end) and end > start):
         raise ValueError("End must be after start")
     if source not in ("", "segment", "clip"):
@@ -277,10 +280,15 @@ def export(camera, start, end, folder, source=""):
     if not cuts:
         raise FileNotFoundError("No retained footage in this range")
     cuts.sort()
-    w, h = (v + v % 2 for v in cuts[0][4:6])
-    with_audio = any(cut[-1] for cut in cuts)
+    return cuts
+
+
+def export(camera, start, end, folder, source=""):
+    pieces_of = cuts(camera, start, end, source)
+    w, h = (v + v % 2 for v in pieces_of[0][4:6])
+    with_audio = any(cut[-1] for cut in pieces_of)
     pieces = []
-    for begin, finish, file, at, _, _, audio in cuts:
+    for begin, finish, file, at, _, _, audio in pieces_of:
         part = folder / f"{len(pieces)}.mp4"
         inputs = ["-ss", str(begin-at), "-i", file]
         mapping = ["-map", "0:v:0"]
