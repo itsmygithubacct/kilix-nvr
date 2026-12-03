@@ -212,7 +212,7 @@ For a remote recorder or a mixed installation, create
 ```json
 {
   "recorder_ssh": "recorder.example",
-  "frigate_url": "http://frigate.example:5000",
+  "frigate_url": "https://frigate.example",
   "screensaver": {"idle_minutes": 5, "thumbnails": 5, "wake_on_motion": false}
 }
 ```
@@ -227,7 +227,14 @@ while a recording, clip or single camera's live view is playing.
 Use an SSH alias with non-interactive login as the recording user. The recorder
 needs Python 3 and FFmpeg. The workstation needs Kilix, Python 3 with Pillow,
 DejaVu Sans, FFmpeg and OpenSSH for remote archives. Frigate support uses its
-existing API and was tested with 0.14. For a camera present on both systems,
+existing API and was tested with 0.14. The wall reads camera previews,
+snapshots and event details from Frigate's unauthenticated API (port 5000),
+which is plain HTTP: across a network it sends all of them in cleartext to
+anyone on the path. Put that API behind an HTTPS reverse proxy and use its
+`https://` URL (the certificate is checked against the system's trusted CAs),
+or reach it through an SSH tunnel (`ssh -N -L 5000:127.0.0.1:5000
+frigate.example`, then `http://127.0.0.1:5000`). Use `http://` directly only
+for a Frigate on the same machine. For a camera present on both systems,
 the wall uses the Frigate preview and combines retained footage from both
 recorders. If the selected moment has expired, compare the displayed recording
 timestamp with the event time. Use `--config PATH` for another installation or

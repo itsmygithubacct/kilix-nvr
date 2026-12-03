@@ -97,7 +97,9 @@ A live or motion finding also:
   `KNVR_MODE` in its environment. It is not waited for.
 - **creates a Frigate event**, if `KILIX_NVR_FRIGATE_URL` is set, with
   `POST /api/events/<camera>/<label>/create` (sub label: the detector),
-  on the Frigate camera of the same name.
+  on the Frigate camera of the same name. Use an `https://` URL (curl checks
+  the certificate) unless Frigate runs on this machine: over `http://` the
+  camera, label and time of every finding cross the network in cleartext.
 
 Both variables belong in the service's environment file, like
 `KILIX_OBJECT_DETECTOR`. Sweep findings are stored only: they describe
