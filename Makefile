@@ -108,7 +108,7 @@ TESTS := $(BUILD_DIR)/test-view_archive $(BUILD_DIR)/test-clip $(BUILD_DIR)/test
 	$(BUILD_DIR)/test-zone
 
 .DEFAULT_GOAL := all
-.PHONY: all test test-relay test-install sanitize install clean
+.PHONY: all test test-relay test-relay-slow test-install sanitize install clean
 
 DISPLAY_DIR := $(BUILD_DIR)/display
 DISPLAY_FILES := display.py archive.py manage.py manage_ui.py camera_config.py export_media.py save_picker.py \
@@ -174,6 +174,9 @@ $(BUILD_DIR)/test-%: tests/test_%.c $(STATIC_LIB) $(VENDOR_OBJECTS) | $(BUILD_DI
 
 test-relay: $(COMMAND) $(DISPLAY_OUTPUT)
 	python3 tests/test_relay.py "$(COMMAND)"
+
+test-relay-slow: $(COMMAND) $(DISPLAY_OUTPUT)
+	python3 tests/test_relay_archive.py "$(COMMAND)"
 
 # The command's own --selftest runs here too: it is the only check available
 # on a machine that has the program installed but not this source tree.

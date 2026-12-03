@@ -99,7 +99,9 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(conf["paths"]["front"]["source"], "rtsp://cam.example/live")
 
 
-class RelayTest(unittest.TestCase):
+class RelayFixture(unittest.TestCase):
+    low_audio = ("-c:a", "aac")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -119,13 +121,14 @@ class RelayTest(unittest.TestCase):
             self.spawn(["mediamtx", str(origin)], stdout=log, stderr=subprocess.STDOUT)
         wait_for(lambda: "listener opened" in self.log.read_text())
         self.port = port()
-        for path, size in [("test", "320x180"), ("low", "160x90")]:
+        streams = [("test", "320x180", ("-c:a", "aac")), ("low", "160x90", self.low_audio)]
+        for path, size, audio_args in streams:
             self.spawn(["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
                         # A small thing moving in a still scene: the motion detector reads a
                         # whole-frame change, such as testsrc2's, as a lighting change.
                         f"color=c=0x404040:s={size}:r=12[b];color=c=white:s=16x16:r=12[f];"
                         "[b][f]overlay=x='mod(t*80,W-16)':y=(H-16)/2", "-f", "lavfi", "-i", "sine=frequency=440",
-                        "-c:a", "aac", "-threads", "1", "-c:v", "libx264", "-g", "12",
+                        *audio_args, "-threads", "1", "-c:v", "libx264", "-g", "12",
                         "-tune", "zerolatency", "-f", "rtsp", "-rtsp_transport", "tcp",
                         f"rtsp://{self.origin}/{path}"])
         wait_for(lambda: self.log.read_text().count("is publishing") == 2)
@@ -151,6 +154,8 @@ class RelayTest(unittest.TestCase):
     def readers(self, path):
         return self.log.read_text().count(f"is reading from path '{path}'")
 
+
+class RelayTest(RelayFixture):
     def test_one_session_without_public_relay(self):
         self.sources.write_text(f'[camera "cam-a"]\nmain = rtsp://{self.origin}/test\n')
         recorder = self.record()
