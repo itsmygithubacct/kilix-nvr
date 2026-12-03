@@ -40,9 +40,43 @@ class AacMainOrigin(socketserver.StreamRequestHandler):
 
     Change only the advertised object type on ANNOUNCE and DESCRIBE. The
     publisher encodes Main, and clients receive that original SDP and RTP.
+    The server counts concurrent reading sessions (a DESCRIBE, as opposed
+    to the fixture publisher's ANNOUNCE), as a camera that accepts only one
+    would.
     """
+    config = b"0A"
+
+    @classmethod
+    def serve(cls, test, upstream):
+        server = socketserver.ThreadingTCPServer(("localhost", 0), cls)
+        server.daemon_threads = True
+        server.upstream = upstream
+        server.lock = threading.Lock()
+        server.sessions = server.peak = 0
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(thread.join)
+        test.addCleanup(server.shutdown)
+        return server
+
     def handle(self):
-        def forward(reader, writer, old, new):
+        self.reading = False
+        try:
+            self.relay()
+        finally:
+            with self.server.lock:
+                self.server.sessions -= self.reading
+
+    def request_seen(self, headers):
+        if headers.startswith(b"DESCRIBE ") and not self.reading:
+            self.reading = True
+            with self.server.lock:
+                self.server.sessions += 1
+                self.server.peak = max(self.server.peak, self.server.sessions)
+
+    def relay(self):
+        def forward(reader, writer, old, new, seen=lambda headers: None):
             try:
                 while first := reader.read(1):
                     if first == b"$":
@@ -57,6 +91,7 @@ class AacMainOrigin(socketserver.StreamRequestHandler):
                         headers += line
                         if line == b"\r\n":
                             break
+                    seen(headers)
                     length = re.search(rb"(?im)^Content-Length: *(\d+)", headers)
                     body = reader.read(int(length[1])) if length else b""
                     body = re.sub(rb"(?i)(config=)" + old, rb"\g<1>" + new, body)
@@ -70,9 +105,10 @@ class AacMainOrigin(socketserver.StreamRequestHandler):
                     pass
 
         with socket.create_connection(self.server.upstream) as origin, origin.makefile("rb") as reply:
-            downstream = threading.Thread(target=forward, args=(reply, self.request, b"12", b"0A"))
+            downstream = threading.Thread(target=forward,
+                                          args=(reply, self.request, b"12", self.config))
             downstream.start()
-            forward(self.rfile, origin, b"0A", b"12")
+            forward(self.rfile, origin, self.config, b"12", self.request_seen)
             downstream.join()
 
 
@@ -97,6 +133,20 @@ class ConfigurationTest(unittest.TestCase):
     def test_source_drops_client_fragment(self):
         conf, _, _ = configuration({}, [["front", "rtsp://cam.example/live#backchannel=0"]], False)
         self.assertEqual(conf["paths"]["front"]["source"], "rtsp://cam.example/live")
+
+    def test_converted_source_takes_one_local_publisher(self):
+        odd, plain = "rtsp://cam1.example.invalid/live", "rtsp://cam2.example.invalid/live"
+        secret = ("reader", "r" * 8, "writer", "w" * 8)
+        conf, base, _ = configuration({}, [["cam1", odd], ["cam1/sub", odd], ["cam2", plain]],
+                                      False, secret, {odd})
+        paths = conf["paths"]
+        self.assertEqual(paths["cam1"], {"source": "publisher", "overridePublisher": False})
+        self.assertEqual(paths["cam1/sub"]["source"], f"{base}/cam1")
+        self.assertEqual(paths["cam2"]["source"], plain)
+        self.assertTrue(base.startswith("rtsp://reader:rrrrrrrr@"))
+        writer, = [u for u in conf["authInternalUsers"] if u["user"] == "writer"]
+        self.assertEqual(writer["permissions"], [{"action": "publish", "path": "cam1"}])
+        self.assertEqual(writer["ips"], ["127.0.0.1"])
 
 
 class RelayFixture(unittest.TestCase):
@@ -172,52 +222,118 @@ class RelayTest(RelayFixture):
         self.assertEqual(self.readers("test"), 1)
         self.check_segment()
 
-    def test_aac_main_camera_falls_back_alone(self):
-        server = socketserver.ThreadingTCPServer(("localhost", 0), AacMainOrigin)
-        server.daemon_threads = True
-        server.upstream = ("localhost", int(self.origin.split(":")[1]))
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
+    def odd_camera(self, origin, source, *audio):
+        server = origin.serve(self, ("localhost", int(self.origin.split(":")[1])))
         odd = f"rtsp://localhost:{server.server_address[1]}/odd"
-        self.spawn(["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-rtsp_transport",
-                    "tcp", "-i", f"rtsp://{self.origin}/low", "-c:v", "copy", "-c:a", "aac",
-                    "-profile:a", "aac_main", "-ar", "44100", "-f", "rtsp", "-rtsp_transport",
+        self.spawn(["ffmpeg", "-nostdin", "-loglevel", "error", "-re", *source, "-c:v", "copy",
+                    "-c:a", "aac", *audio, "-ar", "44100", "-f", "rtsp", "-rtsp_transport",
                     "tcp", odd])
         wait_for(lambda: "is publishing to path 'odd'" in self.log.read_text())
         self.cli("add", "cam1")
-        for name in ("cam1", "cam-a"):
-            self.cli("set", name, "sound_events=on", "audio=on")
         self.sources.write_text(f'[camera "cam-a"]\nmain = rtsp://{self.origin}/test\n'
                                 f'[camera "cam1"]\nmain = {odd}\n')
+        return server
+
+    def active(self, cameras, column):
+        database = self.home / "state/events.db"
+        if not database.exists():
+            return False
+        with closing(sqlite3.connect(database)) as db:
+            try:
+                return len(db.execute(f"SELECT camera FROM pulse GROUP BY camera "
+                                      f"HAVING max({column})>0").fetchall()) == cameras
+            except sqlite3.OperationalError:
+                return False
+
+    def concurrent_readers(self, path):
+        """Most sessions the origin served for `path` at one time."""
+        sessions, peak = set(), 0
+        for line in self.log.read_text().splitlines():
+            session = re.search(r"\[session (\w+)\]", line)
+            if not session:
+                continue
+            if f"is reading from path '{path}'" in line:
+                sessions.add(session[1])
+            elif "destroyed" in line:
+                sessions.discard(session[1])
+            peak = max(peak, len(sessions))
+        return peak
+
+    def slices(self, media):
+        """Hashes of each H.264 packet's slice NAL units, parameter sets aside."""
+        lines = subprocess.check_output(
+            ["ffmpeg", "-loglevel", "error", "-i", media, "-map", "0:v", "-c", "copy",
+             "-bsf:v", "filter_units=pass_types=1-5", "-f", "framemd5", "-"], text=True,
+            stderr=subprocess.DEVNULL)
+        return [line.rsplit(",", 1)[1].strip() for line in lines.splitlines()
+                if line and not line.startswith("#")]
+
+    def test_aac_main_camera_shares_relay(self):
+        clip = self.root / "clip.mkv"
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=c=0x404040:s=160x90:r=12[b];color=c=white:s=16x16:r=12[f];"
+                        "[b][f]overlay=x='mod(t*40,W-16)':y=(H-16)/2", "-f", "lavfi", "-i",
+                        "sine=frequency=440", "-t", "4", "-threads", "1", "-c:v", "libx264",
+                        "-g", "12", "-c:a", "aac", clip], check=True)
+        server = self.odd_camera(AacMainOrigin, ["-stream_loop", "-1", "-i", clip],
+                                 "-profile:a", "aac_main")
+        for name in ("cam1", "cam-a"):
+            self.cli("set", name, "sound_events=on", "audio=on")
         with (self.root / "recorder.log").open("w+") as log:
             recorder = self.spawn([BINARY, "run", "--no-publish"], stderr=log,
                                   stdout=subprocess.DEVNULL)
-            wait_for(lambda: self.readers("test") > 0)
-
-            def both_active():
-                with closing(sqlite3.connect(self.home / "state/events.db")) as db:
-                    return len(db.execute("SELECT camera FROM pulse GROUP BY camera "
-                                          "HAVING max(motion)>0 AND max(audio)>0").fetchall()) == 2
-
-            wait_for(both_active, 30)
+            wait_for(lambda: self.active(2, "motion") and self.active(2, "audio"), 40)
+            segments = self.home / "segments/cam1"
+            wait_for(lambda: any(s.stat().st_size > 20000 for s in segments.glob("*.mkv")), 20)
             recorder.terminate()
             self.assertEqual(recorder.wait(10), 0)
             log.seek(0)
-            self.assertEqual(log.read().count("cam1: reading directly"), 1)
-        self.assertEqual(self.readers("test"), 1)
-        segment = next((self.home / "segments/cam1").glob("*.mkv"))
+            text = log.read()
+        self.assertNotIn("reading directly", text)
+        self.assertEqual(text.count("cam1: relay converts audio to AAC-LC"), 1)
+        # Decode, archive and sound share the converted stream: the camera
+        # served one session, and never two at once.
+        self.assertEqual(self.readers("odd"), 1)
+        self.assertEqual(server.peak, 1)
+        self.assertEqual(self.concurrent_readers("test"), 1)
+        segment = next(segments.glob("*.mkv"))
         streams = json.loads(subprocess.check_output(
-            ["ffprobe", "-v", "error", "-count_packets", "-show_data", "-show_entries",
-             "stream=codec_name,nb_read_packets,extradata", "-of", "json", segment]))["streams"]
-        video, audio = streams
-        self.assertEqual(video["codec_name"], "h264")
-        self.assertGreater(int(video["nb_read_packets"]), 0)
-        self.assertEqual(audio["codec_name"], "aac")
-        # AudioSpecificConfig: AAC Main, 44100 Hz, mono.
-        self.assertIn("00000000: 0a08", audio["extradata"].lower())
+            ["ffprobe", "-v", "error", "-show_data", "-show_entries",
+             "stream=codec_name,extradata", "-of", "json", segment]))["streams"]
+        self.assertEqual([s["codec_name"] for s in streams], ["h264", "aac"])
+        # AudioSpecificConfig: AAC-LC, 44100 Hz, mono.
+        self.assertIn("00000000: 1208", streams[1]["extradata"].lower())
+        # The archive holds the camera's own coded pictures.
+        archived, original = self.slices(segment), set(self.slices(clip))
+        self.assertGreater(len(archived), 12)
+        self.assertLessEqual(set(archived), original)
+
+    def test_unservable_camera_falls_back_alone(self):
+        class Undecodable(AacMainOrigin):
+            # Object type 7 (TwinVQ): MediaMTX refuses it and FFmpeg cannot
+            # decode it for conversion, but can still copy the stream.
+            config = b"3A"
+
+        server = self.odd_camera(Undecodable, ["-rtsp_transport", "tcp", "-i",
+                                               f"rtsp://{self.origin}/low"])
+        self.cli("set", "cam-a", "sound_events=on", "audio=on")
+        self.cli("set", "cam1", "audio=on")
+        with (self.root / "recorder.log").open("w+") as log:
+            recorder = self.spawn([BINARY, "run", "--no-publish"], stderr=log,
+                                  stdout=subprocess.DEVNULL)
+            wait_for(lambda: self.active(2, "motion") and self.active(1, "audio"), 40)
+            segments = self.home / "segments/cam1"
+            wait_for(lambda: any(s.stat().st_size > 20000 for s in segments.glob("*.mkv")), 20)
+            recorder.terminate()
+            self.assertEqual(recorder.wait(10), 0)
+            log.seek(0)
+            text = log.read()
+        self.assertEqual(text.count("cam1: reading directly"), 1)
+        self.assertNotIn("converts audio", text)
+        self.assertEqual(server.peak, 1)
+        self.assertEqual(self.concurrent_readers("test"), 1)
+        # The camera's audio stays as it came; ffprobe cannot open it.
+        self.assertGreater(len(self.slices(next(segments.glob("*.mkv")))), 12)
 
     def test_tls_policy_with_public_relay(self):
         from tls_camera import CA, TlsCamera

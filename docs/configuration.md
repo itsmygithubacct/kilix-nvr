@@ -167,6 +167,23 @@ and URLs shared across camera definitions use a private, authenticated
 loopback listener on an ephemeral port and also require MediaMTX. A single
 camera with video recording and motion detection can use FFmpeg directly.
 
+MediaMTX refuses some camera streams that FFmpeg reads, for example AAC
+Main audio (`invalid AAC config: unsupported object type: 1`; v1.22.1
+still refuses it). The relay checks each camera when it starts. For a
+refused camera, it runs one FFmpeg that reads the camera, copies the
+video unchanged, converts the audio to AAC-LC and publishes the result
+on the camera's paths. The recorder log names such cameras with
+`relay converts audio to AAC-LC`. Their archives hold the camera's own
+video and AAC-LC audio, and the camera still serves one session. If that
+FFmpeg cannot publish within ten seconds, for instance because it cannot
+decode the audio, the recorder reads the camera directly and logs
+`reading directly; relay source unavailable`. This check adds up to fifteen
+seconds to startup, only when a camera is refused. MediaMTX then restarts
+once, so other cameras reconnect once, one session at a time. The
+converter's local publish login appears in its command line. It is
+generated for each run, allows publishing only to that camera's path and
+only from this host, and grants no read access.
+
 Run `make test-relay` with those dependencies installed to exercise the
 relay using local synthetic camera feeds.
 

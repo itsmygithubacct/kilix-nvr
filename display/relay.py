@@ -42,11 +42,21 @@ def settings(path):
     return cfg
 
 
+def credentials():
+    return (secrets.token_hex(12), secrets.token_hex(24),
+            secrets.token_hex(12), secrets.token_hex(24))
+
+
 def endpoint(ip, port):
     return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
 
 
-def configuration(cfg, streams, public):
+def configuration(cfg, streams, public, secret=None, publish=frozenset()):
+    """MediaMTX settings, the private reader base URL and the Birdseye URL.
+
+    `secret` keeps the private reader and publisher logins across restarts.
+    Sources in `publish` take a local FFmpeg publisher instead of a pull.
+    """
     address = cfg.get("address", "127.0.0.1")
     if not isinstance(address, str):
         raise Problem("Relay address must be an IP address.")
@@ -62,8 +72,7 @@ def configuration(cfg, streams, public):
     with socket.socket(family, socket.SOCK_DGRAM) as route:
         route.connect((str(local), port))
         client_ip = route.getsockname()[0]
-    login = secrets.token_hex(12)
-    password = secrets.token_hex(24)
+    login, password, publisher, publisher_password = secret or credentials()
     base = f"rtsp://{login}:{password}@{server}"
     readers = [{"user": login, "pass": password, "ips": [client_ip],
                 "permissions": [{"action": "read"}]}]
@@ -72,6 +81,7 @@ def configuration(cfg, streams, public):
                         "permissions": [{"action": "read"}]})
     paths = {}
     canonical = {}
+    published = []
     for path, url in streams:
         if not re.fullmatch(r"[A-Za-z0-9_-]+(?:/sub)?", path):
             raise Problem("Unsupported RTSP path name.")
@@ -80,10 +90,18 @@ def configuration(cfg, streams, public):
         key = f"~^{path}$" if path in {"all", "all_others"} else path
         # A "#option=value" suffix is for RTSP clients that read one; it is
         # never sent to the camera, and MediaMTX rejects it as a source.
-        paths[key] = {"source": f"{base}/{canonical[url]}" if url in canonical
-                      else url.split("#", 1)[0],
-                       "sourceOnDemand": True, "rtspTransport": "tcp"}
+        if url in publish and url not in canonical:
+            paths[key] = {"source": "publisher", "overridePublisher": False}
+            published.append({"action": "publish", "path": path})
+        else:
+            paths[key] = {"source": f"{base}/{canonical[url]}" if url in canonical
+                          else url.split("#", 1)[0],
+                          "sourceOnDemand": True, "rtspTransport": "tcp"}
         canonical.setdefault(url, path)
+    if published:
+        # Only this host's FFmpeg publishers, and only on converted paths.
+        readers.append({"user": publisher, "pass": publisher_password, "ips": [client_ip],
+                        "permissions": published})
     bird = cfg.get("birdseye", False)
     if bird:
         if "birdseye" in paths:
@@ -175,7 +193,130 @@ def start_encoder(bird):
     return encoder
 
 
-def forward(channel, child, bird):
+async def describe(base, path):
+    """True if the relay answers a DESCRIBE for `path` with a stream."""
+    server = urlsplit(base)
+    auth = base64.b64encode(f"{server.username}:{server.password}".encode()).decode()
+    reader, writer = await asyncio.open_connection(server.hostname, server.port)
+    try:
+        address = server.netloc.rsplit("@", 1)[1]
+        writer.write(f"DESCRIBE rtsp://{address}/{path} RTSP/1.0\r\nCSeq: 1\r\n"
+                     f"Authorization: Basic {auth}\r\nAccept: application/sdp\r\n\r\n".encode())
+        await writer.drain()
+        return (await reader.readline()).startswith(b"RTSP/1.0 200 ")
+    finally:
+        writer.close()
+
+
+def sources(streams):
+    """Each distinct upstream URL with the path that owns its connection."""
+    owners = {}
+    for path, url in streams:
+        owners.setdefault(url, path)
+    return owners
+
+
+async def source_readiness(base, streams):
+    """DESCRIBE each distinct source through its local, on-demand path."""
+    async def ready(path):
+        try:
+            return await asyncio.wait_for(describe(base, path), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            return False
+
+    owners = sources(streams)
+    return dict(zip(owners, await asyncio.gather(*(ready(p) for p in owners.values()))))
+
+
+def camera_readiness(streams, ready):
+    """A camera uses the relay only if every tier it reads is served."""
+    cameras = {}
+    for path, url in streams:
+        camera = path.split("/", 1)[0]
+        cameras[camera] = cameras.get(camera, True) and ready[url]
+    return cameras
+
+
+def ffmpeg_timeout_option():
+    """RTSP socket timeout name: FFmpeg before libavformat 59 says stimeout."""
+    try:
+        version = subprocess.run(["ffmpeg", "-hide_banner", "-version"], capture_output=True,
+                                 text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "timeout"
+    major = re.search(r"(?m)^libavformat\s+(\d+)", version)
+    return "stimeout" if major and int(major[1]) < 59 else "timeout"
+
+
+class Publisher:
+    """FFmpeg that copies a camera's video and converts its audio to AAC-LC.
+
+    MediaMTX refuses some cameras' SDP outright, e.g. AAC Main audio
+    ("unsupported object type: 1"), while FFmpeg reads them. The video
+    packets pass through untouched, so archives keep the camera's bytes.
+    The camera URL goes through a private ffconcat manifest on stdin, never
+    the command line; diagnostics, which can echo URLs, are discarded.
+    """
+    RETRY = 5
+
+    def __init__(self, source, target, timeout_option):
+        quoted = "'" + source.split("#", 1)[0].replace("'", "'\\''") + "'"
+        self.manifest = (f"ffconcat version 1.0\nfile {quoted}\noption rtsp_transport tcp\n"
+                         f"option {timeout_option} 10000000\n").encode()
+        self.target = target
+        self.child = None
+        self.due = 0
+
+    def start(self):
+        self.child = subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-f", "concat", "-safe", "0",
+             "-protocol_whitelist", "file,rtsp,tcp,udp,rtp", "-i", "/dev/stdin",
+             "-map", "0:v", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", "-threads", "1",
+             "-f", "rtsp", "-rtsp_transport", "tcp", self.target],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.child.stdin.write(self.manifest)
+        except BrokenPipeError:
+            pass
+        finally:
+            self.child.stdin.close()
+
+    def running(self):
+        return self.child is not None and self.child.poll() is None
+
+    def tend(self, now):
+        """Restart after the camera or the relay drops the stream."""
+        if self.running():
+            return
+        if self.child is not None:
+            self.child = None
+            self.due = now + self.RETRY
+        if now >= self.due:
+            self.start()
+
+    def close(self):
+        if self.child is not None:
+            stop(self.child)
+            self.child = None
+
+
+async def publisher_readiness(base, publishers, seconds=10):
+    """Wait until each converted path serves a stream, or its FFmpeg gives up."""
+    async def ready(path, publisher):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until and publisher.running():
+            try:
+                if await asyncio.wait_for(describe(base, path), timeout=2):
+                    return True
+            except (OSError, asyncio.TimeoutError):
+                pass
+            await asyncio.sleep(.2)
+        return False
+
+    return list(await asyncio.gather(*(ready(p, pub) for p, pub in publishers)))
+
+
+def forward(channel, child, bird, publishers=()):
     if bird:
         from PIL import Image
     encoder = None
@@ -185,6 +326,8 @@ def forward(channel, child, bird):
     try:
         while child.poll() is None:
             now = time.monotonic()
+            for publisher in publishers:
+                publisher.tend(now)
             if bird and encoder is None and now >= due:
                 encoder = start_encoder(bird)
             if encoder and encoder.poll() is not None:
@@ -217,37 +360,9 @@ def forward(channel, child, bird):
             stop(encoder)
 
 
-async def source_readiness(base, streams):
-    """DESCRIBE each distinct source through its local, on-demand path."""
-    server = urlsplit(base)
-    auth = base64.b64encode(f"{server.username}:{server.password}".encode()).decode()
-
-    async def describe(path):
-        reader, writer = await asyncio.open_connection(server.hostname, server.port)
-        try:
-            address = server.netloc.rsplit("@", 1)[1]
-            writer.write(f"DESCRIBE rtsp://{address}/{path} RTSP/1.0\r\nCSeq: 1\r\n"
-                         f"Authorization: Basic {auth}\r\nAccept: application/sdp\r\n\r\n".encode())
-            await writer.drain()
-            return (await reader.readline()).startswith(b"RTSP/1.0 200 ")
-        finally:
-            writer.close()
-
-    async def ready(path):
-        try:
-            return await asyncio.wait_for(describe(path), timeout=5)
-        except (OSError, asyncio.TimeoutError):
-            return False
-
-    sources = {}
-    for path, url in streams:
-        sources.setdefault(url, path)
-    results = dict(zip(sources, await asyncio.gather(*(ready(p) for p in sources.values()))))
-    cameras = {}
-    for path, url in streams:
-        camera = path.split("/", 1)[0]
-        cameras[camera] = cameras.get(camera, True) and results[url]
-    return cameras
+def report(channel, streams, ready):
+    for ok in camera_readiness(streams, ready).values():
+        channel.sendall(b"1" if ok else b"0")
 
 
 def main(path):
@@ -260,12 +375,50 @@ def main(path):
             if packet == b".":
                 break
             streams.append(packet.decode().split("\n", 1))
-        conf, base, bird = configuration(settings(path), streams, path != "-")
+        cfg, public, secret = settings(path), path != "-", credentials()
+        conf, base, bird = configuration(cfg, streams, public, secret)
         with serve(conf) as child:
             channel.sendall((("1" if bird else "0") + base).encode())
-            for ready in asyncio.run(source_readiness(base, streams)).values():
-                channel.sendall(b"1" if ready else b"0")
-            forward(channel, child, bird)
+            ready = asyncio.run(source_readiness(base, streams))
+            refused = {url for url, ok in ready.items() if not ok}
+            if not refused:
+                report(channel, streams, ready)
+                forward(channel, child, bird)
+                return
+        # MediaMTX keeps retrying a refused on-demand source for its start
+        # timeout. Its exit closes those connections and every other
+        # upstream session, so each publisher becomes its camera's only
+        # client. The new instance reuses the port and logins already sent.
+        converted = configuration(cfg, streams, public, secret, refused)[0]
+        target = base.replace(f"{secret[0]}:{secret[1]}@", f"{secret[2]}:{secret[3]}@", 1)
+        option = ffmpeg_timeout_option()
+        owners = sources(streams)
+        # A line break would end the private manifest's file entry early.
+        publishers = {url: Publisher(url, f"{target}/{owners[url]}", option)
+                      for url in refused if url.isprintable()}
+        try:
+            with serve(converted) as child:
+                for publisher in publishers.values():
+                    publisher.start()
+                results = asyncio.run(publisher_readiness(
+                    base, [(owners[url], pub) for url, pub in publishers.items()]))
+                ready.update(zip(publishers, results))
+                cameras = camera_readiness(streams, ready)
+                used = {url for p, url in streams if cameras[p.split("/", 1)[0]]}
+                for url in list(publishers):
+                    if url not in used:
+                        # The camera falls back to its own clients.
+                        publishers.pop(url).close()
+                for camera in dict.fromkeys(p.split("/", 1)[0] for p, url in streams
+                                            if url in publishers):
+                    if cameras[camera]:
+                        print(f"kilix-nvr: {camera}: relay converts audio to AAC-LC; "
+                              "MediaMTX refused the camera's stream", file=sys.stderr)
+                report(channel, streams, ready)
+                forward(channel, child, bird, publishers.values())
+        finally:
+            for publisher in publishers.values():
+                publisher.close()
 
 
 if __name__ == "__main__":
