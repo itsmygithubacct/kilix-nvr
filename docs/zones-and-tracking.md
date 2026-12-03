@@ -68,3 +68,22 @@ limits detection review to events with a matching label. Alerts always appear.
 The camera wall marks alerts on event cards, and the terminal review and
 event lists show severity. Existing events use the default person/car rule
 during migration.
+
+### Reviewed and new
+
+Every alert and detection starts new and stays new until someone marks it
+reviewed. The mark lives in the event store, so the CLI, the terminal
+review, the camera wall and the browser all see the same state.
+
+```sh
+kilix-nvr events --unreviewed --severity alert   # what still needs a look
+kilix-nvr reviewed 412 415                       # mark two events
+kilix-nvr reviewed --clear 415                   # make one new again
+kilix-nvr reviewed --all --camera front --severity detection
+kilix-nvr reviewed --finding 88                  # a custom detector's finding
+```
+
+`events` prints `new` or `yes` in its REVIEWED column. `reviewed --all`
+marks everything the same filters would list (`--camera`, `--severity`,
+`--since SECONDS`), ignoring paging. Marking an item twice keeps the time it
+was first marked.

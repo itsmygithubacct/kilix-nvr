@@ -97,7 +97,15 @@ static int usage(FILE *stream)
         "                          one camera in the foreground, saying what\n"
         "                          it sees: the same recorder, out loud\n"
         "  events [--since SECONDS] [--camera NAME] [--min-score S] [--severity alert|detection]\n"
-        "         [--zone NAME] [--before TIME,ID]    what happened\n"
+        "         [--zone NAME] [--reviewed|--unreviewed] [--before TIME,ID]\n"
+        "                          what happened\n"
+        "  reviewed [--clear] <event>...\n"
+        "  reviewed --all [--camera NAME] [--severity alert|detection] [--since SECONDS]\n"
+        "  reviewed [--clear] --finding <finding>\n"
+        "                          mark review items seen (or new again)\n"
+        );
+    (void)fprintf(
+        stream,
         "  objects <event>         the things it was, not the frames\n"
         "  zones <name>            a camera's zones and what they do\n"
         "  zone add <name> <zone> [inertia=N] [preclusive=yes] [loiter=S]\n"
@@ -592,6 +600,7 @@ static int command_snapshots(int argc, char **argv);
 static int command_detector(knvr_config *config, int argc, char **argv);
 static int command_findings(int argc, char **argv);
 static int command_verdict(int argc, char **argv);
+static int command_reviewed(int argc, char **argv);
 static int command_retrain(int argc, char **argv);
 static int command_label(knvr_config *config, int argc, char **argv);
 static int command_sweep(knvr_config *config, int argc, char **argv);
@@ -729,6 +738,8 @@ int main(int argc, char **argv)
 
     } else if (strcmp(command, "events") == 0) {
         status = command_events(argc - 2, argv + 2);
+    } else if (strcmp(command, "reviewed") == 0) {
+        status = command_reviewed(argc - 2, argv + 2);
     } else if (strcmp(command, "view") == 0) {
         knvr_store *store = NULL;
         knvr_view_options view_options;
@@ -1009,6 +1020,10 @@ static int command_events(int argc, char **argv)
             query.min_score = atof(argv[++i]);
         } else if (strcmp(argv[i], "--zone") == 0 && i + 1 < argc) {
             (void)snprintf(query.zone, sizeof(query.zone), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--reviewed") == 0) {
+            query.reviewed = KNVR_REVIEWED_YES;
+        } else if (strcmp(argv[i], "--unreviewed") == 0) {
+            query.reviewed = KNVR_REVIEWED_NO;
         } else {
             return usage(stderr);
         }
@@ -1028,8 +1043,8 @@ static int command_events(int argc, char **argv)
         knvr_store_close(store);
         return 0;
     }
-    (void)printf("%-6s %-14s %-20s %-8s %-7s %-10s %s\n", "ID", "CAMERA", "STARTED",
-                 "LASTED", "FRAMES", "SEVERITY", "BEST");
+    (void)printf("%-6s %-14s %-20s %-8s %-7s %-10s %-9s %s\n", "ID", "CAMERA", "STARTED",
+                 "LASTED", "FRAMES", "SEVERITY", "REVIEWED", "BEST");
     for (size_t i = 0u; i < count && i < page_size; i++) {
         const knvr_event *event = &events[i];
         char started[32];
@@ -1049,9 +1064,10 @@ static int command_events(int argc, char **argv)
         } else {
             (void)snprintf(best, sizeof(best), "-");
         }
-        (void)printf("%-6lld %-14s %-20s %-8s %-7lld %-10s %s\n",
+        (void)printf("%-6lld %-14s %-20s %-8s %-7lld %-10s %-9s %s\n",
                      (long long)event->id, event->camera, started, lasted,
-                     (long long)event->motion_frames, event->severity, best);
+                     (long long)event->motion_frames, event->severity,
+                     event->reviewed != 0 ? "yes" : "new", best);
     }
     if (matches > count) {
         const knvr_event *last = &events[page_size - 1];
@@ -1060,6 +1076,89 @@ static int command_events(int argc, char **argv)
     }
     knvr_store_close(store);
     return 0;
+}
+
+/*
+ * Mark review items seen, or new again.  By id, or every one a filter
+ * would list - which is what "mark all reviewed" means on a busy day.
+ */
+static int command_reviewed(int argc, char **argv)
+{
+    knvr_store *store = NULL;
+    knvr_query query;
+    bool clear = false;
+    bool all = false;
+    bool finding = false;
+    int64_t ids[256];
+    size_t count = 0u;
+    const int64_t now = (int64_t)time(NULL);
+    int status = 0;
+
+    knvr_query_init(&query);
+    for (int i = 0; i < argc; i++) {
+        int64_t value;
+
+        if (strcmp(argv[i], "--clear") == 0) {
+            clear = true;
+        } else if (strcmp(argv[i], "--all") == 0) {
+            all = true;
+        } else if (strcmp(argv[i], "--finding") == 0) {
+            finding = true;
+        } else if (strcmp(argv[i], "--camera") == 0 && i + 1 < argc) {
+            (void)snprintf(query.camera, sizeof(query.camera), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--severity") == 0 && i + 1 < argc) {
+            const char *severity = argv[++i];
+            if (strcmp(severity, "alert") != 0 && strcmp(severity, "detection") != 0) {
+                return usage(stderr);
+            }
+            (void)snprintf(query.severity, sizeof(query.severity), "%s", severity);
+        } else if (strcmp(argv[i], "--since") == 0 && i + 1 < argc) {
+            if (!decimal_argument(argv[++i], 0, INT32_MAX, &value)) return usage(stderr);
+            query.since = now - value;
+        } else if (decimal_argument(argv[i], 1, INT64_MAX, &value) &&
+                   count < sizeof(ids) / sizeof(ids[0])) {
+            ids[count++] = value;
+        } else {
+            return usage(stderr);
+        }
+    }
+    /* Exactly one way of saying which. */
+    if (all ? (count != 0u || clear || finding)
+            : (count == 0u || query.camera[0] != '\0' || query.severity[0] != '\0' ||
+               query.since != 0)) {
+        return usage(stderr);
+    }
+    if (!open_event_store(&store)) {
+        return 1;
+    }
+    if (all) {
+        size_t changed = 0u;
+
+        query.review_only = true;
+        if (!knvr_store_mark_reviewed(store, &query, now, &changed)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_store_error(store));
+            knvr_store_close(store);
+            return 1;
+        }
+        (void)printf("marked %zu reviewed\n", changed);
+        knvr_store_close(store);
+        return 0;
+    }
+    size_t changed = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        const bool ok = finding ? knvr_store_set_finding_reviewed(store, ids[i], !clear, now)
+                                : knvr_store_set_reviewed(store, ids[i], !clear, now);
+        if (ok) {
+            changed++;
+        } else {
+            (void)fprintf(stderr, "kilix-nvr: no %s %lld\n", finding ? "finding" : "event",
+                          (long long)ids[i]);
+            status = 1;
+        }
+    }
+    (void)printf("marked %zu %s\n", changed, clear ? "unreviewed" : "reviewed");
+    knvr_store_close(store);
+    return status;
 }
 
 static int command_prune(knvr_config *config, int argc, char **argv)

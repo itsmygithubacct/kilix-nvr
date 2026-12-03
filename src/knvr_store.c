@@ -204,6 +204,9 @@ static bool migrate_review(sqlite3 *db)
            knvr_sqlite_add_column(db, "event", "alert_labels", "TEXT NOT NULL DEFAULT 'person,car'") &&
            knvr_sqlite_add_column(db, "event", "alert_zones", "TEXT NOT NULL DEFAULT ''") &&
            knvr_sqlite_add_column(db, "event", "detection_labels", "TEXT NOT NULL DEFAULT ''") &&
+           /* When a person marked it reviewed; 0 means nobody has yet. */
+           knvr_sqlite_add_column(db, "event", "reviewed", "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "finding", "reviewed", "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "detection", "active", "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "pulse", "has_regions", "INTEGER") &&
            sqlite3_exec(db,
@@ -917,7 +920,13 @@ static void read_event(sqlite3_stmt *statement, knvr_event *out)
     out->ended = sqlite3_column_int64(statement, 3);
     out->trigger = (knvr_trigger)sqlite3_column_int(statement, 4);
     out->motion_frames = sqlite3_column_int64(statement, 5);
-    (void)snprintf(out->severity, sizeof(out->severity), "%s", sqlite3_column_text(statement, 8));
+    {
+        const unsigned char *severity = sqlite3_column_text(statement, 8);
+
+        (void)snprintf(out->severity, sizeof(out->severity), "%s",
+                       severity != NULL ? (const char *)severity : "");
+    }
+    out->reviewed = sqlite3_column_int64(statement, 9);
     out->best_score = sqlite3_column_double(statement, 6);
     (void)snprintf(out->best_label, sizeof(out->best_label), "%s",
                    label != NULL ? (const char *)label : "");
@@ -928,8 +937,8 @@ bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out)
     sqlite3_stmt *statement = NULL;
     if (store == NULL || out == NULL) return false;
     if (sqlite3_prepare_v2(store->db,
-            "SELECT id,camera,started,ended,trigger,motion_frames,best_score,best_label "
-            "FROM event WHERE id=?1", -1, &statement, NULL) != SQLITE_OK) return false;
+            "SELECT id,camera,started,ended,trigger,motion_frames,best_score,best_label,"
+            "severity,reviewed FROM event WHERE id=?1", -1, &statement, NULL) != SQLITE_OK) return false;
     sqlite3_bind_int64(statement, 1, id);
     bool found = sqlite3_step(statement) == SQLITE_ROW;
     if (found) read_event(statement, out);
@@ -960,8 +969,9 @@ bool knvr_store_events_counted(
     if (sqlite3_prepare_v2(
             store->db,
             "SELECT id, camera, started, ended, trigger, motion_frames, "
-            "best_score, best_label, severity FROM event WHERE "
+            "best_score, best_label, severity, reviewed FROM event WHERE "
             "(?7='' OR severity=?7) AND (?8=0 OR review_visible) AND "
+            "(?11=0 OR (?11=1 AND reviewed=0) OR (?11=2 AND reviewed<>0)) AND "
             "(?1 = 0 OR started >= ?1) AND (?2 = 0 OR started <= ?2) AND "
             "(?3 = '' OR camera = ?3) AND best_score >= ?4 AND "
             /* Include both delimiters for literal list membership. */
@@ -985,6 +995,7 @@ bool knvr_store_events_counted(
     sqlite3_bind_int(statement, 8, query->review_only);
     sqlite3_bind_int64(statement, 9, query->before_started);
     sqlite3_bind_int64(statement, 10, query->before_id);
+    sqlite3_bind_int(statement, 11, (int)query->reviewed);
     while (sqlite3_step(statement) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_event(statement, &out[total]);
@@ -998,6 +1009,102 @@ bool knvr_store_events_counted(
     }
     if (matches) *matches = total;
     return true;
+}
+
+bool knvr_store_set_reviewed(knvr_store *store, int64_t event_id,
+                             bool reviewed, int64_t at)
+{
+    sqlite3_stmt *statement = NULL;
+    bool found = false;
+
+    if (store == NULL || event_id <= 0 || (reviewed && at <= 0)) {
+        return false;
+    }
+    /* The first time it was marked is kept: marking twice is not news. */
+    if (sqlite3_prepare_v2(store->db,
+            "UPDATE event SET reviewed = CASE WHEN ?2 = 0 THEN 0 "
+            "WHEN reviewed <> 0 THEN reviewed ELSE ?2 END WHERE id = ?1",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot mark the event");
+    }
+    (void)sqlite3_bind_int64(statement, 1, event_id);
+    (void)sqlite3_bind_int64(statement, 2, reviewed ? at : 0);
+    if (sqlite3_step(statement) == SQLITE_DONE) {
+        found = sqlite3_changes(store->db) > 0;
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot mark the event");
+    }
+    return found;
+}
+
+bool knvr_store_mark_reviewed(knvr_store *store, const knvr_query *query,
+                              int64_t at, size_t *changed)
+{
+    knvr_query defaults;
+    sqlite3_stmt *statement = NULL;
+    int rc;
+
+    if (changed != NULL) {
+        *changed = 0u;
+    }
+    if (store == NULL || at <= 0) {
+        return false;
+    }
+    if (query == NULL) {
+        knvr_query_init(&defaults);
+        query = &defaults;
+    }
+    /* What the same query would list, less paging: "everything I can see
+     * here" is what a person means by marking it all. */
+    if (sqlite3_prepare_v2(store->db,
+            "UPDATE event SET reviewed = ?5 WHERE reviewed = 0 AND "
+            "(?4 = '' OR severity = ?4) AND (?6 = 0 OR review_visible) AND "
+            "(?1 = 0 OR started >= ?1) AND (?2 = 0 OR started <= ?2) AND "
+            "(?3 = '' OR camera = ?3)",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot mark events");
+    }
+    (void)sqlite3_bind_int64(statement, 1, query->since);
+    (void)sqlite3_bind_int64(statement, 2, query->until);
+    (void)sqlite3_bind_text(statement, 3, query->camera, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 4, query->severity, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int64(statement, 5, at);
+    (void)sqlite3_bind_int(statement, 6, query->review_only);
+    rc = sqlite3_step(statement);
+    if (rc == SQLITE_DONE && changed != NULL) {
+        *changed = (size_t)sqlite3_changes(store->db);
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK || rc != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot mark events");
+    }
+    return true;
+}
+
+bool knvr_store_set_finding_reviewed(knvr_store *store, int64_t finding,
+                                     bool reviewed, int64_t at)
+{
+    sqlite3_stmt *statement = NULL;
+    bool found = false;
+
+    if (store == NULL || finding <= 0 || (reviewed && at <= 0)) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(store->db,
+            "UPDATE finding SET reviewed = CASE WHEN ?2 = 0 THEN 0 "
+            "WHEN reviewed <> 0 THEN reviewed ELSE ?2 END WHERE id = ?1",
+            -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot mark the finding");
+    }
+    (void)sqlite3_bind_int64(statement, 1, finding);
+    (void)sqlite3_bind_int64(statement, 2, reviewed ? at : 0);
+    if (sqlite3_step(statement) == SQLITE_DONE) {
+        found = sqlite3_changes(store->db) > 0;
+    }
+    if (sqlite3_finalize(statement) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot mark the finding");
+    }
+    return found;
 }
 
 bool knvr_store_events(

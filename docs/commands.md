@@ -17,8 +17,9 @@ kilix-nvr web install-service       # enable the optional web user service
 kilix-nvr web token add|remove|list [NAME]  # read-only JSON API tokens
 kilix-nvr notify [check]            # hooks and MQTT for events (docs/integrations.md)
 kilix-nvr notify install-service    # enable the optional notification user service
-kilix-nvr events    [--since ...]   # query what happened
+kilix-nvr events    [--since ...]   # query what happened (--unreviewed: new items only)
 kilix-nvr review                    # review interface
+kilix-nvr reviewed  <event>...      # mark review items seen; --clear makes them new
 kilix-nvr play      <event-id>      # print the footage path; use view --replay to browse by time
 kilix-nvr reanalyze <event>         # re-run detection over stored footage
 kilix-nvr clip      <event>         # cut it out of the segments, -c copy

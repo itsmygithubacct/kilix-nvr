@@ -51,6 +51,8 @@ typedef struct knvr_event {
     double best_score;
     char severity[12];
     char best_label[KNVR_STORE_LABEL_MAX];
+    /* When a person marked it reviewed (Unix seconds), 0 while it is new. */
+    int64_t reviewed;
 } knvr_event;
 
 typedef struct knvr_detection {
@@ -167,6 +169,13 @@ bool knvr_store_add_media(
 
 /* -------------------------------- queries ------------------------------- */
 
+/* Which events by review state; ANY is what a zeroed query asks for. */
+typedef enum knvr_reviewed_filter {
+    KNVR_REVIEWED_ANY = 0,
+    KNVR_REVIEWED_NO,
+    KNVR_REVIEWED_YES
+} knvr_reviewed_filter;
+
 typedef struct knvr_query {
     /* Unix seconds; 0 means unbounded. */
     int64_t since;
@@ -185,6 +194,7 @@ typedef struct knvr_query {
     /* Exclusive continuation key; before_id == 0 starts the first page. */
     int64_t before_started;
     int64_t before_id;
+    knvr_reviewed_filter reviewed;
 } knvr_query;
 
 void knvr_query_init(knvr_query *query);
@@ -199,6 +209,22 @@ bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out);
 bool knvr_store_events(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
     size_t capacity, size_t *count);
+
+/*
+ * Review state.  Marking keeps the time it was first marked; clearing
+ * makes the event new again.  False when no event has that id.
+ */
+bool knvr_store_set_reviewed(knvr_store *store, int64_t event_id,
+                             bool reviewed, int64_t at);
+
+/* Mark every unreviewed event the query's camera, severity, time range and
+ * review_only would list (paging and limit ignored); `changed` counts them. */
+bool knvr_store_mark_reviewed(knvr_store *store, const knvr_query *query,
+                              int64_t at, size_t *changed);
+
+/* The same for a custom detector's finding. */
+bool knvr_store_set_finding_reviewed(knvr_store *store, int64_t finding,
+                                     bool reviewed, int64_t at);
 
 /* Also report total matches within the query limit for paged displays. */
 bool knvr_store_events_counted(

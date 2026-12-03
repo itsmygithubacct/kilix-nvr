@@ -590,6 +590,69 @@ static bool test_review_severity(void)
     return true;
 }
 
+static bool test_review_state(void)
+{
+    knvr_store *store = NULL;
+    knvr_camera camera = {.name = "front", .alert_labels = "person",
+                          .alert_zones = "", .detection_labels = ""};
+    knvr_detection row = {.label = "person", .score = 0.8};
+    knvr_event events[4];
+    knvr_event one;
+    knvr_query query;
+    int64_t first = 0, second = 0, third = 0;
+    size_t count = 0u, changed = 0u;
+
+    CHECK(fresh(&store));
+    CHECK(knvr_store_event_open_policy(store, &camera, KNVR_TRIGGER_MOTION, NOW, &first));
+    row.event = first;
+    CHECK(knvr_store_add_detection(store, &row));
+    CHECK(knvr_store_event_close(store, first, NOW + 5));
+    CHECK(knvr_store_event_open_policy(store, &camera, KNVR_TRIGGER_MOTION, NOW + 10, &second));
+    CHECK(knvr_store_event_close(store, second, NOW + 15));
+    (void)snprintf(camera.name, sizeof(camera.name), "back");
+    CHECK(knvr_store_event_open_policy(store, &camera, KNVR_TRIGGER_MOTION, NOW + 20, &third));
+    CHECK(knvr_store_event_close(store, third, NOW + 25));
+
+    /* Everything starts unreviewed. */
+    knvr_query_init(&query);
+    query.reviewed = KNVR_REVIEWED_NO;
+    CHECK(knvr_store_events(store, &query, events, 4u, &count) && count == 3u);
+    CHECK(events[0].reviewed == 0 && events[2].reviewed == 0);
+
+    CHECK(knvr_store_set_reviewed(store, first, true, NOW + 100));
+    CHECK(knvr_store_get_event(store, first, &one));
+    CHECK(one.reviewed == NOW + 100);
+    CHECK(strcmp(one.severity, "alert") == 0);
+    CHECK(knvr_store_events(store, &query, events, 4u, &count) && count == 2u);
+    query.reviewed = KNVR_REVIEWED_YES;
+    CHECK(knvr_store_events(store, &query, events, 4u, &count) && count == 1u);
+    CHECK(events[0].id == first);
+
+    /* Marking again keeps the first time; clearing makes it new. */
+    CHECK(knvr_store_set_reviewed(store, first, true, NOW + 200));
+    CHECK(knvr_store_get_event(store, first, &one) && one.reviewed == NOW + 100);
+    CHECK(knvr_store_set_reviewed(store, first, false, NOW + 300));
+    CHECK(knvr_store_get_event(store, first, &one) && one.reviewed == 0);
+    CHECK(!knvr_store_set_reviewed(store, 999999, true, NOW));
+
+    /* Mark all of one camera's detections, leaving its alert and the
+     * other camera alone. */
+    knvr_query_init(&query);
+    (void)snprintf(query.camera, sizeof(query.camera), "front");
+    (void)snprintf(query.severity, sizeof(query.severity), "detection");
+    CHECK(knvr_store_mark_reviewed(store, &query, NOW + 400, &changed));
+    CHECK(changed == 1u);
+    CHECK(knvr_store_get_event(store, second, &one) && one.reviewed == NOW + 400);
+    CHECK(knvr_store_get_event(store, first, &one) && one.reviewed == 0);
+    CHECK(knvr_store_get_event(store, third, &one) && one.reviewed == 0);
+    knvr_query_init(&query);
+    CHECK(knvr_store_mark_reviewed(store, &query, NOW + 500, &changed));
+    CHECK(changed == 2u);
+    CHECK(knvr_store_get_event(store, second, &one) && one.reviewed == NOW + 400);
+    knvr_store_close(store);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 static bool
@@ -859,6 +922,7 @@ main(void)
         {"detections carry their track",
          test_detections_carry_their_track},
         {"review severity and zone membership", test_review_severity},
+        {"review state", test_review_state},
         {"an older store is migrated", test_an_older_store_is_migrated},
         {"snapshots expire on their own clock",
          test_snapshots_expire_on_their_own_clock}

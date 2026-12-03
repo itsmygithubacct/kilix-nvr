@@ -191,6 +191,41 @@ ids = [int(row.split()[0]) for row in first[1:-1] + second[1:]]
 assert ids == list(range(90200,89999,-1))
 PYTEST
 
+# Review state: alerts and detections are new until someone marks them.
+python3 - "$command_path" "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+import sqlite3, subprocess, sys
+exe, path = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    db.executemany("INSERT INTO event(id,camera,started,severity) VALUES(?,?,?,?)",
+                   [(70001,'rev-cam1',50,'alert'),(70002,'rev-cam1',51,'detection'),
+                    (70003,'rev-cam2',52,'detection')])
+    finding = db.execute("INSERT INTO finding(camera,detector,at,label) "
+                         "VALUES('rev-cam1','fixture',53,'cat')").lastrowid
+def ids(*args):
+    out = subprocess.check_output([exe, 'events', *args], text=True).splitlines()
+    return [int(row.split()[0]) for row in out[1:] if row[:1].isdigit() and 70000 < int(row.split()[0]) < 70010]
+def run(*args, ok=True):
+    proc = subprocess.run([exe, *args], capture_output=True, text=True)
+    assert (proc.returncode == 0) == ok, (args, proc.stdout, proc.stderr)
+    return proc.stdout + proc.stderr
+assert ids('--unreviewed') == [70003, 70002, 70001]
+header = subprocess.check_output([exe, 'events', '--camera', 'rev-cam1'], text=True).splitlines()
+assert 'REVIEWED' in header[0] and all(' new ' in row for row in header[1:])
+assert 'marked 2 reviewed' in run('reviewed', '70001', '70003')
+assert ids('--reviewed') == [70003, 70001]
+assert ids('--unreviewed', '--severity', 'detection') == [70002]
+assert 'marked 1 unreviewed' in run('reviewed', '--clear', '70003')
+assert 'no event 79999' in run('reviewed', '79999', ok=False)
+run('reviewed', ok=False)
+run('reviewed', 'x', ok=False)
+assert 'marked 1 reviewed' in run('reviewed', '--all', '--camera', 'rev-cam2', '--severity', 'detection')
+assert ids('--unreviewed') == [70002]
+run('reviewed', '--finding', str(finding))
+with sqlite3.connect(path) as db:
+    assert db.execute("SELECT reviewed>0 FROM finding WHERE id=?", (finding,)).fetchone()[0]
+    db.execute("DELETE FROM event WHERE id BETWEEN 70001 AND 70003")
+PYTEST
+
 python3 - "$command_path" <<'PYTEST'
 import re, subprocess, sys
 from pathlib import Path
