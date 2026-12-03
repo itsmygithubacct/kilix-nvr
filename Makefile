@@ -233,7 +233,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	$(WALL_TEST_ENV) python3 tests/test_display.py "$(COMMAND)"; \
 	sh tests/test_wall_module_objects.sh "$(DISPLAY_DIR)/terminal.so"; \
 	python3 tests/test_archive.py; \
-	python3 tests/test_web.py "$(COMMAND)"; \
+	$(WALL_TEST_ENV) python3 tests/test_web.py "$(COMMAND)"; \
 	python3 tests/test_security.py; \
 	python3 tests/test_sweep.py "$(COMMAND)"; \
 	python3 tests/test_yolox_trainer.py; \
