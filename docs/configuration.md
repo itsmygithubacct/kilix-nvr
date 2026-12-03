@@ -203,4 +203,38 @@ recorded motion level and treats tracked observations as potentially active.
 
 ## Archive backup and restore
 
-Take a consistent filesystem snapshot of the full recorder root, or quiesce writers while copying the media and databases. Back up every database under `state/` using SQLite’s online backup API (Python `sqlite3.Connection.backup`) or the sqlite3 shell’s `.backup` command. A plain copy of an open database can omit committed WAL records. Preserve directory layout and private permissions. Restore the database backups and media together under the original absolute recorder path before starting it, since media rows can contain absolute paths. Keep a separate private backup of the stream definitions.
+`kilix-nvr backup DIR` copies the whole recorder root (`KILIX_NVR_HOME`) into
+`DIR`, a new directory it creates with mode `0700`. Every SQLite database —
+the event history in `state/events.db`, camera policy, browser logins,
+training projects — goes through SQLite's online backup API, so rows the
+running recorder has committed but not yet checkpointed out of its
+write-ahead log are kept; a plain copy of an open database can lose them.
+Media, segments, stills, masks and zones are copied as they are, with their
+private permissions. A `manifest.json` with each file's size and SHA-256 is
+written last, so a backup without one was cut short. The recorder may keep
+running: a segment still being written is copied as far as it has got, and
+footage retention removes while the copy runs is skipped and counted.
+
+```sh
+kilix-nvr backup /backups/nvr-2026-12-03
+kilix-nvr restore --check /backups/nvr-2026-12-03   # verify only
+```
+
+To restore, stop the recorder service and move the old root aside (or lose
+it), then run `kilix-nvr restore DIR` with the same `KILIX_NVR_HOME` the backup
+was taken from. Restore verifies every file against the manifest and every
+database with SQLite's integrity check before it writes anything, builds the
+root beside its final location and renames it into place, so a damaged backup
+restores nothing. It refuses a different root, since media rows hold absolute
+paths, and refuses to merge into an existing one.
+
+Your own backup tooling can do the same by hand: take a consistent
+filesystem snapshot of the root, or copy each database with SQLite's online
+backup API (Python `sqlite3.Connection.backup`, or the sqlite3 shell's
+`.backup`) and the rest of the root with its layout and permissions, then
+restore both together under the original absolute path before starting the
+recorder.
+
+The camera URLs live in kilix-rtsp's `cameras.conf`, outside the recorder
+root. They carry credentials, so the backup leaves them out; keep a separate
+private copy of that file.

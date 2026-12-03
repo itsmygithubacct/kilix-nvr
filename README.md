@@ -79,6 +79,7 @@ kilix-nvr service install
 | `kilix-nvr reanalyze EVENT` | Re-run detection over stored footage. |
 | `kilix-nvr zones NAME` / `zone add\|remove\|paint NAME ...` | List and edit a camera's painted zones. |
 | `kilix-nvr prune` | Apply retention. |
+| `kilix-nvr backup DIR` / `restore DIR` | Copy the recorder root with its event history while it records, and put it back ([backup and restore](docs/configuration.md#archive-backup-and-restore)). |
 | `kilix-nvr detector add\|set\|remove\|list` / `findings` / `sweep` | Attach custom detectors per camera (live, motion or sweep) and read what they found. |
 | `kilix-coral-install` | Optional USB Coral detector, downloaded and verified from upstream. |
 | `make && make test` | Build and run the C, shell and Python tests. The C build requires SQLite, zlib and libpng development headers. |

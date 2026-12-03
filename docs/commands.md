@@ -24,6 +24,8 @@ kilix-nvr zones     <name>          # a camera's zones and what they do
 kilix-nvr zone      add|remove|paint <name> ...
 kilix-nvr prune                     # apply retention
 kilix-nvr prune --set-cap-mb 500000 # save a global size cap; off removes it
+kilix-nvr backup    <new-dir>       # recorder root and event history, while recording
+kilix-nvr restore   [--check] <dir> # verify, then restore to the root it came from
 kilix-nvr detector add porch plates mode=motion  # attach a custom detector
 kilix-nvr detector list [porch]     # custom detectors, per camera
 kilix-nvr findings [--detector plates]  # what custom detectors saw

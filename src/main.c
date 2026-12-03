@@ -71,6 +71,9 @@ static int usage(FILE *stream)
         "                          a still per camera each day (default 15:00), played back\n"
         "  web [user NAME|install-service]  open the authenticated browser interface\n"
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
+        "  backup <new-dir>        copy the recorder home, event history included,\n"
+        "                          safely while it records (cameras.conf excluded)\n"
+        "  restore [--check] <dir> verify a backup, then put it back where it was taken\n"
         "  train [project]         label frames and train, review and install custom\n"
         "                          detector models (docs/custom-detectors.md)\n"
         "  add <name>              onboard a camera; records continuously with\n"
@@ -104,7 +107,9 @@ static int usage(FILE *stream)
         "  snapshots [name] [--limit N]\n"
         "                          each event's best detection, boxed\n"
         "  snapshot <event>        print that event's snapshot path\n"
-        "  zone paint <name>       grab a frame and paint its zones\n"
+        "  zone paint <name>       grab a frame and paint its zones\n");
+    (void)fprintf(
+        stream,
         "  view [name] [--replay]  watch the cameras: the picture, what the\n"
         "                          models make of it, and motion and sound\n"
         "                          drawn as waveforms under each one.  r on\n"
@@ -614,7 +619,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(command, "relay-worker") == 0 || strcmp(command, "web") == 0 ||
         strcmp(command, "display") == 0 || strcmp(command, "camera") == 0 ||
-        strcmp(command, "train") == 0 || strcmp(command, "timelapse") == 0) {
+        strcmp(command, "train") == 0 || strcmp(command, "timelapse") == 0 ||
+        strcmp(command, "backup") == 0 || strcmp(command, "restore") == 0) {
         char binary[KNVR_PATH_MAX], script[KNVR_PATH_MAX];
         ssize_t n = readlink("/proc/self/exe", binary, sizeof(binary) - 1);
         if (n <= 0 || (size_t)n >= sizeof(binary) - 1) return 1;
@@ -622,6 +628,9 @@ int main(int argc, char **argv)
         char *slash = strrchr(binary, '/');
         if (!slash) return 1;
         if (setenv("KILIX_NVR_EXECUTABLE", binary, 1) != 0) return 1;
+        /* One module serves both directions; it learns which from here,
+         * since argv[1] becomes the script path. */
+        if (setenv("KILIX_NVR_COMMAND", command, 1) != 0) return 1;
         /* The wall decodes pictures on a dozen threads; glibc gives each
          * its own arena and keeps freed pictures in all of them, which held
          * ~400 MB on a wall that needs well under half of that. Two arenas
@@ -633,6 +642,8 @@ int main(int argc, char **argv)
                              : strcmp(command, "train") == 0 ? "train_ui.py"
                              : strcmp(command, "web") == 0 ? "web.py"
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
+                             : strcmp(command, "backup") == 0 ||
+                                       strcmp(command, "restore") == 0 ? "backup.py"
                                                              : "display.py";
         const char *locations[] = {"display", ".", "../libexec/kilix-nvr"};
         for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
