@@ -27,6 +27,8 @@ kilix-nvr export    <name> --from 08:00 --until 18:00 --speed 60  # timelapse of
 kilix-nvr objects   <event>         # the things it was, not the frames
 kilix-nvr zones     <name>          # a camera's zones and what they do
 kilix-nvr zone      add|remove|paint <name> ...
+kilix-nvr object-mask <name> <label|all> x,y,... | --clear | paint  # where a class is ignored
+kilix-nvr object-masks <name>       # the classes masked on a camera
 kilix-nvr prune                     # apply retention
 kilix-nvr prune --set-cap-mb 500000 # save a global size cap; off removes it
 kilix-nvr backup    <new-dir>       # recorder root and event history, while recording

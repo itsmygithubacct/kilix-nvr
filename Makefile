@@ -85,6 +85,7 @@ OBJECTS := \
 	$(BUILD_DIR)/knvr_clip.o \
 	$(BUILD_DIR)/knvr_config.o \
 	$(BUILD_DIR)/knvr_custom.o \
+	$(BUILD_DIR)/knvr_object_mask.o \
 	$(BUILD_DIR)/knvr_relay.o \
 	$(BUILD_DIR)/knvr_review.o \
 	$(BUILD_DIR)/knvr_run.o \

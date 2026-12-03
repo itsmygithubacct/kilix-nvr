@@ -41,6 +41,34 @@ The point tested is the middle of the box's bottom edge — where the thing
 touches the ground. A centroid puts a tall person in the zone their chest is
 over, which for a camera looking down a drive is routinely the wrong one.
 
+## Object masks
+
+The motion mask (`mask-polygon`, **Paint motion mask** on the wall) says
+which pixels may not start or extend an event. An object mask is separate:
+it says where a detection of one class does not count, without blinding the
+camera there. A parked car across the road that the model calls a car every
+frame, or a poster of a person in a shop window, can be ignored while a real
+person walking past the poster still opens an event.
+
+```sh
+kilix-nvr object-mask front car 0.6,0,1,0,1,0.3,0.6,0.3     # Frigate's normalised polygon
+kilix-nvr object-mask front person 0.1,0.2,0.2,0.2,0.2,0.5,0.1,0.5
+kilix-nvr object-mask paint front person                    # over a fresh frame, in kilix-mask
+kilix-nvr object-mask front all 0,0.9,1,0.9,1,1,0,1         # every class: the timestamp bar
+kilix-nvr object-masks front                                # which classes are masked
+kilix-nvr object-mask front car --clear
+```
+
+Each class has its own kilix-mask file,
+`<KILIX_NVR_HOME>/object-masks/<camera>@<label>.png`, so the masks of two
+classes may overlap and each is cleared on its own. `all` applies to every
+class. A detection is dropped, before tracking and storage as the camera's
+`min_score` and `objects` filters are, when the middle of its box's bottom
+edge falls on a painted cell of its class's mask or the `all` mask; any
+painted region counts. Polygons add to what is painted. Masks are read when
+a camera starts, so apply changes to reload a running recorder. The camera
+reports `object-masked` when it starts with any.
+
 ## Review severity
 
 Each event starts as a detection. A matching observation promotes it to an

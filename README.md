@@ -80,6 +80,7 @@ kilix-nvr service install
 | `kilix-nvr reanalyze EVENT` | Re-run detection over stored footage. |
 | `kilix-nvr export NAME --from T --until T [--speed N]` | Export retained footage between two times as an MP4, optionally as a timelapse ([docs/timelapse.md](docs/timelapse.md)). |
 | `kilix-nvr zones NAME` / `zone add\|remove\|paint NAME ...` | List and edit a camera's painted zones. |
+| `kilix-nvr object-mask NAME LABEL x,y,...` / `object-masks NAME` | Ignore one class of object in part of the picture, apart from the motion mask ([object masks](docs/zones-and-tracking.md#object-masks)). |
 | `kilix-nvr prune` | Apply retention. |
 | `kilix-nvr backup DIR` / `restore DIR` | Copy the recorder root with its event history while it records, and put it back ([backup and restore](docs/configuration.md#archive-backup-and-restore)). |
 | `kilix-nvr detector add\|set\|remove\|list` / `findings` / `sweep` | Attach custom detectors per camera (live, motion or sweep) and read what they found. |

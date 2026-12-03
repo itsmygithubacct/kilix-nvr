@@ -512,6 +512,46 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertEqual(sorted(db.execute("SELECT label FROM detection").fetchall()),
                              [("dog",), ("speech",)])
 
+    def test_object_masks_are_per_class_and_apart_from_motion(self):
+        self.command("set", "cam1", "detect=always", "motion=on", "objects=", "record=off")
+        self.env["KILIX_OBJECT_DETECTOR"] = str(Path(__file__).with_name("fake_detect.py").resolve())
+        whole = "0,0,1,0,1,1,0,1"
+        def run():
+            database = self.nvr / "state/events.db"
+            database.unlink(missing_ok=True)
+            result = self.command("run", "--no-publish", "--seconds", "3")
+            with sqlite3.connect(database) as db:
+                labels = [r[0] for r in db.execute("SELECT label FROM detection")]
+                events = db.execute("SELECT count(*) FROM event").fetchone()[0]
+            return result.stdout, labels, events
+        _, labels, _ = run()
+        self.assertIn("person", labels)
+        self.assertIn("no object masks", self.command("object-masks", "cam1").stdout)
+        # A person mask over everything: no person counts, motion still does.
+        self.assertIn("person ignored", self.command("object-mask", "cam1", "person", whole).stdout)
+        self.assertEqual(self.command("object-masks", "cam1").stdout.split(), ["person"])
+        out, labels, events = run()
+        self.assertIn("object-masked", out)
+        self.assertNotIn("person", labels)
+        self.assertGreater(events, 0)
+        self.assertFalse((self.nvr / "masks").exists() and any((self.nvr / "masks").iterdir()))
+        # Another class's mask leaves people alone.
+        self.command("object-mask", "cam1", "person", "--clear")
+        self.command("object-mask", "cam1", "car", whole)
+        _, labels, _ = run()
+        self.assertIn("person", labels)
+        # "all" covers every class, but only where it is painted.
+        self.command("object-mask", "cam1", "all", "0,0,0.05,0,0.05,0.05")
+        _, labels, _ = run()
+        self.assertIn("person", labels)
+        self.command("object-mask", "cam1", "all", whole)
+        _, labels, _ = run()
+        self.assertNotIn("person", labels)
+        for args in (("cam1", "toaster", whole), ("cam1", "person", "0,0,1"),
+                     ("absent", "person", whole), ("cam1", "person")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.command("object-mask", *args)
+
     def test_shared_detector_visits_each_of_three_cameras_once_per_pass(self):
         for name in ("cam2", "cam3"):
             with self.sources.open("a") as stream:

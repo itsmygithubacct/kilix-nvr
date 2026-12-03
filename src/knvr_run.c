@@ -26,6 +26,7 @@
 #include "knvr_track.h"
 #include "knvr_watch.h"
 #include "knvr_zone.h"
+#include "knvr_object_mask.h"
 #include "knvr_png.h"
 
 #include "kilix_object_detect.h"
@@ -138,6 +139,7 @@ typedef struct camera_run {
     ksd_listener *sound;
     knvr_tracker *tracker;
     knvr_zones *zones;
+    knvr_object_masks *object_masks;  /* where a class does not count */
     krtsp_frame *ring;
 
     int64_t event_id;
@@ -446,6 +448,8 @@ static void camera_stop(camera_run *run)
     knvr_listener_close(run->sound, run->sound_relay);
     knvr_tracker_free(run->tracker);
     knvr_zones_free(run->zones);
+    knvr_object_masks_free(run->object_masks);
+    run->object_masks = NULL;
     /* The producer owns the object, so it unlinks it: a ring left behind
      * by a dead recorder is a viewer attaching to frames that stopped. */
     krtsp_frame_free(run->ring);
@@ -628,6 +632,19 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
             (void)fprintf(stderr,
                           "kilix-nvr: %s: cannot read the zone map; no "
                           "zones\n", run->name);
+        }
+    }
+    {
+        char directory[KNVR_PATH_MAX];
+        char problem[96];
+
+        if (knvr_paths_subdir(directory, sizeof(directory), "object-masks") &&
+            knvr_object_masks_load(&run->object_masks, directory, run->name,
+                                   knvr_watch_width(run->watch),
+                                   knvr_watch_height(run->watch), problem,
+                                   sizeof(problem)) &&
+            problem[0] != '\0') {
+            (void)fprintf(stderr, "kilix-nvr: %s: %s; ignoring it\n", run->name, problem);
         }
     }
     run->wants_sound = policy->sound_events;
@@ -1015,7 +1032,10 @@ static void apply_detections(camera_run *run, knvr_store *store,
      * fails it did not happen as far as this camera is concerned. */
     for (size_t i = 0u; i < detections && kept_count < KOD_BOX_MAX; i++) {
         if ((double)seen[i].score < run->policy.min_score ||
-            !knvr_camera_keeps(&run->policy, kod_label(seen[i].class_id))) {
+            !knvr_camera_keeps(&run->policy, kod_label(seen[i].class_id)) ||
+            knvr_object_masks_hide(run->object_masks, kod_label(seen[i].class_id),
+                                   seen[i].at.x, seen[i].at.y, seen[i].at.w,
+                                   seen[i].at.h)) {
             run->filtered++;
             continue;
         }
@@ -1765,10 +1785,12 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
     for (size_t i = 0u; i < prepared; i++) {
         if (stop_requested) break;
         if (runs[count].prepared && camera_start(&runs[count], options)) {
-            (void)printf("%s at %dx%d%s%s%s%s\n", runs[count].name,
+            (void)printf("%s at %dx%d%s%s%s%s%s\n", runs[count].name,
                          knvr_watch_width(runs[count].watch),
                          knvr_watch_height(runs[count].watch),
                          runs[count].options.mask_path != NULL ? " masked" : "",
+                         knvr_object_masks_count(runs[count].object_masks) > 0u
+                             ? " object-masked" : "",
                          runs[count].zones != NULL ? " zoned" : "",
                          runs[count].detects
                              ? " detecting"

@@ -1,8 +1,10 @@
 #include "knvr_zone.h"
+#include "knvr_object_mask.h"
 
 #include "kilix_mask.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define CHECK(condition)                                                      \
@@ -391,6 +393,73 @@ static bool test_zone_capacity(void)
     return true;
 }
 
+/* Each class has its own mask; "all" covers every class; motion masks
+ * are another file altogether. */
+static bool test_object_masks_are_per_class(void)
+{
+    const char *reason = NULL;
+    knvr_object_masks *masks = NULL;
+    char path[512];
+    char problem[96];
+    float xy[16];
+    size_t painted = 0u;
+
+    (void)system("rm -rf build/object-masks && mkdir -p build/object-masks");
+    CHECK(!knvr_object_mask_path(path, sizeof(path), "build/object-masks", "cam1", "toaster"));
+    CHECK(!knvr_object_mask_path(path, sizeof(path), "build/object-masks", "a/b", "person"));
+    /* Person ignored on the left half, car on the top half: they overlap
+     * in the top-left quarter, which only separate files allow. */
+    CHECK(knvr_object_mask_path(path, sizeof(path), "build/object-masks", "cam1", "person"));
+    CHECK(strcmp(path, "build/object-masks/cam1@person.png") == 0);
+    CHECK(knvr_polygon_parse("0,0,0.5,0,0.5,1,0,1", xy, 8u) == 4u);
+    CHECK(knvr_mask_paint_polygon(path, 1u, xy, 4u, true, 640, 360, 1, &painted, &reason));
+    CHECK(knvr_object_mask_path(path, sizeof(path), "build/object-masks", "cam1", "car"));
+    CHECK(knvr_polygon_parse("0,0,1,0,1,0.5,0,0.5", xy, 8u) == 4u);
+    CHECK(knvr_mask_paint_polygon(path, 1u, xy, 4u, true, 640, 360, 1, &painted, &reason));
+    /* Another camera's mask is not this one's. */
+    CHECK(knvr_object_mask_path(path, sizeof(path), "build/object-masks", "cam10", "dog"));
+    CHECK(knvr_polygon_parse("0,0,1,0,1,1,0,1", xy, 8u) == 4u);
+    CHECK(knvr_mask_paint_polygon(path, 1u, xy, 4u, true, 640, 360, 1, &painted, &reason));
+
+    /* Boxes arrive at twice the painted size: the map is reconciled. */
+    CHECK(knvr_object_masks_load(&masks, "build/object-masks", "cam1", 1280, 720,
+                                 problem, sizeof(problem)));
+    CHECK(knvr_object_masks_count(masks) == 2u);
+    /* The ground point decides: a person standing on the left. */
+    CHECK(knvr_object_masks_hide(masks, "person", 100, 300, 100, 300));
+    CHECK(!knvr_object_masks_hide(masks, "person", 900, 300, 100, 300));
+    CHECK(!knvr_object_masks_hide(masks, "dog", 100, 300, 100, 300));
+    /* A car whose box starts high but stands in the lower half counts. */
+    CHECK(!knvr_object_masks_hide(masks, "car", 900, 100, 100, 400));
+    CHECK(knvr_object_masks_hide(masks, "car", 900, 100, 100, 200));
+    knvr_object_masks_free(masks);
+
+    CHECK(knvr_object_mask_path(path, sizeof(path), "build/object-masks", "cam1", "all"));
+    CHECK(knvr_polygon_parse("0.9,0.9,1,0.9,1,1,0.9,1", xy, 8u) == 4u);
+    CHECK(knvr_mask_paint_polygon(path, 1u, xy, 4u, true, 640, 360, 1, &painted, &reason));
+    CHECK(knvr_object_masks_load(&masks, "build/object-masks", "cam1", 640, 360, NULL, 0u));
+    CHECK(knvr_object_masks_count(masks) == 3u);
+    CHECK(knvr_object_masks_hide(masks, "dog", 600, 300, 20, 50));
+    CHECK(!knvr_object_masks_hide(masks, "dog", 400, 300, 20, 50));
+    knvr_object_masks_free(masks);
+
+    /* None at all is an empty set; a broken file is named, not fatal. */
+    CHECK(knvr_object_masks_load(&masks, "build/object-masks", "cam2", 640, 360, NULL, 0u));
+    CHECK(knvr_object_masks_count(masks) == 0u);
+    CHECK(!knvr_object_masks_hide(masks, "person", 0, 0, 640, 360));
+    knvr_object_masks_free(masks);
+    FILE *broken = fopen("build/object-masks/cam2@person.png", "w");
+    CHECK(broken != NULL);
+    (void)fputs("not a mask", broken);
+    (void)fclose(broken);
+    CHECK(knvr_object_masks_load(&masks, "build/object-masks", "cam2", 640, 360,
+                                 problem, sizeof(problem)));
+    CHECK(knvr_object_masks_count(masks) == 0u);
+    CHECK(strstr(problem, "person") != NULL);
+    knvr_object_masks_free(masks);
+    return true;
+}
+
 int main(void)
 {
     const struct {
@@ -409,7 +478,8 @@ int main(void)
         {"an unnamed region is still a zone",
          test_an_unnamed_region_is_still_a_zone},
         {"nonsense is refused", test_nonsense_is_refused},
-        {"polygons and required zones", test_polygons_and_required_zones}
+        {"polygons and required zones", test_polygons_and_required_zones},
+        {"object masks are per class", test_object_masks_are_per_class}
     };
     size_t passed = 0u;
 

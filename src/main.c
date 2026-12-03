@@ -19,6 +19,7 @@
 #include "kilix_sound_detect.h"
 #include "knvr_track.h"
 #include "knvr_zone.h"
+#include "knvr_object_mask.h"
 
 #include "soft_raster.h"
 #include "knvr_store.h"
@@ -119,6 +120,10 @@ static int usage(FILE *stream)
         "  zone remove <name> <zone>\n"
         "  mask-polygon <name> x,y,x,y,... [x,y,...]\n"
         "                          add polygons to the motion mask\n"
+        "  object-mask <name> <label|all> x,y,... [x,y,...] | --clear\n"
+        "  object-mask paint <name> <label|all>\n"
+        "  object-masks <name>     where a class of object is ignored, apart\n"
+        "                          from the motion mask\n"
         "  snapshots [name] [--limit N]\n"
         "                          each event's best detection, boxed\n"
         "  snapshot <event>        print that event's snapshot path\n"
@@ -601,6 +606,8 @@ static bool grab_frame(const char *, const char *, int *, int *);
 static int command_zones(knvr_config *config, int argc, char **argv);
 static int command_zone(knvr_config *config, int argc, char **argv);
 static int command_mask_polygon(knvr_config *config, int argc, char **argv);
+static int command_object_mask(knvr_config *config, int argc, char **argv);
+static int command_object_masks(knvr_config *config, int argc, char **argv);
 static int command_snapshots(int argc, char **argv);
 static int command_detector(knvr_config *config, int argc, char **argv);
 static int command_findings(int argc, char **argv);
@@ -793,6 +800,10 @@ int main(int argc, char **argv)
         status = command_objects(argc - 2, argv + 2);
     } else if (strcmp(command, "zones") == 0) {
         status = command_zones(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "object-mask") == 0) {
+        status = command_object_mask(config, argc - 2, argv + 2);
+    } else if (strcmp(command, "object-masks") == 0) {
+        status = command_object_masks(config, argc - 2, argv + 2);
     } else if (strcmp(command, "mask-polygon") == 0) {
         status = command_mask_polygon(config, argc - 2, argv + 2);
     } else if (strcmp(command, "snapshots") == 0) {
@@ -1783,6 +1794,163 @@ static bool grab_frame(const char *camera, const char *ppm, int *width,
     return ok;
 }
 
+/*
+ * Hand the terminal to the mask editor over `frame`, editing `path`.
+ *
+ * Handing over rather than shelling out: the editor owns the terminal
+ * from here, and a wrapper process sitting in the middle of a full-screen
+ * graphical program is a wrapper that breaks its input.  Returns only on
+ * failure.
+ */
+static int exec_painter(const char *frame, const char *path)
+{
+    char binary[KNVR_PATH_MAX];
+    const ssize_t length = readlink("/proc/self/exe", binary, sizeof(binary));
+    if (length > 0 && (size_t)length < sizeof(binary)) {
+        binary[length] = '\0';
+        char *slash = strrchr(binary, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+            const char *dirs[] = {"display", "../libexec/kilix-nvr"};
+            for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+                char editor[KNVR_PATH_MAX];
+                int n = snprintf(editor, sizeof(editor), "%s/%s/kilix-mask", binary, dirs[i]);
+                if (n > 0 && (size_t)n < sizeof(editor))
+                    (void)execl(editor, "kilix-mask", "--image", frame, path, (char *)NULL);
+            }
+        }
+    }
+    (void)execlp("kilix-mask", "kilix-mask", "--image", frame, path,
+                 (char *)NULL);
+    (void)fprintf(stderr,
+                  "kilix-nvr: kilix-mask is not installed; run "
+                  "`kilix install kilix-mask`\n");
+    return 1;
+}
+
+/*
+ * Object masks: where one class of object does not count, independent of
+ * the motion mask (include/knvr_object_mask.h).
+ *
+ *   object-mask NAME LABEL x,y,... [x,y,...]   add polygons
+ *   object-mask NAME LABEL --clear             remove that class's mask
+ *   object-mask paint NAME LABEL               paint it over a fresh frame
+ *   object-masks NAME                          list them
+ */
+static int command_object_mask(knvr_config *config, int argc, char **argv)
+{
+    knvr_camera camera;
+    char directory[KNVR_PATH_MAX];
+    char path[KNVR_PATH_MAX];
+    const bool paint = argc >= 1 && strcmp(argv[0], "paint") == 0;
+    const char *name;
+    const char *label;
+
+    if (paint) {
+        argc--;
+        argv++;
+    }
+    if (argc < (paint ? 2 : 3) || (paint && argc != 2)) {
+        return usage(stderr);
+    }
+    name = argv[0];
+    label = argv[1];
+    if (!knvr_config_get(config, name, &camera)) {
+        (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", name);
+        return 1;
+    }
+    if (!knvr_paths_subdir(directory, sizeof(directory), "object-masks")) {
+        return 1;
+    }
+    if (!knvr_object_mask_path(path, sizeof(path), directory, name, label)) {
+        (void)fprintf(stderr, "kilix-nvr: an object mask is for a detector class such "
+                              "as person or car, or all\n");
+        return 1;
+    }
+    if (paint) {
+        char frame[KNVR_PATH_MAX];
+        int width = 0;
+        int height = 0;
+
+        if (snprintf(frame, sizeof(frame), "%s/%s-frame.ppm", directory, name) >=
+                (int)sizeof(frame) ||
+            !grab_frame(name, frame, &width, &height)) {
+            return 1;
+        }
+        (void)printf("painting where %s is ignored on %s over a %dx%d frame; any "
+                     "painted region masks it\n", label, name, width, height);
+        return exec_painter(frame, path);
+    }
+    if (argc == 3 && strcmp(argv[2], "--clear") == 0) {
+        if (remove(path) != 0 && errno != ENOENT) {
+            (void)fprintf(stderr, "kilix-nvr: cannot remove %s: %s\n", path,
+                          strerror(errno));
+            return 1;
+        }
+        (void)printf("%s: %s is no longer masked; apply changes to reload a running "
+                     "recorder\n", name, label);
+        return 0;
+    }
+    size_t total = 0u;
+    for (int i = 2; i < argc; i++) {
+        const size_t points = knvr_polygon_parse(argv[i], polygon_xy, ZONE_POLYGON_MAX);
+        const char *reason = NULL;
+        size_t painted = 0u;
+
+        if (points == 0u) {
+            (void)fprintf(stderr, "kilix-nvr: %s: polygon is x,y pairs from 0 to 1\n",
+                          argv[i]);
+            return 1;
+        }
+        if (!knvr_mask_paint_polygon(path, 1u, polygon_xy, points, true,
+                                     KNVR_MOTION_WIDTH, KNVR_MOTION_HEIGHT, 1,
+                                     &painted, &reason)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n",
+                          reason != NULL ? reason : "cannot paint the object mask");
+            return 1;
+        }
+        total += painted;
+    }
+    (void)printf("%s: %s ignored on %zu more pixels of %dx%d; apply changes to "
+                 "reload a running recorder\n", name, label, total,
+                 KNVR_MOTION_WIDTH, KNVR_MOTION_HEIGHT);
+    return 0;
+}
+
+static int command_object_masks(knvr_config *config, int argc, char **argv)
+{
+    knvr_camera camera;
+    knvr_object_masks *masks = NULL;
+    char directory[KNVR_PATH_MAX];
+    char problem[96];
+
+    if (argc != 1) {
+        return usage(stderr);
+    }
+    if (!knvr_config_get(config, argv[0], &camera)) {
+        (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", argv[0]);
+        return 1;
+    }
+    /* Listing needs no camera: the geometry is the masks' own. */
+    if (!knvr_paths_subdir(directory, sizeof(directory), "object-masks") ||
+        !knvr_object_masks_load(&masks, directory, argv[0], KNVR_MOTION_WIDTH,
+                                KNVR_MOTION_HEIGHT, problem, sizeof(problem))) {
+        return 1;
+    }
+    if (problem[0] != '\0') {
+        (void)fprintf(stderr, "kilix-nvr: %s: %s\n", argv[0], problem);
+    }
+    if (knvr_object_masks_count(masks) == 0u) {
+        (void)printf("no object masks for %s; add one with `kilix-nvr object-mask %s "
+                     "LABEL x,y,...`\n", argv[0], argv[0]);
+    }
+    for (size_t i = 0u; i < knvr_object_masks_count(masks); i++) {
+        (void)printf("%s\n", knvr_object_masks_label(masks, i));
+    }
+    knvr_object_masks_free(masks);
+    return 0;
+}
+
 static int command_zones(knvr_config *config, int argc, char **argv)
 {
     knvr_camera camera;
@@ -1873,32 +2041,7 @@ static int command_zone(knvr_config *config, int argc, char **argv)
             return 1;
         }
         (void)printf("painting %s over a %dx%d frame\n", path, width, height);
-        /* Handing over rather than shelling out: the editor owns the
-         * terminal from here, and a wrapper process sitting in the middle
-         * of a full-screen graphical program is a wrapper that breaks its
-         * input. */
-        char binary[KNVR_PATH_MAX];
-        const ssize_t length = readlink("/proc/self/exe", binary, sizeof(binary));
-        if (length > 0 && (size_t)length < sizeof(binary)) {
-            binary[length] = '\0';
-            char *slash = strrchr(binary, '/');
-            if (slash != NULL) {
-                *slash = '\0';
-                const char *dirs[] = {"display", "../libexec/kilix-nvr"};
-                for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-                    char editor[KNVR_PATH_MAX];
-                    int n = snprintf(editor, sizeof(editor), "%s/%s/kilix-mask", binary, dirs[i]);
-                    if (n > 0 && (size_t)n < sizeof(editor))
-                        (void)execl(editor, "kilix-mask", "--image", frame, path, (char *)NULL);
-                }
-            }
-        }
-        (void)execlp("kilix-mask", "kilix-mask", "--image", frame, path,
-                     (char *)NULL);
-        (void)fprintf(stderr,
-                      "kilix-nvr: kilix-mask is not installed; run "
-                      "`kilix install kilix-mask`\n");
-        return 1;
+        return exec_painter(frame, path);
     }
 
     if (strcmp(action, "remove") == 0) {
