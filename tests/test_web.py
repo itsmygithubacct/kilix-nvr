@@ -192,6 +192,16 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(frames), 20*3)
         self.assertGreater(frames[0], 200)
         self.assertGreater(frames[-1], 200)
+        # Sped up: four seconds at 2x is two seconds of silent 30 fps video.
+        res, data = self.request(path.replace(f"start={self.at+1}&end={self.at+3}",
+                                              f"start={self.at}&end={self.at+4}") + "&speed=2")
+        self.assertEqual(res.status, 200, data[:200])
+        self.assertIn("timelapse-x2.mp4", res.getheader("Content-Disposition"))
+        movie.write_bytes(data)
+        frames = subprocess.check_output(["ffmpeg","-loglevel","error","-i",movie,"-vf","scale=1:1",
+                                          "-f","rawvideo","-pix_fmt","rgb24","-"])
+        self.assertAlmostEqual(len(frames) / 3, 60, delta=6)
+        self.assertEqual(self.request(path + "&speed=0")[0].status, 400)
         self.assertEqual(self.request("/api/export?"+q+"&start=0&end=10")[0].status, 404)
         self.assertEqual(self.request("/api/export?"+q+"&start=1&end=0")[0].status, 400)
 

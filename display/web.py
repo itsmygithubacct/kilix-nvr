@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 import archive
+import fast_export
 import web_api
 import web_archive as media
 import web_live
@@ -260,15 +261,21 @@ class Handler(BaseHTTPRequestHandler):
         at = float(q["start"])
         source = q["source"] if route == "/api/play" else ""
         end = at + 1 if route == "/api/play" else float(q["end"])
-        disposition = "inline" if route == "/api/play" else 'attachment; filename="recording.mp4"'
-        return self.send_export(camera, at, end, source, disposition)
+        speed = 1.0 if route == "/api/play" else float(q.get("speed", "1"))
+        name = "recording.mp4" if speed == 1 else f"timelapse-x{speed:g}.mp4"
+        disposition = "inline" if route == "/api/play" else f'attachment; filename="{name}"'
+        return self.send_export(camera, at, end, source, disposition, speed)
 
-    def send_export(self, camera, at, end, source, disposition):
+    def send_export(self, camera, at, end, source, disposition, speed=1.0):
         if not self.server.encoders.acquire(False):
             return self.reply("Another export is running. Try again shortly.", status=429)
         try:
             with tempfile.TemporaryDirectory(dir=archive.ROOT / "state") as tmp:
-                output = media.export(camera, at, end, Path(tmp), source)
+                if speed == 1:
+                    output = media.export(camera, at, end, Path(tmp), source)
+                else:
+                    output = Path(tmp) / "timelapse.mp4"
+                    fast_export.render(camera, at, end, speed, output)
                 with output.open("rb") as f:
                     self.headers_for(200, "video/mp4", output.stat().st_size,
                                      **{"Content-Disposition": disposition})

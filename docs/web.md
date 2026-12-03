@@ -92,7 +92,10 @@ recorder.example {
   and skips recording gaps. Continuous segments take precedence where clips
   overlap. Older event clips omit their exact pre-roll start in the index,
   so the server estimates it from the event duration and clip length.
-  Exports transcode to H.264 with AAC when audio is present. Allow temporary
+  Exports transcode to H.264 with AAC when audio is present. **Speed**
+  turns the range into a silent timelapse at 10x to 1800x (see
+  [timelapse](timelapse.md#a-stretch-of-footage-sped-up)); the download is
+  named `timelapse-xN.mp4`. Allow temporary
   space under the recorder's state directory for the encoded parts and MP4.
   Files are removed when the request finishes. The newest segment becomes
   available once it passes the archive adapter's 65-second age threshold.

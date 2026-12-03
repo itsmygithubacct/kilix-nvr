@@ -199,12 +199,17 @@ async function recordings() {
             $("status").textContent = ""; await player.play();
         } finally { play.disabled = false; }
     });
+    const speedLabel = node("label","Speed"), speed = node("select");
+    for (const [value,text] of [["1","Real time"],["10","10× timelapse"],["60","60× timelapse"],
+                                ["300","300× timelapse"],["1800","1800× timelapse"]])
+        speed.add(new Option(text,value));
+    speedLabel.append(speed); form.append(speedLabel);
     form.append(node("button","Export MP4"));
     form.onsubmit = run(async e => {
         e.preventDefault();
         const [start,end] = inputs.map(i=>new Date(i.value).getTime()/1000);
         if (!(end > start)) throw Error("End must be after start.");
-        window.location.assign(url("export",{camera,start,end}));
+        window.location.assign(url("export",{camera,start,end,speed:speed.value}));
     });
     content.append(track,seek,position,row,player,node("h2","Export a time range"),form);
 }
