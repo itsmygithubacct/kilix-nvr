@@ -54,6 +54,31 @@ for i in range(200):
         return subprocess.run([BINARY, *args], env=self.env, text=True,
                               capture_output=True, check=True, timeout=20)
 
+    def record_until(self, condition):
+        self.command("events")  # Create the schema before opening the polling connection.
+        with sqlite3.connect(self.nvr / "state/events.db") as db, subprocess.Popen(
+                [BINARY, "run", "--no-publish"], env=self.env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
+            deadline = time.monotonic() + 20
+            reached = False
+            try:
+                while run.poll() is None and time.monotonic() < deadline:
+                    if db.execute(condition).fetchone()[0]:
+                        reached = True
+                        break
+                    time.sleep(.1)
+            finally:
+                run.terminate()
+                try:
+                    _, errors = run.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    run.kill()
+                    run.communicate()
+                    raise
+            self.assertEqual(run.returncode, 0, errors)
+            self.assertTrue(reached, f"Recorder did not satisfy {condition}\n{errors}")
+            return errors
+
     def test_stills_from_motion_without_inference(self):
         self.command("set", "cam1", "record=stills", "detect=off")
         self.command("run", "--no-publish", "--seconds", "2")
@@ -157,7 +182,7 @@ for i in range(200):
         provider.write_text(script)
         provider.chmod(0o700)
         self.env["KILIX_OBJECT_DETECTOR"] = str(provider)
-        self.command("run", "--no-publish", "--seconds", "10")
+        self.record_until("SELECT EXISTS(SELECT 1 FROM detection)")
         with sqlite3.connect(self.nvr / "state/events.db") as db:
             first, second = db.execute("SELECT id FROM event ORDER BY id LIMIT 2").fetchall()
             seen = db.execute("SELECT event FROM detection ORDER BY rowid LIMIT 1").fetchone()
@@ -196,10 +221,9 @@ for i in range(200):
         model.write_text(script)
         model.chmod(0o700)
         self.env["KILIX_OBJECT_DETECTOR"] = str(model)
-        self.command("run", "--no-publish", "--seconds", "5")
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
-            self.assertGreater(db.execute("SELECT count(*) FROM detection").fetchone()[0], 0)
-            self.assertGreater(db.execute("SELECT count(*) FROM pulse").fetchone()[0], 1)
+        errors = self.record_until("SELECT EXISTS(SELECT 1 FROM detection) "
+                                   "AND (SELECT count(*) FROM pulse) > 1")
+        self.assertIn("retrying detector", errors)
 
     def test_blocked_detector_input_does_not_stall_other_cameras(self):
         with self.sources.open("a") as file:
