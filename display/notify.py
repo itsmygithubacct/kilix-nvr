@@ -23,6 +23,7 @@ from pathlib import Path
 
 import archive
 import notify_mqtt
+from event_json import DETECTIONS, describe_event, describe_finding
 
 KINDS = ("motion", "object", "zone", "sound", "custom")
 RULE_KEYS = {"name", "command", "kinds", "cameras", "labels", "zones", "severity",
@@ -226,7 +227,7 @@ class Follower:
                 self.cursor["finding"] = row["id"]
                 if row["at"] < now - self.catch_up or row["mode"] == "sweep":
                     continue
-                finding = finding_payload(row)
+                finding = describe_finding(row)
                 changes.append(("new", None, finding))
                 changes.append(("end", finding, finding))
                 occurrences.append(dict(kind="custom", camera=row["camera"], label=row["label"],
@@ -258,9 +259,7 @@ class Follower:
         objects, sounds = {}, {}
         snapshot = db.execute("SELECT path FROM snapshot WHERE event=?", (row["id"],)).fetchone()
         snapshot = snapshot[0] if snapshot else None
-        for found in db.execute("""SELECT label, zone, MAX(score) AS score,
-                (track>0 OR w>0) AS boxed FROM detection WHERE event=? AND label<>'loiter'
-                GROUP BY label, zone, (track>0 OR w>0)""", (row["id"],)):
+        for found in db.execute(DETECTIONS, (row["id"],)):
             label, zone, score = found["label"], found["zone"], found["score"]
             target = objects if found["boxed"] else sounds
             target[label] = max(score, target.get(label, 0.0))
@@ -271,7 +270,7 @@ class Follower:
                 if score > state["seen"].get(key, -1.0):
                     state["seen"][key] = score
                     occurrences.append(self.occurrence(row, key[0], label, score, key[2], snapshot))
-        after = event_payload(db, row, objects, sounds, snapshot)
+        after = describe_event(db, row, objects, sounds, snapshot)
         before = state["after"]
         if before is None:
             changes.append(("new", None, after))
@@ -281,43 +280,6 @@ class Follower:
         if row["ended"]:
             changes.append(("end", after, after))
             del self.open[row["id"]]
-
-
-def event_payload(db, row, objects, sounds, snapshot):
-    """Frigate's event fields where they have a meaning here."""
-    keys = row.keys()
-    zones = sorted({z for z, in db.execute(
-        "SELECT DISTINCT zone FROM detection WHERE event=? AND zone<>''", (row["id"],))})
-    if objects:
-        label = max(objects, key=objects.get)
-        kind = "object"
-    elif sounds:
-        label = max(sounds, key=sounds.get)
-        kind = "sound"
-    elif row["trigger"] == 2:
-        found = db.execute("SELECT label FROM finding WHERE event=? ORDER BY score DESC LIMIT 1",
-                           (row["id"],)).fetchone()
-        label, kind = (found[0] if found else "custom"), "custom"
-    else:
-        label, kind = "motion", "motion"
-    clip = db.execute("SELECT 1 FROM media WHERE event=? AND kind='clip'", (row["id"],)).fetchone()
-    score = max([*objects.values(), *sounds.values(), 0.0])
-    return dict(id=str(row["id"]), camera=row["camera"], label=label, sub_label=None,
-                kind=kind, score=score, top_score=score,
-                start_time=row["started"], end_time=row["ended"] or None,
-                labels=sorted(objects), sounds=sorted(sounds),
-                zones=zones, entered_zones=zones, current_zones=[],
-                severity=row["severity"] if "severity" in keys else None,
-                has_snapshot=bool(snapshot), has_clip=bool(clip), false_positive=False)
-
-
-def finding_payload(row):
-    return dict(id=f"finding-{row['id']}", camera=row["camera"], label=row["label"],
-                sub_label=row["detector"], kind="custom", score=row["score"],
-                top_score=row["score"], start_time=row["at"], end_time=row["at"],
-                labels=[row["label"]], sounds=[], zones=[], entered_zones=[], current_zones=[],
-                severity=row["severity"] or None, event=row["event"] or None,
-                has_snapshot=False, has_clip=False, false_positive=False)
 
 
 # ------------------------------------------------------------------ notifier
