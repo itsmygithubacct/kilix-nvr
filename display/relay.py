@@ -1,4 +1,6 @@
 """Recorder-owned RTSP fan-out and activity mosaic."""
+import asyncio
+import base64
 from contextlib import contextmanager
 import ipaddress
 import json
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 from camera_config import Problem, read_private
 
@@ -214,6 +217,39 @@ def forward(channel, child, bird):
             stop(encoder)
 
 
+async def source_readiness(base, streams):
+    """DESCRIBE each distinct source through its local, on-demand path."""
+    server = urlsplit(base)
+    auth = base64.b64encode(f"{server.username}:{server.password}".encode()).decode()
+
+    async def describe(path):
+        reader, writer = await asyncio.open_connection(server.hostname, server.port)
+        try:
+            address = server.netloc.rsplit("@", 1)[1]
+            writer.write(f"DESCRIBE rtsp://{address}/{path} RTSP/1.0\r\nCSeq: 1\r\n"
+                         f"Authorization: Basic {auth}\r\nAccept: application/sdp\r\n\r\n".encode())
+            await writer.drain()
+            return (await reader.readline()).startswith(b"RTSP/1.0 200 ")
+        finally:
+            writer.close()
+
+    async def ready(path):
+        try:
+            return await asyncio.wait_for(describe(path), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            return False
+
+    sources = {}
+    for path, url in streams:
+        sources.setdefault(url, path)
+    results = dict(zip(sources, await asyncio.gather(*(ready(p) for p in sources.values()))))
+    cameras = {}
+    for path, url in streams:
+        camera = path.split("/", 1)[0]
+        cameras[camera] = cameras.get(camera, True) and results[url]
+    return cameras
+
+
 def main(path):
     with socket.socket(fileno=0) as channel:
         streams = []
@@ -227,6 +263,8 @@ def main(path):
         conf, base, bird = configuration(settings(path), streams, path != "-")
         with serve(conf) as child:
             channel.sendall((("1" if bird else "0") + base).encode())
+            for ready in asyncio.run(source_readiness(base, streams)).values():
+                channel.sendall(b"1" if ready else b"0")
             forward(channel, child, bird)
 
 

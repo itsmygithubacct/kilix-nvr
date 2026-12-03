@@ -162,6 +162,7 @@ typedef struct camera_run {
     knvr_pulse staged;
     bool pulse_staged;
     bool staged_regions;
+    bool relay_source_ready;
     bool prepared;          /* claimed, with its URLs resolved */
     bool still_saved;
     bool rendered;
@@ -1535,6 +1536,13 @@ static void finding_event(void *context, knvr_finding *finding)
 
 /* --------------------------------- running -------------------------------- */
 
+/* Keep both tiers on the certificate-checked client path if either uses TLS. */
+static bool relay_camera(const camera_run *r)
+{
+    return (is_rtsp(r->url) || is_rtsp(r->record_url)) &&
+           strncmp(r->url, "rtsps://", 8) != 0 && strncmp(r->record_url, "rtsps://", 8) != 0;
+}
+
 static bool shares_rtsp_input(const camera_run *run, const char *url)
 {
     return is_rtsp(url) &&
@@ -1554,9 +1562,11 @@ static bool prepare_relay(knvr_relay *relay, camera_run *runs, size_t count)
     bool needed = public;
     for (size_t i = 0; i < count && !needed; i++) {
         const camera_run *r = &runs[i];
+        if (!relay_camera(r)) continue;
         needed = r->policy.sound_events && is_rtsp(r->record_url);
         for (size_t j = 0; j < i && !needed; j++) {
             const camera_run *other = &runs[j];
+            if (!relay_camera(other)) continue;
             needed = shares_rtsp_input(other, r->url) ||
                      shares_rtsp_input(other, r->record_url);
         }
@@ -1566,14 +1576,28 @@ static bool prepare_relay(knvr_relay *relay, camera_run *runs, size_t count)
     for (size_t i = 0; i < count; i++) {
         camera_run *r = &runs[i];
         char sub[KNVR_NAME_MAX + 5];
+        if (!relay_camera(r)) continue;
         snprintf(sub, sizeof(sub), "%s/sub", r->name);
         if (is_rtsp(r->record_url) && !knvr_relay_path(relay, r->name, r->record_url))
             return false;
         if (is_rtsp(r->url) && !knvr_relay_path(relay, sub, r->url)) return false;
     }
     if (!knvr_relay_ready(relay)) return false;
+    /* One answer per registered camera, in registration order. Keep all
+     * original URLs until the worker has completed the handshake. */
     for (size_t i = 0; i < count; i++) {
         camera_run *r = &runs[i];
+        char ready;
+        if (!relay_camera(r)) continue;
+        if (read(relay->fd, &ready, 1) != 1 || (ready != '1' && ready != '0'))
+            return false;
+        r->relay_source_ready = ready == '1';
+        if (!r->relay_source_ready)
+            fprintf(stderr, "kilix-nvr: %s: reading directly; relay source unavailable\n", r->name);
+    }
+    for (size_t i = 0; i < count; i++) {
+        camera_run *r = &runs[i];
+        if (!r->relay_source_ready) continue;
         bool same = strcmp(r->url, r->record_url) == 0;
         if (is_rtsp(r->url))
             snprintf(r->url, sizeof(r->url), "%s/%s%s", relay->base, r->name,
