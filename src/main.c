@@ -2,8 +2,8 @@
  * kilix-nvr — a terminal-native network video recorder.
  *
  * What a camera does is its configuration, not an invocation: there is no
- * `record` command and no `detect` command.  `add` onboards one with every
- * capability off, `set` turns them on, `cameras` says what each is doing,
+ * `record` command and no `detect` command.  `add` onboards one with continuous recording
+ * and motion, `set` changes its policy, `cameras` says what each is doing,
  * and `run` honours it.
  */
 
@@ -27,6 +27,7 @@
 #include "kilix_rtsp.h"
 
 #include <errno.h>
+#include <png.h>
 #include <stdint.h>
 #include <signal.h>
 #include <stdio.h>
@@ -37,6 +38,26 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
+
+static bool decimal_argument(const char *text, int64_t min, int64_t max,
+                             int64_t *out)
+{
+    char *end;
+    if (*text < '0' || *text > '9') return false;
+    errno = 0;
+    long long value = strtoll(text, &end, 10);
+    if (errno == ERANGE || *end != '\0' || value < min || value > max) return false;
+    *out = value;
+    return true;
+}
+
+static bool open_event_store(knvr_store **store)
+{
+    char error[256];
+    if (knvr_store_open_report(store, NULL, error, sizeof(error))) return true;
+    fprintf(stderr, "kilix-nvr: %s\n", error);
+    return false;
+}
 
 static int usage(FILE *stream)
 {
@@ -53,7 +74,7 @@ static int usage(FILE *stream)
         "  train [project]         label frames and train, review and install custom\n"
         "                          detector models (docs/custom-detectors.md)\n"
         "  add <name>              onboard a camera; records continuously,\n"
-        "                          kept 14 days; everything else off\n"
+        "                          kept 14 days, motion enabled\n"
         "  set <name> <k=v>...     change what it does\n"
         "  cameras                 what exists and what each one is doing\n"
         "  check <name> [--seconds N]\n"
@@ -67,10 +88,9 @@ static int usage(FILE *stream)
         "                          hourly prune so retention actually runs\n"
         "  watch <name> [--seconds N] [--render OUT.ppm]\n"
         "                          one camera in the foreground, saying what\n"
-        "                          it sees: the same recorder, out loud\n");
-    (void)fprintf(stream,
+        "                          it sees: the same recorder, out loud\n"
         "  events [--since SECONDS] [--camera NAME] [--min-score S] [--severity alert|detection]\n"
-        "         [--zone NAME]    what happened\n"
+        "         [--zone NAME] [--before TIME,ID]    what happened\n"
         "  objects <event>         the things it was, not the frames\n"
         "  zones <name>            a camera's zones and what they do\n"
         "  zone add <name> <zone> [inertia=N] [preclusive=yes] [loiter=S]\n"
@@ -111,12 +131,13 @@ static int usage(FILE *stream)
         "                          as a confirmed finding, for training\n"
         "  sweep [name] [--budget SECONDS] [--verbose]\n"
         "                          run sweep detectors over retained video\n"
-        "  prune [--dry-run] [--cap-mb N]\n"
-        "                          apply retention: per-camera days, then\n"
-        "                          a global size cap behind it\n"
         "  --selftest              check this build end to end\n");
     (void)fprintf(
         stream,
+        "  prune [--dry-run] [--cap-mb N] [--set-cap-mb N|off]\n"
+        "                          apply retention: per-camera days, then\n"
+        "                          the saved size cap (or N, this run only)\n"
+        "                          over events and continuous segments\n"
         "\n"
         "Capabilities: record=off|stills|clips|continuous|motion, retain_mode=all|motion|active_objects,\n"
         "detect=off|always|on-view, motion=on|off, audio=on|off,\n"
@@ -187,6 +208,8 @@ static int command_check(int argc, char **argv)
     struct timespec started, now;
     struct sigaction action = {0}, old_int, old_term;
     bool fresh = false;
+    bool refused = false;
+    char tls_error[320];
 
     if (argc != 1 && argc != 3) {
         return usage(stderr);
@@ -248,6 +271,8 @@ static int command_check(int argc, char **argv)
             (void)clock_gettime(CLOCK_MONOTONIC, &now);
         } while ((double)(now.tv_sec - started.tv_sec) +
                  (double)(now.tv_nsec - started.tv_nsec) / 1e9 < (double)seconds);
+        refused = !fresh && krtsp_source_tls_error(source, tls_error,
+                                                   sizeof(tls_error));
     }
     krtsp_source_stop(source);
     (void)sigaction(SIGINT, &old_int, NULL);
@@ -255,6 +280,14 @@ static int command_check(int argc, char **argv)
     krtsp_config_free(cameras);
     if (check_interrupted) {
         return 128 + check_interrupted;
+    }
+    if (refused) {
+        /* The certificate, not the network: say which and why. */
+        (void)fprintf(stderr, "kilix-nvr: %s\n"
+                      "kilix-nvr: set tls_ca, tls_pin or tls = insecure for "
+                      "this camera in cameras.conf (docs/configuration.md)\n",
+                      tls_error);
+        return 1;
     }
     if (!fresh) {
         (void)fprintf(stderr, "kilix-nvr: no fresh video within %ld seconds; "
@@ -289,7 +322,7 @@ static int command_add(knvr_config *config, int argc, char **argv)
                       "cameras.conf yet\n",
                       argv[0]);
     }
-    (void)printf("%s added; recording continuously, kept %d days; everything else off\n", argv[0], KNVR_DEFAULT_RETAIN_DAYS);
+    (void)printf("%s added; recording continuously with motion, kept %d days\n", argv[0], KNVR_DEFAULT_RETAIN_DAYS);
     return 0;
 }
 
@@ -308,7 +341,7 @@ static int command_set(knvr_config *config, int argc, char **argv)
         const char *reason = NULL;
 
         if (!knvr_camera_set(&camera, argv[i], &reason)) {
-            (void)fprintf(stderr, "kilix-nvr: %s: %s\n", argv[i],
+            (void)fprintf(stderr, "kilix-nvr: invalid assignment: %s\n",
                           reason != NULL ? reason : "rejected");
             return 1;
         }
@@ -320,7 +353,6 @@ static int command_set(knvr_config *config, int argc, char **argv)
                           : "cannot save");
         return 1;
     }
-    (void)printf("%s updated\n", camera.name);
     return 0;
 }
 
@@ -602,7 +634,7 @@ int main(int argc, char **argv)
                              : strcmp(command, "web") == 0 ? "web.py"
                              : strcmp(command, "timelapse") == 0 ? "timelapse.py"
                                                              : "display.py";
-        const char *locations[] = {"display", "../libexec/kilix-nvr"};
+        const char *locations[] = {"display", ".", "../libexec/kilix-nvr"};
         for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); i++) {
             int written = snprintf(script, sizeof(script), "%s/%s/%s", binary, locations[i], module);
             if (written < 0 || (size_t)written >= sizeof(script) || access(script, R_OK)) continue;
@@ -620,20 +652,47 @@ int main(int argc, char **argv)
         (void)usage(stdout);
         return 0;
     }
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            (void)usage(stdout);
+            return 0;
+        }
+    }
     if (strcmp(command, "--selftest") == 0) {
         return selftest();
+    }
+    if (strcmp(command, "detector") == 0 && argc == 4 &&
+        strcmp(argv[2], "labels") == 0) {
+        char labels[KNVR_DETECTOR_LABELS_MAX];
+        knvr_custom_probe_labels(argv[3], labels, sizeof(labels));
+        if (!labels[0]) return 1;
+        for (char *c = labels; *c; c++) if (*c == ',') *c = '\n';
+        puts(labels);
+        return 0;
     }
     if (strcmp(command, "check") == 0) {
         return command_check(argc - 2, argv + 2);
     }
-    if (!knvr_config_open(&config, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the policy store\n");
+    if (strcmp(command, "service") == 0) return knvr_service(argc > 2 ? argv[2] : NULL);
+    char open_error[256];
+    if (!knvr_config_open_report(&config, NULL, open_error, sizeof(open_error))) {
+        (void)fprintf(stderr, "kilix-nvr: %s\n", open_error);
         return 1;
     }
     if (strcmp(command, "add") == 0) {
         status = command_add(config, argc - 2, argv + 2);
     } else if (strcmp(command, "set") == 0) {
-        status = command_set(config, argc - 2, argv + 2);
+        if (!knvr_config_begin_edit(config)) {
+            (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_config_error(config));
+            status = 1;
+        } else {
+            status = command_set(config, argc - 2, argv + 2);
+            if (!knvr_config_finish_edit(config, status == 0) && status == 0) {
+                (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_config_error(config));
+                status = 1;
+            }
+            if (status == 0) (void)printf("%s updated\n", argv[2]);
+        }
     } else if (strcmp(command, "mask-frame") == 0 && argc == 4) {
         knvr_camera camera;
         int width, height;
@@ -651,8 +710,7 @@ int main(int argc, char **argv)
         status = command_watch(config, argc - 2, argv + 2);
     } else if (strcmp(command, "run") == 0) {
         status = command_run(config, argc - 2, argv + 2);
-    } else if (strcmp(command, "service") == 0) {
-        status = knvr_service(argc > 2 ? argv[2] : NULL);
+
     } else if (strcmp(command, "events") == 0) {
         status = command_events(argc - 2, argv + 2);
     } else if (strcmp(command, "view") == 0) {
@@ -676,8 +734,7 @@ int main(int argc, char **argv)
                 return usage(stderr);
             }
         }
-        if (!knvr_store_open(&store, NULL)) {
-            (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        if (!open_event_store(&store)) {
             status = 1;
         } else {
             status = knvr_view(config, store, &view_options);
@@ -686,8 +743,7 @@ int main(int argc, char **argv)
     } else if (strcmp(command, "review") == 0) {
         knvr_store *store = NULL;
 
-        if (!knvr_store_open(&store, NULL)) {
-            (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+        if (!open_event_store(&store)) {
             status = 1;
         } else {
             status = knvr_review(store);
@@ -729,7 +785,8 @@ int main(int argc, char **argv)
     } else if (strcmp(command, "remove") == 0) {
         status = argc == 3 && knvr_config_remove(config, argv[2]) ? 0 : 1;
         if (status != 0) {
-            (void)fprintf(stderr, "kilix-nvr: no such camera\n");
+            (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_config_error(config) != NULL
+                              ? knvr_config_error(config) : "no such camera");
         }
     } else {
         status = usage(stderr);
@@ -827,7 +884,9 @@ static int command_watch(knvr_config *config, int argc, char **argv)
     options.seconds = 10;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            options.seconds = atoi(argv[++i]);
+            int64_t duration;
+            if (!decimal_argument(argv[++i], 1, 86400, &duration)) return usage(stderr);
+            options.seconds = (int)duration;
         } else if (strcmp(argv[i], "--render") == 0 && i + 1 < argc) {
             options.render = argv[++i];
         } else {
@@ -851,21 +910,23 @@ static int command_watch(knvr_config *config, int argc, char **argv)
 static int command_run(knvr_config *config, int argc, char **argv)
 {
     knvr_run_options options;
-    const char *cameras[KNVR_CAMERA_MAX];
+    /* Compact positional names into the consumed portion of argv. */
     size_t count = 0u;
 
     knvr_run_options_init(&options);
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
-            options.seconds = atoi(argv[++i]);
+            int64_t duration;
+            if (!decimal_argument(argv[++i], 0, 86400, &duration)) return usage(stderr);
+            options.seconds = (int)duration;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             options.verbose = true;
         } else if (strcmp(argv[i], "--no-publish") == 0) {
             options.publish = false;
         } else if (argv[i][0] == '-') {
             return usage(stderr);
-        } else if (count < KNVR_CAMERA_MAX) {
-            cameras[count++] = argv[i];
+        } else {
+            argv[count++] = argv[i];
         }
     }
     if (options.seconds < 0 || options.seconds > 86400) {
@@ -873,7 +934,7 @@ static int command_run(knvr_config *config, int argc, char **argv)
         return 1;
     }
     if (count > 0u) {
-        options.cameras = cameras;
+        options.cameras = (const char *const *)argv;
         options.count = count;
     }
     return knvr_run(config, &options);
@@ -901,10 +962,12 @@ static int command_events(int argc, char **argv)
 {
     knvr_store *store = NULL;
     knvr_query query;
-    knvr_event events[256];
+    enum { page_size = 200 };
+    knvr_event events[page_size];
     size_t count = 0u;
 
     knvr_query_init(&query);
+    query.limit = page_size + 1;
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--since") == 0 && i + 1 < argc) {
             query.since = (int64_t)time(NULL) - atoll(argv[++i]);
@@ -917,6 +980,15 @@ static int command_events(int argc, char **argv)
                 return usage(stderr);
             }
             strcpy(query.severity, severity);
+        } else if (strcmp(argv[i], "--before") == 0 && i + 1 < argc) {
+            char *end;
+            const char *cursor = argv[++i];
+            errno = 0;
+            query.before_started = strtoll(cursor, &end, 10);
+            if (errno || end == cursor || *end != ',') return usage(stderr);
+            cursor = end + 1;
+            query.before_id = strtoll(cursor, &end, 10);
+            if (errno || *end || query.before_id <= 0) return usage(stderr);
         } else if (strcmp(argv[i], "--min-score") == 0 && i + 1 < argc) {
             query.min_score = atof(argv[++i]);
         } else if (strcmp(argv[i], "--zone") == 0 && i + 1 < argc) {
@@ -925,12 +997,12 @@ static int command_events(int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     query.review_only = true;
-    if (!knvr_store_events(store, &query, events, 256u, &count)) {
+    size_t matches = 0;
+    if (!knvr_store_events_counted(store, &query, events, page_size, &count, &matches)) {
         (void)fprintf(stderr, "kilix-nvr: cannot query events\n");
         knvr_store_close(store);
         return 1;
@@ -942,7 +1014,7 @@ static int command_events(int argc, char **argv)
     }
     (void)printf("%-6s %-14s %-20s %-8s %-7s %-10s %s\n", "ID", "CAMERA", "STARTED",
                  "LASTED", "FRAMES", "SEVERITY", "BEST");
-    for (size_t i = 0u; i < count && i < 256u; i++) {
+    for (size_t i = 0u; i < count && i < page_size; i++) {
         const knvr_event *event = &events[i];
         char started[32];
         char lasted[24];
@@ -965,8 +1037,10 @@ static int command_events(int argc, char **argv)
                      (long long)event->id, event->camera, started, lasted,
                      (long long)event->motion_frames, event->severity, best);
     }
-    if (count > 256u) {
-        (void)printf("... and %zu more\n", count - 256u);
+    if (matches > count) {
+        const knvr_event *last = &events[page_size - 1];
+        printf("Next page: repeat with --before %lld,%lld\n",
+               (long long)last->started, (long long)last->id);
     }
     knvr_store_close(store);
     return 0;
@@ -975,7 +1049,7 @@ static int command_events(int argc, char **argv)
 static int command_prune(knvr_config *config, int argc, char **argv)
 {
     knvr_store *store = NULL;
-    knvr_camera cameras[KNVR_CAMERA_MAX];
+    knvr_camera *cameras = NULL;
     knvr_prune_result result;
     size_t count = 0u;
     size_t events_removed = 0u;
@@ -983,48 +1057,93 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     size_t snapshots_removed = 0u;
     uint64_t bytes_freed = 0u;
     uint64_t cap_bytes = 0u;
+    uint64_t cap_mb = 0u;
+    bool cap_given = false;
+    bool cap_saving = false;
+    uint64_t cap_to_save = 0u;
     bool dry_run = false;
+    bool ok = true;
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--dry-run") == 0) {
             dry_run = true;
-        } else if (strcmp(argv[i], "--cap-mb") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--cap-mb") == 0 ||
+                    strcmp(argv[i], "--set-cap-mb") == 0) && i + 1 < argc) {
+            const bool saving = strcmp(argv[i], "--set-cap-mb") == 0;
+            const char *flag = argv[i];
             const char *text = argv[++i];
             char *end = NULL;
-            unsigned long long cap_mb;
+            unsigned long long value;
 
+            if (saving && strcmp(text, "off") == 0) {
+                cap_saving = true;
+                cap_to_save = 0u;
+                continue;
+            }
             errno = 0;
             if (text[0] < '0' || text[0] > '9') {
                 (void)fprintf(stderr,
-                              "kilix-nvr: --cap-mb must be a positive "
-                              "whole number\n");
+                              "kilix-nvr: %s must be a positive "
+                              "whole number%s\n", flag, saving ? " or off" : "");
                 return 2;
             }
-            cap_mb = strtoull(text, &end, 10);
-            if (errno == ERANGE || end == text || *end != '\0' || cap_mb == 0u ||
-                cap_mb > UINT64_MAX / (1024u * 1024u)) {
+            value = strtoull(text, &end, 10);
+            if (errno == ERANGE || end == text || *end != '\0' || value == 0u ||
+                value > UINT64_MAX / (1024u * 1024u) || value > (uint64_t)INT64_MAX) {
                 (void)fprintf(stderr,
-                              "kilix-nvr: --cap-mb is zero, malformed, or "
-                              "too large\n");
+                              "kilix-nvr: %s is zero, malformed, or "
+                              "too large\n", flag);
                 return 2;
             }
-            cap_bytes = (uint64_t)cap_mb * 1024u * 1024u;
+            if (saving) {
+                cap_saving = true;
+                cap_to_save = (uint64_t)value;
+            } else {
+                cap_given = true;
+                cap_mb = (uint64_t)value;
+            }
         } else {
             return usage(stderr);
         }
     }
-    if (!knvr_config_list(config, cameras, KNVR_CAMERA_MAX, &count)) {
+    /* The saved cap is what the hourly job, which passes no arguments,
+     * enforces; --cap-mb overrides it for one run only. */
+    if (cap_saving && !dry_run) {
+        if (!knvr_config_set_size_cap(config, cap_to_save)) {
+            (void)fprintf(stderr, "kilix-nvr: cannot save the size cap: %s\n",
+                          knvr_config_error(config) ? knvr_config_error(config) : "error");
+            return 1;
+        }
+    }
+    if (!cap_given) {
+        if (cap_saving) {
+            cap_mb = cap_to_save;
+        } else if (!knvr_config_size_cap(config, &cap_mb)) {
+            (void)fprintf(stderr, "kilix-nvr: cannot read the size cap: %s\n",
+                          knvr_config_error(config) ? knvr_config_error(config) : "error");
+            return 1;
+        }
+        if (cap_mb > UINT64_MAX / (1024u * 1024u)) cap_mb = UINT64_MAX / (1024u * 1024u);
+    }
+    cap_bytes = cap_mb * 1024u * 1024u;
+    if (!knvr_config_retention_cameras(config, &cameras, &count)) {
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
+        free(cameras);
+        return 1;
+    }
+    if (dry_run && !knvr_store_begin_prune_preview(store)) {
+        free(cameras);
+        knvr_store_close(store);
         return 1;
     }
     /* Decide segment overlap while the supporting evidence is still indexed. */
     (void)memset(&result, 0, sizeof(result));
     if (!knvr_clip_prune_segments_with_store(config, store, (int64_t)time(NULL), dry_run, &result)) {
         (void)fprintf(stderr, "kilix-nvr: cannot prune segments\n");
+        free(cameras);
         knvr_store_close(store);
         return 1;
     }
@@ -1032,7 +1151,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
     bytes_freed += result.bytes_freed;
     /* Per-camera age first, the global cap behind it.  A size cap alone
      * silently shortens the retention of whichever camera is busiest. */
-    for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+    for (size_t i = 0u; i < count; i++) {
         knvr_retention rule;
 
         if (cameras[i].retain_days <= 0) {
@@ -1042,70 +1161,111 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         rule.days = cameras[i].retain_days;
         (void)snprintf(rule.camera, sizeof(rule.camera), "%.*s",
                        (int)sizeof(rule.camera) - 1, cameras[i].name);
-        if (knvr_store_prune_age(store, &rule, (int64_t)time(NULL), dry_run,
+        if (!knvr_store_prune_age(store, &rule, (int64_t)time(NULL), dry_run,
                                  &result)) {
-            events_removed += result.events_removed;
-            bytes_freed += result.bytes_freed;
+            ok = false;
         }
+        events_removed += result.events_removed;
+        bytes_freed += result.bytes_freed;
     }
     /* Custom-detector findings keep the camera's days, like its events. */
     if (!dry_run) {
-        for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+        for (size_t i = 0u; i < count; i++) {
             const knvr_camera *c = &cameras[i];
-            /* Sweep progress lasts as long as the segments it covers: a
-             * clips camera keeps them for video_days. */
-            const int segment_days =
-                c->record == KNVR_RECORD_CLIPS && c->video_days > c->retain_days
-                    ? c->video_days
-                    : c->retain_days;
-
-            (void)knvr_store_prune_findings(store, c->name, c->retain_days,
-                                            (int64_t)time(NULL), NULL);
-            (void)knvr_store_prune_swept(store, c->name, segment_days,
-                                         (int64_t)time(NULL));
+            int64_t now = (int64_t)time(NULL);
+            int pulse_days = c->retain_days > 0 ? c->retain_days : KNVR_DEFAULT_RETAIN_DAYS;
+            int64_t keep = knvr_clip_segment_retention(c);
+            if (!knvr_store_prune_findings(store, c->name, c->retain_days, now, NULL) ||
+                !knvr_store_prune_pulse(store, c->name, now - (int64_t)pulse_days * 86400) ||
+                (keep > 0 && !knvr_store_prune_swept_before(store, c->name, now - keep))) {
+                fprintf(stderr, "kilix-nvr: cannot prune metadata for %s\n", c->name);
+                free(cameras);
+                knvr_store_close(store);
+                return 1;
+            }
         }
     }
     /* Snapshots on their own clock: they outlive the clips on purpose. */
-    for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
-        if (knvr_store_prune_snapshots(store, cameras[i].name,
+    for (size_t i = 0u; i < count; i++) {
+        if (!knvr_store_prune_snapshots(store, cameras[i].name,
                                        cameras[i].snapshot_days,
                                        (int64_t)time(NULL), dry_run,
                                        &result)) {
-            snapshots_removed += result.media_removed;
-            bytes_freed += result.bytes_freed;
+            ok = false;
         }
+        snapshots_removed += result.media_removed;
+        bytes_freed += result.bytes_freed;
     }
     /* A removed camera has no policy left to say how long its pictures
      * live, so they get the default rather than forever. */
     {
-        static char owners[KNVR_CAMERA_MAX * 2][64];
+        char (*owners)[64] = NULL;
+        size_t capacity = KNVR_CAMERA_MAX;
         size_t owner_count = 0u;
 
-        if (knvr_store_snapshot_cameras(store, owners,
-                                        sizeof(owners) / sizeof(owners[0]),
-                                        &owner_count)) {
+        for (;;) {
+            char (*grown)[64] = realloc(owners, capacity * sizeof(*owners));
+            if (!grown) { ok = false; break; }
+            owners = grown;
+            if (!knvr_store_snapshot_cameras(store, owners, capacity, &owner_count)) { ok = false; break; }
+            if (owner_count == capacity) {
+                capacity *= 2;
+                continue;
+            }
             for (size_t o = 0u; o < owner_count; o++) {
                 bool configured = false;
 
-                for (size_t i = 0u; i < count && i < KNVR_CAMERA_MAX; i++) {
+                for (size_t i = 0u; i < count; i++) {
                     configured = configured ||
                                  strcmp(cameras[i].name, owners[o]) == 0;
                 }
-                if (!configured &&
-                    knvr_store_prune_snapshots(store, owners[o],
+                if (!configured) {
+                    if (!knvr_store_prune_snapshots(store, owners[o],
                                                KNVR_DEFAULT_SNAPSHOT_DAYS,
                                                (int64_t)time(NULL), dry_run,
-                                               &result)) {
+                                               &result)) ok = false;
                     snapshots_removed += result.media_removed;
                     bytes_freed += result.bytes_freed;
                 }
             }
+            break;
         }
+        free(owners);
     }
-    if (cap_bytes > 0u &&
-        knvr_store_prune_size(store, cap_bytes, dry_run, &result)) {
+    /* The cap is over everything recorded: events and the continuous
+     * archive together, oldest first.  Only finished segments are
+     * candidates; the one being written never is. */
+    if (cap_bytes > 0u) {
+        knvr_size_files files;
+        knvr_prune_result segment_result;
+
+        (void)memset(&segment_result, 0, sizeof(segment_result));
+        if (!knvr_clip_segment_files(config, (int64_t)time(NULL), &files) ||
+            !knvr_store_prune_size_files(store, cap_bytes, &files, dry_run, &result,
+                                         &segment_result)) ok = false;
+        knvr_clip_segment_files_free(&files);
         events_removed += result.events_removed;
         bytes_freed += result.bytes_freed;
+        segments_removed += segment_result.media_removed;
+        bytes_freed += segment_result.bytes_freed;
+    }
+    /* Sweep progress for numbered segments goes with their files. */
+    for (size_t i = 0u; !dry_run && i < count; i++) {
+        char directory[KNVR_PATH_MAX];
+        size_t present = 0u;
+        krtsp_segment *all = knvr_clip_segments(cameras[i].name, directory,
+                                                sizeof(directory), &present);
+        const char **names = all != NULL
+                                 ? malloc((present ? present : 1u) * sizeof(*names))
+                                 : NULL;
+
+        if (names != NULL) {
+            for (size_t n = 0u; n < present; n++) names[n] = all[n].name;
+            if (!knvr_store_prune_swept_missing(store, cameras[i].name, names, present))
+                ok = false;
+        }
+        free(names);
+        free(all);
     }
     (void)printf("%s %zu event%s, %zu snapshot%s and %zu segment%s, "
                  "%.1f MB\n",
@@ -1114,8 +1274,18 @@ static int command_prune(knvr_config *config, int argc, char **argv)
                  snapshots_removed == 1u ? "" : "s", segments_removed,
                  segments_removed == 1u ? "" : "s",
                  (double)bytes_freed / (1024.0 * 1024.0));
+    if (cap_mb > 0u) {
+        (void)printf("size cap %llu MB (%s)\n", (unsigned long long)cap_mb,
+                     cap_given ? "this run only"
+                               : cap_saving && dry_run ? "not saved: dry run" : "saved");
+    } else {
+        (void)printf("no size cap\n");
+    }
+    if (!ok) fprintf(stderr, "kilix-nvr: incomplete prune: %s\n",
+                     knvr_store_error(store) ? knvr_store_error(store) : "cleanup failed");
+    free(cameras);
     knvr_store_close(store);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 /* --------------------- clips, playback and reanalyze --------------------- */
@@ -1128,105 +1298,59 @@ static int command_prune(knvr_config *config, int argc, char **argv)
  * beats indexing them: the segmenter writes files without telling anyone,
  * and an index that can disagree with the disk is worse than no index.
  */
-static bool segment_covering(const char *camera, int64_t at, char *out,
-                             size_t size)
-{
-    char directory[KNVR_PATH_MAX];
-    char segments[KNVR_PATH_MAX];
-    DIR *handle;
-    struct dirent *entry;
-    time_t best = 0;
-    bool found = false;
-
-    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) {
-        return false;
-    }
-    if (snprintf(directory, sizeof(directory), "%s/%s", segments, camera) < 0) {
-        return false;
-    }
-    handle = opendir(directory);
-    if (handle == NULL) {
-        return false;
-    }
-    while ((entry = readdir(handle)) != NULL) {
-        char candidate[KNVR_PATH_MAX];
-        struct stat info;
-
-        if (entry->d_name[0] == '.') {
-            continue;
-        }
-        if (snprintf(candidate, sizeof(candidate), "%s/%s", directory,
-                     entry->d_name) < 0) {
-            continue;
-        }
-        if (stat(candidate, &info) != 0 || !S_ISREG(info.st_mode)) {
-            continue;
-        }
-        /* mtime is when the segment was closed, so a segment covers the
-         * window ending there.  Its start is what matters, and the
-         * closest one at or before the event is the answer. */
-        if (info.st_mtime <= (time_t)at + 90 && info.st_mtime > best) {
-            best = info.st_mtime;
-            (void)snprintf(out, size, "%s", candidate);
-            found = true;
-        }
-    }
-    (void)closedir(handle);
-    return found;
-}
-
 static int command_play(int argc, char **argv)
 {
     knvr_store *store = NULL;
-    knvr_query query;
-    knvr_event events[64];
+    knvr_event event;
     knvr_media media[8];
-    size_t count = 0u;
     size_t media_count = 0u;
     int64_t wanted;
     char segment[KNVR_PATH_MAX];
     const char *target = NULL;
+    bool expired = false;
 
     if (argc != 1) {
         return usage(stderr);
     }
-    wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    char *end;
+    errno = 0;
+    wanted = strtoll(argv[0], &end, 10);
+    if (errno || argv[0][0] < '0' || argv[0][0] > '9' || *end || wanted <= 0) {
+        fprintf(stderr, "kilix-nvr: play requires a positive event ID; use view --replay to browse by time\n");
+        return 2;
+    }
+    if (!open_event_store(&store)) {
         return 1;
     }
-    knvr_query_init(&query);
-    query.limit = 64;
-    if (!knvr_store_events(store, &query, events, 64u, &count)) {
-        knvr_store_close(store);
-        return 1;
-    }
-    for (size_t i = 0u; i < count && i < 64u; i++) {
-        if (events[i].id != wanted) {
-            continue;
-        }
+    if (knvr_store_get_event(store, wanted, &event)) {
         /* A clip belonging to the event wins; otherwise the segment that
          * was recording when it happened. */
         if (knvr_store_media(store, wanted, media, 8u, &media_count)) {
             for (size_t m = 0u; m < media_count && m < 8u; m++) {
                 if (strcmp(media[m].kind, "clip") == 0 ||
                     strcmp(media[m].kind, "segment") == 0) {
-                    target = media[m].path;
-                    break;
+                    int fd;
+                    knvr_media_status status = knvr_media_open(&media[m], &fd);
+                    if (status == KNVR_MEDIA_READY) {
+                        close(fd);
+                        target = media[m].path;
+                        break;
+                    }
+                    expired = expired || status == KNVR_MEDIA_EXPIRED;
                 }
             }
         }
         if (target == NULL &&
-            segment_covering(events[i].camera, events[i].started, segment,
+            knvr_clip_segment_covering(event.camera, event.started, segment,
                              sizeof(segment))) {
             target = segment;
         }
-        break;
     }
     knvr_store_close(store);
     if (target == NULL) {
         (void)fprintf(stderr,
-                      "kilix-nvr: no footage for event %lld\n",
+                      expired ? "kilix-nvr: footage expired for event %lld\n" :
+                                "kilix-nvr: no footage for event %lld\n",
                       (long long)wanted);
         return 1;
     }
@@ -1245,35 +1369,21 @@ static int command_play(int argc, char **argv)
 static int command_clip(int argc, char **argv)
 {
     knvr_store *store = NULL;
-    knvr_query query;
-    knvr_event events[64];
+    knvr_event event;
     char output[KNVR_PATH_MAX];
-    size_t count = 0u;
     int64_t wanted;
-    const knvr_event *event = NULL;
     int status = 1;
 
     if (argc != 1) {
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
+    if (!open_event_store(&store)) {
         return 1;
     }
-    knvr_query_init(&query);
-    query.limit = 64;
-    (void)knvr_store_events(store, &query, events, 64u, &count);
-    for (size_t i = 0u; i < count && i < 64u; i++) {
-        if (events[i].id == wanted) {
-            event = &events[i];
-            break;
-        }
-    }
-    /* The cut itself lives in knvr_clip, because the recorder does it too
-     * and a clip cut by hand must not differ from one cut on the way past. */
-    if (event == NULL) {
+    if (!knvr_store_get_event(store, wanted, &event)) {
         (void)fprintf(stderr, "kilix-nvr: no event %lld\n", (long long)wanted);
-    } else if (knvr_clip_cut(store, event, output, sizeof(output))) {
+    } else if (knvr_clip_cut(store, &event, output, sizeof(output))) {
         (void)printf("%s\n", output);
         status = 0;
     } else {
@@ -1310,7 +1420,7 @@ static int command_reanalyze(int argc, char **argv)
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_media(store, wanted, media, 8u, &media_count)) {
@@ -1396,8 +1506,7 @@ static int command_objects(int argc, char **argv)
         return usage(stderr);
     }
     wanted = atoll(argv[0]);
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_objects(store, wanted, objects, 64u, &count)) {
@@ -1405,6 +1514,12 @@ static int command_objects(int argc, char **argv)
         return 1;
     }
     if (count == 0u) {
+        knvr_event event;
+        if (!knvr_store_get_event(store, wanted, &event)) {
+            fprintf(stderr, "kilix-nvr: no event %lld or lookup failed\n", (long long)wanted);
+            knvr_store_close(store);
+            return 1;
+        }
         (void)printf("event %lld tracked nothing\n", (long long)wanted);
         knvr_store_close(store);
         return 0;
@@ -1431,14 +1546,17 @@ static int command_objects(int argc, char **argv)
  * One map per camera, named after it, so `zone add` needs no path and a
  * map cannot end up attached to the wrong camera.
  */
-static bool zone_map_path(const char *camera, char *out, size_t size)
+static bool zone_map_path(const knvr_camera *camera, char *out, size_t size)
 {
     char directory[KNVR_PATH_MAX];
 
     if (!knvr_paths_subdir(directory, sizeof(directory), "zones")) {
         return false;
     }
-    return snprintf(out, size, "%s/%s.png", directory, camera) > 0;
+    const int length = camera->zones[0] != '\0'
+                           ? snprintf(out, size, "%s/%s", directory, camera->zones)
+                           : snprintf(out, size, "%s/%s.png", directory, camera->name);
+    return length > 0 && (size_t)length < size;
 }
 
 /*
@@ -1457,7 +1575,7 @@ static bool zone_map_path(const char *camera, char *out, size_t size)
 static bool grab_published(const char *camera, const char *ppm, int *width,
                            int *height)
 {
-    char ring_name[KNVR_NAME_MAX + 32];
+    char ring_name[KRTSP_FRAME_NAME_MAX];
     krtsp_frame *ring = NULL;
     const int w = 640, h = 360; /* the recorder's decode size, as watch's */
     bool ok = false;
@@ -1556,7 +1674,7 @@ static int command_zones(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", argv[0]);
         return 1;
     }
-    if (!zone_map_path(argv[0], path, sizeof(path))) {
+    if (!zone_map_path(&camera, path, sizeof(path))) {
         return 1;
     }
     /* Listing does not need the camera, so the geometry here is nominal:
@@ -1611,7 +1729,7 @@ static int command_zone(knvr_config *config, int argc, char **argv)
         (void)fprintf(stderr, "kilix-nvr: no camera named '%s'\n", name);
         return 1;
     }
-    if (!zone_map_path(name, path, sizeof(path))) {
+    if (!zone_map_path(&camera, path, sizeof(path))) {
         return 1;
     }
 
@@ -1637,6 +1755,22 @@ static int command_zone(knvr_config *config, int argc, char **argv)
          * terminal from here, and a wrapper process sitting in the middle
          * of a full-screen graphical program is a wrapper that breaks its
          * input. */
+        char binary[KNVR_PATH_MAX];
+        const ssize_t length = readlink("/proc/self/exe", binary, sizeof(binary));
+        if (length > 0 && (size_t)length < sizeof(binary)) {
+            binary[length] = '\0';
+            char *slash = strrchr(binary, '/');
+            if (slash != NULL) {
+                *slash = '\0';
+                const char *dirs[] = {"display", "../libexec/kilix-nvr"};
+                for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+                    char editor[KNVR_PATH_MAX];
+                    int n = snprintf(editor, sizeof(editor), "%s/%s/kilix-mask", binary, dirs[i]);
+                    if (n > 0 && (size_t)n < sizeof(editor))
+                        (void)execl(editor, "kilix-mask", "--image", frame, path, (char *)NULL);
+                }
+            }
+        }
         (void)execlp("kilix-mask", "kilix-mask", "--image", frame, path,
                      (char *)NULL);
         (void)fprintf(stderr,
@@ -1888,7 +2022,7 @@ static int command_snapshots(int argc, char **argv)
         if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
             limit = (size_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--event") == 0 && i + 1 < argc) {
-            event = strtoll(argv[++i], NULL, 10);
+            if (!decimal_argument(argv[++i], 1, INT64_MAX, &event)) return usage(stderr);
             one = true;
         } else {
             camera = argv[i];
@@ -1897,8 +2031,7 @@ static int command_snapshots(int argc, char **argv)
     if (limit == 0u || limit > sizeof(shots) / sizeof(shots[0])) {
         limit = sizeof(shots) / sizeof(shots[0]);
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     if (!knvr_store_snapshots(store, camera, event, shots, limit, &count)) {
@@ -2011,7 +2144,10 @@ static int command_detector(knvr_config *config, int argc, char **argv)
         bool ok;
 
         if (adding) {
-            knvr_detector_init(&detector, argv[1], argv[2]);
+            if (!knvr_detector_init(&detector, argv[1], argv[2])) {
+                (void)fprintf(stderr, "kilix-nvr: camera or detector name too long\n");
+                return 2;
+            }
         } else if (!knvr_config_detector_get(config, argv[1], argv[2],
                                              &detector)) {
             (void)fprintf(stderr,
@@ -2022,7 +2158,7 @@ static int command_detector(knvr_config *config, int argc, char **argv)
             const char *reason = NULL;
 
             if (!knvr_detector_set(&detector, argv[i], &reason)) {
-                (void)fprintf(stderr, "kilix-nvr: %s: %s\n", argv[i],
+                (void)fprintf(stderr, "kilix-nvr: invalid assignment: %s\n",
                               reason != NULL ? reason : "refused");
                 return 2;
             }
@@ -2038,7 +2174,7 @@ static int command_detector(knvr_config *config, int argc, char **argv)
         }
         print_detector(&detector, false);
         if (detector.labels[0] == '\0') {
-            char named[192];
+            char named[KNVR_DETECTOR_LABELS_MAX];
 
             knvr_custom_probe_labels(detector.name, named, sizeof(named));
             if (named[0] != '\0') {
@@ -2098,9 +2234,12 @@ static int command_findings(int argc, char **argv)
         }
     }
     rows = calloc((size_t)limit, sizeof(*rows));
-    if (rows == NULL || !knvr_store_open(&store, NULL)) {
+    if (rows == NULL) {
+        fprintf(stderr, "kilix-nvr: cannot allocate findings\n");
+        return 1;
+    }
+    if (!open_event_store(&store)) {
         free(rows);
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
     if (!knvr_store_findings(store, camera, detector, rows, (size_t)limit,
@@ -2162,12 +2301,11 @@ static int command_verdict(int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (strlen(label) >= KNVR_STORE_LABEL_MAX || strpbrk(label, "\t\n") != NULL) {
+    if (strlen(label) >= KNVR_CLASS_NAME_MAX || strpbrk(label, "\t\n") != NULL) {
         (void)fprintf(stderr, "kilix-nvr: that label is not usable\n");
         return 2;
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     ok = knvr_store_set_verdict(store, (int64_t)id, argv[1], label,
@@ -2191,8 +2329,7 @@ static int command_retrain(int argc, char **argv)
     if (argc != 1 || argv[0][0] == '\0' || strpbrk(argv[0], "/\t\n ") != NULL) {
         return usage(stderr);
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     ok = knvr_store_request_retrain(store, argv[0], (int64_t)time(NULL));
@@ -2223,6 +2360,49 @@ static bool parse_ints(const char *text, int *out, int count, char separator)
         at = end + 1;
     }
     return true;
+}
+
+typedef struct label_input {
+    const unsigned char *next;
+    size_t remaining;
+} label_input;
+
+static void read_label_bytes(png_structp png, png_bytep destination, png_size_t size)
+{
+    label_input *input = png_get_io_ptr(png);
+    if (size > input->remaining) png_error(png, "incomplete frame");
+    memcpy(destination, input->next, size);
+    input->next += size;
+    input->remaining -= size;
+}
+
+/* Decode through IEND without allocating a second full-size image. */
+static bool valid_label_png(const unsigned char *data, size_t length, const int frame[2])
+{
+    label_input input = {data, length};
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (png == NULL) return false;
+    png_infop info = png_create_info_struct(png);
+    if (info == NULL || setjmp(png_jmpbuf(png)) != 0) {
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
+    png_set_read_fn(png, &input, read_label_bytes);
+    png_set_crc_action(png, PNG_CRC_ERROR_QUIT, PNG_CRC_ERROR_QUIT);
+    png_read_info(png, info);
+    bool ok = png_get_image_width(png, info) == (unsigned)frame[0] &&
+              png_get_image_height(png, info) == (unsigned)frame[1];
+    if (ok) {
+        int passes = png_set_interlace_handling(png);
+        png_read_update_info(png, info);
+        for (int pass = 0; pass < passes; pass++)
+            for (int row = 0; row < frame[1]; row++)
+                png_read_row(png, NULL, NULL);
+        png_read_end(png, info);
+        ok = input.remaining == 0;
+    }
+    png_destroy_read_struct(&png, &info, NULL);
+    return ok;
 }
 
 static int command_label(knvr_config *config, int argc, char **argv)
@@ -2276,14 +2456,13 @@ static int command_label(knvr_config *config, int argc, char **argv)
     }
     if (strlen(argv[1]) >= KNVR_STORE_LABEL_MAX ||
         strpbrk(argv[1], "/\t\n ") != NULL || argv[1][0] == '\0' ||
-        strlen(argv[2]) >= KNVR_STORE_LABEL_MAX ||
+        strlen(argv[2]) >= KNVR_CLASS_NAME_MAX ||
         strpbrk(argv[2], "\t\n") != NULL || argv[2][0] == '\0') {
         (void)fprintf(stderr, "kilix-nvr: that detector or class is not usable\n");
         return 2;
     }
     length = fread(image, 1u, sizeof(image), stdin);
-    if (length < 8u || memcmp(image, "\x89PNG\r\n\x1a\n", 8u) != 0 ||
-        !feof(stdin)) {
+    if (!feof(stdin) || ferror(stdin) || !valid_label_png(image, length, frame)) {
         (void)fprintf(stderr, "kilix-nvr: the frame (a PNG under 32 MB) "
                               "goes on standard input\n");
         return 2;
@@ -2296,33 +2475,34 @@ static int command_label(knvr_config *config, int argc, char **argv)
     }
     /* One frame per camera and second: a label in a second already taken
      * moves to the next free one rather than replacing that frame. */
-    for (int step = 0;; step++) {
-        struct stat taken;
-
+    (void)snprintf(partial, sizeof(partial), "%s/.label-XXXXXX", directory);
+    int fd = mkstemp(partial);
+    if (fd < 0) return 1;
+    out = fdopen(fd, "wb");
+    if (out == NULL) {
+        (void)close(fd);
+        (void)unlink(partial);
+        return 1;
+    }
+    ok = fwrite(image, 1u, length, out) == length;
+    if (fclose(out) != 0) ok = false;
+    bool published = false;
+    for (int step = 0; ok && step < 60; step++) {
         (void)snprintf(path, sizeof(path), "%s/%s-%lld.png", directory,
                        argv[0], (long long)(at + step));
-        if (stat(path, &taken) != 0) {
-            if (step > 0) {
-                (void)fprintf(stderr, "kilix-nvr: a label is already stored "
-                                      "at %lld; this one is at %lld\n",
-                              (long long)at, (long long)(at + step));
-            }
+        if (link(partial, path) == 0) {
+            published = true;
+            if (step > 0) (void)fprintf(stderr, "kilix-nvr: a label is already stored "
+                                        "at %lld; this one is at %lld\n",
+                                        (long long)at, (long long)(at + step));
             at += step;
             break;
         }
-        if (step == 59) {
-            (void)fprintf(stderr, "kilix-nvr: every second of the minute "
-                                  "from --at is labelled already\n");
-            return 2;
-        }
+        if (errno != EEXIST) break;
     }
-    (void)snprintf(partial, sizeof(partial), "%s.part", path);
-    out = fopen(partial, "wb");
-    if (out == NULL || fwrite(image, 1u, length, out) != length ||
-        fclose(out) != 0 || chmod(partial, 0600) != 0 ||
-        rename(partial, path) != 0) {
-        (void)fprintf(stderr, "kilix-nvr: cannot store the frame\n");
-        (void)remove(partial);
+    (void)unlink(partial);
+    if (!published) {
+        (void)fprintf(stderr, "kilix-nvr: cannot reserve a frame in that minute\n");
         return 1;
     }
     (void)memset(&finding, 0, sizeof(finding));
@@ -2338,21 +2518,16 @@ static int command_label(knvr_config *config, int argc, char **argv)
     finding.h = box[3];
     finding.frame_w = frame[0];
     finding.frame_h = frame[1];
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
+        (void)unlink(path);
         return 1;
     }
-    ok = knvr_store_add_finding(store, &finding, 0, NULL);
+    int64_t id;
+    ok = knvr_store_add_manual_finding(store, &finding, &id);
     if (ok) {
-        const int64_t id = knvr_store_last_id(store);
-
-        ok = id > 0 && knvr_store_set_verdict(store, id, "agree", "", at);
-        if (ok) {
-            (void)printf("finding %lld: %s, drawn by hand\n", (long long)id,
-                         argv[2]);
-        }
-    }
-    if (!ok) {
+        (void)printf("finding %lld: %s, drawn by hand\n", (long long)id, argv[2]);
+    } else {
+        (void)unlink(path);
         (void)fprintf(stderr, "kilix-nvr: %s\n", knvr_store_error(store));
     }
     knvr_store_close(store);
@@ -2386,8 +2561,7 @@ static int command_sweep(knvr_config *config, int argc, char **argv)
             return usage(stderr);
         }
     }
-    if (!knvr_store_open(&store, NULL)) {
-        (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
+    if (!open_event_store(&store)) {
         return 1;
     }
     ok = knvr_sweep(config, store, camera, (int)budget, verbose, &stats);

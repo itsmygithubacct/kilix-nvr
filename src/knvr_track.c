@@ -132,10 +132,12 @@ static int distance(knvr_point a, knvr_point b)
 static bool near_enough(const knvr_detection_box *track,
                         const knvr_detection_box *seen)
 {
-    const int reach = (track->w > track->h ? track->w : track->h);
+    const int previous = track->w > track->h ? track->w : track->h;
+    const int current = seen->w > seen->h ? seen->w : seen->h;
+    const int reach = previous > current ? previous : current;
     const int gap = distance(centre(track), centre(seen));
 
-    return reach > 0 && gap * 10 <= reach * 6;
+    return reach > 0 && (int64_t)gap * 10 <= (int64_t)reach * 6;
 }
 
 static void remember(knvr_tracker *tracker, size_t slot,

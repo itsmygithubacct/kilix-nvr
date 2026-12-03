@@ -20,7 +20,7 @@
 
 #include "kilix_mask.h"
 #include "kilix_motion_detect.h"
-#include "kilix_rtsp.h"
+#include "../third_party/kilix-rtsp/src/krtsp_source_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +37,7 @@ struct knvr_watch {
     int scaled_width;
     int scaled_height;
     bool borrowed;
+    uint64_t last_sequence;
     knvr_watch_stats stats;
     char error[ERROR_MAX];
 };
@@ -116,11 +117,19 @@ static bool apply_mask(knvr_watch *watch, const char *path, int width,
 bool knvr_watch_start(
     knvr_watch **out, const char *url, const knvr_watch_options *options)
 {
+    return knvr_watch_start_with_error(out, url, options, NULL, 0);
+}
+
+bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
+                                 const knvr_watch_options *options,
+                                 char *error, size_t size)
+{
     knvr_watch_options defaults;
     knvr_watch *watch;
     krtsp_source_options source_options;
     kmd_config motion;
 
+    if (error && size) { snprintf(error, size, "could not start the camera"); }
     if (out == NULL) {
         return false;
     }
@@ -163,16 +172,9 @@ bool knvr_watch_start(
         options->mask_path[0] != '\0') {
         if (!apply_mask(watch, options->mask_path, options->width,
                         options->height)) {
-            /* Kept so the caller can report it, then torn down: running
-             * unmasked because a mask failed to load is how a camera
-             * quietly starts detecting the thing it was told to ignore. */
-            char reason[ERROR_MAX];
-
-            (void)snprintf(reason, sizeof(reason), "%s", watch->error);
+            if (error && size) { snprintf(error, size, "%s", watch->error); }
             kmd_detector_free(watch->detector);
             free(watch);
-            *out = NULL;
-            (void)reason;
             return false;
         }
     }
@@ -205,29 +207,35 @@ bool knvr_watch_start(
 
     if (options->record_dir != NULL && options->record_dir[0] != '\0' &&
         separate_archive) {
-        krtsp_source_options archive;
-
-        /* RECORD without DECODE: the segmenter copies the camera's own
-         * bitstream, so this second process costs I/O and no CPU.  It is
-         * what keeps the archive full quality while motion differences
-         * the substream. */
-        krtsp_source_options_init(&archive);
-        archive.roles = KRTSP_ROLE_RECORD;
-        archive.width = options->width;
-        archive.height = options->height;
-        archive.record_dir = options->record_dir;
-        archive.segment_seconds = options->segment_seconds;
-        archive.record_audio = options->record_audio;
-        archive.log_path = options->log_path;
-        if (!krtsp_source_start(&watch->recorder, options->record_url,
-                                &archive)) {
-            /* Losing the archive must not lose the detection: the camera
-             * carries on and the caller is told. */
-            (void)fail(watch, "the archive stream could not be started");
-            watch->recorder = NULL;
-        }
+        (void)knvr_watch_start_archive(watch, options->record_url, options);
     }
+    if (error && size) { error[0] = '\0'; }
     *out = watch;
+    return true;
+}
+
+bool knvr_watch_start_archive(knvr_watch *watch, const char *url,
+                              const knvr_watch_options *options)
+{
+    krtsp_source_options archive;
+
+    if (watch == NULL || options == NULL || url == NULL) {
+        return false;
+    }
+    if (watch->recorder != NULL) {
+        return true;
+    }
+    krtsp_source_options_init(&archive);
+    archive.roles = KRTSP_ROLE_RECORD;
+    archive.width = options->width;
+    archive.height = options->height;
+    archive.record_dir = options->record_dir;
+    archive.segment_seconds = options->segment_seconds;
+    archive.record_audio = options->record_audio;
+    archive.log_path = options->log_path;
+    if (!krtsp_source_start(&watch->recorder, url, &archive)) {
+        return fail(watch, "the archive stream could not be started");
+    }
     return true;
 }
 
@@ -256,13 +264,14 @@ int knvr_watch_height(const knvr_watch *watch)
 }
 
 bool knvr_watch_step(
-    knvr_watch *watch, const uint8_t **rgba, knvr_box *boxes,
+    knvr_watch *watch, const uint8_t **bgra, knvr_box *boxes,
     size_t capacity, size_t *count)
 {
     kmd_box found[KNVR_MOTION_BOX_MAX];
     kmd_result result;
     const uint8_t *frame;
     int age_ms = 0;
+    uint64_t sequence = 0;
     size_t written;
 
     if (count != NULL) {
@@ -275,16 +284,21 @@ bool knvr_watch_step(
         krtsp_source_release(watch->source);
         watch->borrowed = false;
     }
-    frame = krtsp_source_borrow(watch->source, &age_ms);
+    frame = krtsp_source_borrow_latest(watch->source, &sequence, &age_ms);
     if (frame == NULL) {
         return false;   /* nothing yet; ordinary during startup */
     }
+    if (sequence == watch->last_sequence) {
+        krtsp_source_release(watch->source);
+        return false;
+    }
+    watch->last_sequence = sequence;
     watch->borrowed = true;
     watch->stats.frames++;
     watch->stats.last_age_ms = age_ms;
     watch->stats.motion_fraction = 0.0f;
-    if (rgba != NULL) {
-        *rgba = frame;
+    if (bgra != NULL) {
+        *bgra = frame;
     }
 
     if (watch->detector == NULL) {
@@ -342,10 +356,10 @@ void knvr_watch_get_stats(const knvr_watch *watch, knvr_watch_stats *out)
  * soft-raster: this runs on the BGRA frame the source produced, before
  * anything has decided whether there is a terminal to draw on at all. */
 void knvr_watch_draw_boxes(
-    uint8_t *rgba, int width, int height, const knvr_box *boxes,
+    uint8_t *bgra, int width, int height, const knvr_box *boxes,
     size_t count)
 {
-    if (rgba == NULL || boxes == NULL || width <= 0 || height <= 0) {
+    if (bgra == NULL || boxes == NULL || width <= 0 || height <= 0) {
         return;
     }
     for (size_t i = 0u; i < count; i++) {
@@ -364,7 +378,7 @@ void knvr_watch_draw_boxes(
                 if (x < 0 || y < 0 || y >= height) {
                     continue;
                 }
-                pixel = rgba + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+                pixel = bgra + ((size_t)y * (size_t)width + (size_t)x) * 4u;
                 pixel[0] = 0x40; pixel[1] = 0xFF; pixel[2] = 0x40;
             }
         }
@@ -376,7 +390,7 @@ void knvr_watch_draw_boxes(
                 if (y < 0 || x < 0 || x >= width) {
                     continue;
                 }
-                pixel = rgba + ((size_t)y * (size_t)width + (size_t)x) * 4u;
+                pixel = bgra + ((size_t)y * (size_t)width + (size_t)x) * 4u;
                 pixel[0] = 0x40; pixel[1] = 0xFF; pixel[2] = 0x40;
             }
         }

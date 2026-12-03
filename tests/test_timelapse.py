@@ -24,6 +24,39 @@ def segment(root, camera, start):
 
 
 class Schedule(unittest.TestCase):
+    def test_export_invalid_options(self):
+        pictures = self.root / "timelapse/cam1"
+        pictures.mkdir(parents=True)
+        (pictures / "2026-01-01_15.00.jpg").touch()
+        for args in (["--fps","0"],["--since","yesterday"],["--until","2026-02-30"],
+                     ["--since","2026-02-01","--until","2026-01-01"]):
+            p = subprocess.run([COMMAND,"timelapse","export","cam1","out.mp4",*args],
+                               env=dict(os.environ,KILIX_NVR_HOME=str(self.root)),capture_output=True,text=True)
+            self.assertEqual(p.returncode,2)
+            self.assertIn("usage:",p.stderr)
+            self.assertNotIn("Traceback",p.stderr)
+
+
+    def test_timer_status_and_relative_root(self):
+        timer = self.root / "systemctl"
+        timer.write_text('#!/bin/sh\ntest -f "$HOME/active"\n')
+        timer.chmod(0o700)
+        binary = str(Path(COMMAND).resolve())
+        env = dict(os.environ, PATH=str(self.root)+":"+os.environ["PATH"], HOME=str(self.root),
+                   KILIX_NVR_HOME=str(self.root))
+        for active in (False, True):
+            if active:
+                (self.root / "active").touch()
+            text = subprocess.check_output([binary,"timelapse","status"], env=env, text=True)
+            self.assertIn("timer active" if active else "install-timer", text)
+        env["KILIX_NVR_HOME"] = "relative"
+        for cwd in (self.root, self.root.parent):
+            p = subprocess.run([binary,"timelapse","set","default","--at","10:00"],env=env,
+                               cwd=cwd,capture_output=True,text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("absolute",p.stderr)
+
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -74,6 +107,35 @@ class Schedule(unittest.TestCase):
         self.assertEqual(self.tl.capture(now=day.replace(hour=15, minute=15), extract=extract), [])
         self.assertEqual(len(self.tl.list("cam")), 2)
 
+    def test_numbered_segments_take_their_time_from_the_index(self):
+        """The session name says when the recorder started, not when a
+        segment began; the index says that. Old names are still read."""
+        calls = []
+
+        def extract(seg, offset, out):
+            calls.append((seg.name, round(offset)))
+            out.write_bytes(b"jpg")
+            return True
+
+        folder = self.root / "segments" / "cam"
+        segment(self.root, "cam", dt.datetime(2026, 12, 1, 14, 59, 30))
+        session = "20261201T000000Z-0000000c"
+        ns = lambda when: int(when.timestamp()) * 10**9
+        starts = [dt.datetime(2026, 12, 2, 14, 59), dt.datetime(2026, 12, 2, 15, 1),
+                  dt.datetime(2026, 12, 2, 15, 1, 0, 400000)]
+        lines = [f"kilix-segments 1 {session}"]
+        for n, start in enumerate(starts):
+            (folder / f"{session}-{n:06d}.mkv").write_bytes(b"x")
+            end = starts[n + 1] if n + 1 < len(starts) else start + dt.timedelta(seconds=30)
+            lines.append(f"done {n} {ns(start) + start.microsecond * 1000} "
+                         f"{ns(end) + end.microsecond * 1000}")
+        (folder / f".{session}.kseg").write_text("\n".join(lines) + "\n")
+        taken = self.tl.capture(now=dt.datetime(2026, 12, 2, 15, 5), extract=extract)
+        self.assertEqual([w for _, w, _ in taken],
+                         [dt.datetime(2026, 12, 1, 15), dt.datetime(2026, 12, 2, 15)])
+        self.assertEqual(calls, [("2026-12-01_14.59.30.mkv", 30),
+                                 (f"{session}-000000.mkv", 60)])
+
     def test_no_picture_without_video_for_the_slot(self):
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 0, 0))
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 1, 0))
@@ -104,6 +166,22 @@ class RealVideo(unittest.TestCase):
 
 @unittest.skipUnless(COMMAND, "needs the built command")
 class Command(unittest.TestCase):
+    def test_empty_home_matches_recorder_and_archive(self):
+        from unittest.mock import patch
+        import importlib
+
+        binary = Path(COMMAND).resolve()
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(os.environ, HOME=root, KILIX_NVR_HOME="")
+            expected = Path(root) / ".local/gpu_terminal/kilix-nvr"
+            subprocess.run([binary, "events"], env=env, cwd=root, check=True)
+            self.assertTrue((expected / "state/cameras.db").is_file())
+            with patch.dict(os.environ, env):
+                import archive
+                self.assertEqual(importlib.reload(archive).ROOT, expected)
+                self.assertEqual(timelapse.home(), expected)
+            importlib.reload(archive)
+
     def test_the_command_reaches_the_timelapse_module(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "KILIX_NVR_HOME": tmp}

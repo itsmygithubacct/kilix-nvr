@@ -2,15 +2,21 @@
 
 Why the recorder is shaped the way it is: one decode per camera, models outside the core, motion-gated crops, Matroska segments, retention and the filesystem as the record. Moved from the README.
 
-**One camera connection per distinct stream.** When recording and decoding
-use the same URL, one FFmpeg process writes both outputs. A separate main
-stream can supply full-quality archive packets while motion and object
-detection use decoded substream frames. The recorder publishes those frames
-to the wall through a shared-memory ring. With RTSP restreaming enabled,
-MediaMTX owns the upstream connections and serves encoded tracks to local
-consumers and network clients. Birdseye receives small RGB copies of active
-frames over a nonblocking socket so a slow mosaic encoder cannot stall the
-recorder.
+**One decode per camera.** Decoded substream frames are published into a
+shared-memory ring, and everything that wants pixels - motion detection, the
+object detector, the live view - reads the same frames out of it; an attaching
+viewer receives the next decoded frame, and the recorder copies into a public
+ring only while another process is attached. The archive is a separate
+`-c copy` process on the main stream: full-quality footage without a second
+decode, started and retried on its own so losing it never stops detection.
+
+The reason is cost: decoding is the most expensive thing in the system, and a
+second decode produces bytes that are already in memory. With RTSP
+restreaming enabled, MediaMTX owns the upstream connections, so the camera
+serves one session per stream however many consumers read it, and network
+clients read the relay rather than the camera. Birdseye receives small RGB
+copies of active frames over a nonblocking socket so a slow mosaic encoder
+cannot stall the recorder.
 
 **It hears as well as sees.** Sound events are a second subprocess on the same
 480-byte contract, with its own ffmpeg pulling `-vn` audio: different models,
@@ -53,9 +59,29 @@ silently dropping the audio stream. mkv keeps both streams byte-exact and
 tolerates a truncated segment, which mp4 does not. Overridable per camera; there
 is no browser here to have an opinion.
 
+**A segment's name is its identity; its time is in the index.** Each run of a
+camera's recorder is a session, and its segments are numbered within it:
+`segments/<camera>/<session>-000000.mkv`, `-000001.mkv` and so on, with
+`.<session>.kseg` beside them. A wall-clock name repeats whenever two segments
+start in one second, after a reconnect, or when the clock is stepped back, and
+the muxer truncates whatever already has the name. The index records each
+segment's wall-clock start and end and is the session's lock, so it also says
+which segment is still being written (kilix-rtsp's README has the format).
+Clip lookup, playback, custom detection and timelapse take times from it, and
+segments from before sessions, named `%Y-%m-%d_%H.%M.%S.mkv`, still count
+with their time from the name.
+
 **Retention is per-camera days with a global size cap behind it.** Days express
 intent, the cap is the guarantee: a camera that simply gets busier produces more
 bytes for the same number of days, so intent alone does not bound size.
+The cap is saved with the cameras, so the hourly job enforces it, and it covers
+everything recorded: events' media and continuous segments, taken oldest first
+across both. Only segments their recorder has finished are candidates, for the
+age rule as for the cap, and the recorder's index decides which those are, not
+a segment's time or name. A clock stepped back or a second recorder in the same
+directory cannot make the segment being written look old enough to delete.
+
+Per-second pulse history follows the camera’s event retention, with a 14-day horizon when event retention is unlimited. Sweep markers follow the source segment horizon; a numbered segment's marker goes when its file does.
 
 **Recording never re-encodes.** `continuous` adds a second `-c copy` output sink
 to the same ffmpeg process, taking the camera's own packets to disk without ever
@@ -68,7 +94,4 @@ with detection off and nobody watching **never decodes at all**, costing only
 I/O. And pre-roll stops being a feature and becomes a query: the seconds before
 a trigger are already on disk, so an event simply names an earlier start time.
 
-**The filesystem is authoritative.** Events are named by camera and timestamp on
-disk, and SQLite is an index over them, rebuildable by walking the tree. A
-recorder whose database and storage can disagree needs a reconciliation job that
-stays expensive forever.
+The media tree contains footage. The database holds event IDs, boxes, tracks and verdicts. Back up both as described in [configuration.md](configuration.md).

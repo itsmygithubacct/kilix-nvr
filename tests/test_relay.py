@@ -77,7 +77,10 @@ class RelayTest(unittest.TestCase):
         self.port = port()
         for path, size in [("test", "320x180"), ("low", "160x90")]:
             self.spawn(["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
-                        f"testsrc2=size={size}:rate=12", "-f", "lavfi", "-i", "sine=frequency=440",
+                        # A small thing moving in a still scene: the motion detector reads a
+                        # whole-frame change, such as testsrc2's, as a lighting change.
+                        f"color=c=0x404040:s={size}:r=12[b];color=c=white:s=16x16:r=12[f];"
+                        "[b][f]overlay=x='mod(t*80,W-16)':y=(H-16)/2", "-f", "lavfi", "-i", "sine=frequency=440",
                         "-c:a", "aac", "-threads", "1", "-c:v", "libx264", "-g", "12",
                         "-tune", "zerolatency", "-f", "rtsp", "-rtsp_transport", "tcp",
                         f"rtsp://{self.origin}/{path}"])

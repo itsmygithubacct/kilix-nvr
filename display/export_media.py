@@ -53,7 +53,7 @@ def copy_media(item, destination, sources):
                     shutil.copyfileobj(stream, out)
                     if size and out.tell() != int(size):
                         raise OSError("Incomplete video download.")
-            elif sources.host:
+            elif sources.host and origin != "Timelapse":
                 subprocess.run(sources.ssh + [shlex.join(["cat", "--", source])], stdout=out,
                                stderr=subprocess.DEVNULL, check=True, timeout=180)
             else:

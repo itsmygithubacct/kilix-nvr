@@ -29,10 +29,34 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
+#include <time.h>
+
+#include "kilix_rtsp.h"
+
+/* The start of a segment named by the recorder's old wall-clock pattern.
+ * Numbered segments carry no time in their names: see knvr_clip_segments. */
+bool knvr_clip_segment_started(const char *name, time_t *out);
 
 /* The segment file containing a moment, or false when nothing covers it. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 bool knvr_clip_segment_covering(
     const char *camera, int64_t at, char *out, size_t size);
+
+/* The same, with the wall-clock second the segment began. */
+bool knvr_clip_segment_at(
+    const char *camera, int64_t at, char *out, size_t size, int64_t *start);
+
+/*
+ * A camera's segments, oldest start first, with the times and finished
+ * state the recorder's index gives them (krtsp_segments_list), old-style
+ * names included.  `directory` receives their directory.  The caller
+ * frees the array; NULL when the directory cannot be read.
+ */
+krtsp_segment *knvr_clip_segments(
+    const char *camera, char *directory, size_t size, size_t *count);
 
 /*
  * Cut an event and index it, waiting for ffmpeg.
@@ -92,11 +116,28 @@ bool knvr_clip_finish(
  * keeps them only long enough to cut from - the clips are the archive
  * there, and holding both would be paying for continuous twice.
  */
+int64_t knvr_clip_segment_retention(const knvr_camera *camera);
+
 bool knvr_clip_prune_segments(
     knvr_config *config, int64_t now, bool dry_run,
     knvr_prune_result *result);
 bool knvr_clip_prune_segments_with_store(
     knvr_config *config, knvr_store *store, int64_t now, bool dry_run,
     knvr_prune_result *result);
+
+/*
+ * The segments the global size cap may take, for
+ * knvr_store_prune_size_files(): every finished segment of every camera
+ * with a policy, listed only when the prune holds the store's lock.  The
+ * one being written is never among them.  Free with
+ * knvr_clip_segment_files_free().
+ */
+bool knvr_clip_segment_files(knvr_config *config, int64_t now,
+                             knvr_size_files *out);
+void knvr_clip_segment_files_free(knvr_size_files *files);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* KNVR_CLIP_H */

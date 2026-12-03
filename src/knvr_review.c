@@ -61,10 +61,14 @@ static bool load_still(const knvr_store *store, int64_t event_id,
         return false;
     }
     for (size_t i = 0u; i < count && i < 8u; i++) {
-        if (strcmp(media[i].kind, "still") == 0 &&
-            sr_load_ppm(canvas, media[i].path)) {
-            return true;
-        }
+        int fd;
+        if (strcmp(media[i].kind, "still") != 0 ||
+            knvr_media_open(&media[i], &fd) != KNVR_MEDIA_READY) continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        bool loaded = sr_load_ppm(canvas, path);
+        close(fd);
+        if (loaded) return true;
     }
     return false;
 }
@@ -247,6 +251,22 @@ int knvr_review(knvr_store *store)
         struct pollfd descriptor = {STDIN_FILENO, POLLIN, 0};
         kittykb_event key;
 
+        int new_width, new_height;
+        if (kittyts_check_resize(&session, &new_width, &new_height)) {
+            sr_canvas_free(&frame);
+            free(rgba);
+            rgba = NULL;
+            if (!sr_canvas_init(&frame, new_width, new_height) ||
+                (rgba = malloc((size_t)new_width * (size_t)new_height * 4u)) == NULL) {
+                status = 1;
+                break;
+            }
+            width = new_width;
+            height = new_height;
+            size_t rows = (size_t)((height - 33) / ROW_HEIGHT);
+            if (rows && picked >= top + rows) top = picked - rows + 1;
+            dirty = true;
+        }
         if (dirty) {
             const knvr_event *event = count > 0u ? &events[picked] : NULL;
 
@@ -273,14 +293,22 @@ int knvr_review(knvr_store *store)
                          height - 110);
             sr_text(&frame, 8.0f, (float)(height - 16),
                     "up/down select   q quit", DIM, 1.0f, 1);
-            if (sr_pack_rgba(&frame, rgba,
-                             (size_t)width * (size_t)height * 4u)) {
-                (void)kittyts_present(&session, rgba, width, height);
+            if (!sr_pack_rgba(&frame, rgba,
+                              (size_t)width * (size_t)height * 4u) ||
+                !kittyts_present(&session, rgba, width, height)) {
+                fprintf(stderr, "kilix-nvr: framebuffer presentation failed\n");
+                status = 1;
+                break;
             }
             dirty = false;
         }
-        if (poll(&descriptor, 1u, 60) > 0) {
-            (void)kittyts_read_input(&session);
+        int ready_input = poll(&descriptor, 1u, 60);
+        if ((ready_input < 0 && errno != EINTR) ||
+            (descriptor.revents & (POLLHUP | POLLERR | POLLNVAL)) ||
+            (ready_input >= 0 && kittyts_read_input(&session) < 0)) {
+            fprintf(stderr, "kilix-nvr: terminal input closed or failed\n");
+            status = 1;
+            break;
         }
         while (kittyts_next_key_event(&session, &key)) {
             if (key.action == KITTYKB_ACTION_RELEASE) {
@@ -305,7 +333,7 @@ int knvr_review(knvr_store *store)
                 /* Keep the selection on screen without scrolling for the
                  * sake of it. */
                 const size_t rows =
-                    (size_t)((height - 32) / ROW_HEIGHT);
+                    (size_t)((height - 33) / ROW_HEIGHT);
 
                 if (picked < top) {
                     top = picked;

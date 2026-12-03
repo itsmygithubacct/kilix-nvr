@@ -1,6 +1,6 @@
 # Timelapse
 
-Every camera keeps a timelapse: by default one still a day at 15:00.
+Scheduled capture requires `kilix-nvr timelapse install-timer` or another scheduler running `timelapse capture`. The default schedule is one still per day at 15:00 when recorded video covers that time.
 
     kilix-nvr timelapse                         # each camera's times and picture count
     kilix-nvr timelapse set driveway --at 09:00,15:00

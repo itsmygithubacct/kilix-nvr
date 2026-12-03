@@ -5,6 +5,7 @@ import concurrent.futures
 import configparser
 import ctypes as C
 import datetime as dt
+import http.client
 import io
 import json
 import math
@@ -75,11 +76,37 @@ def rotate_box(degrees, x, y, w, h):
     return x, y, w, h
 
 
+def tls_input(path):
+    """FFmpeg options that make an https:// recording check its server.
+
+    FFmpeg's HTTPS does not check certificates unless asked.  Ask, against
+    the same trust the Frigate metadata requests use: SSL_CERT_FILE when
+    set, else the system store.
+    """
+    if not str(path).lower().startswith("https://"):
+        return []
+    options = ["-tls_verify", "1"]
+    if os.environ.get("SSL_CERT_FILE"):
+        options += ["-ca_file", os.environ["SSL_CERT_FILE"]]
+    return options
+
+
 def request(url, params=None, raw=False):
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=10) as response:
-        return response.read() if raw else json.load(response)
+    # Full-resolution previews and recording inventories have different bounds.
+    limit = 8 * 1024 * 1024 if raw else 32 * 1024 * 1024
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            expected = getattr(response, "length", None)
+            body = response.read(limit + 1)
+    except http.client.HTTPException as exc:
+        raise OSError("Incomplete source response") from exc
+    if len(body) > limit:
+        raise ValueError("Frigate response too large")
+    if isinstance(expected, int) and len(body) < expected:
+        raise OSError("Incomplete source response")
+    return body if raw else json.loads(body)
 
 
 TIMELAPSE_FPS = 8
@@ -129,6 +156,90 @@ ROTATE_ACTIONS = {"↻ Rotate clockwise": 90, "↺ Rotate counter-clockwise": 27
 SEEK_KEYS = {0xE006: -5, 0xE007: 5}  # Left / Right arrow
 
 
+class PreviewFile:
+    """Keep a private local preview alive while a player or export uses it."""
+    def __init__(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="kilix-preview-",
+            dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+        self.path = Path(self.directory.name) / "preview.mp4"
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+
+class LocalFrames:
+    """The local recorder's published frames, one ring attachment per camera.
+
+    A Kilix tile on the recorder's own machine reads the frame the recorder
+    already decoded instead of opening another camera session and decoder for
+    every picture. latest() returns None whenever the recorder has no fresh
+    frame for the camera, and the caller uses the camera itself."""
+    WIDTH, HEIGHT = 640, 360  # the recorder's decode size
+    FRESH_MS = 2000
+    WAIT = 1.0  # for the first frame after attaching
+
+    def __init__(self, path=HERE / "frames.so"):
+        self.lock = threading.Lock()
+        self.rings = {}
+        try:
+            lib = C.CDLL(str(path))
+        except OSError:
+            self.lib = None
+            return
+        lib.frames_open.argtypes = [C.c_char_p]
+        lib.frames_open.restype = C.c_void_p
+        lib.frames_close.argtypes = [C.c_void_p]
+        lib.frames_close.restype = None
+        lib.frames_read.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t,
+                                    C.POINTER(C.c_ulonglong)]
+        lib.frames_read.restype = C.c_int
+        self.lib = lib
+
+    def _drop(self, cam):
+        ring = self.rings.pop(cam, None)
+        if ring:
+            self.lib.frames_close(ring)
+
+    def latest(self, cam):
+        from PIL import Image
+
+        if self.lib is None:
+            return None
+        size = self.WIDTH * self.HEIGHT * 4
+        pixels = bytearray(size)
+        buffer = (C.c_char * size).from_buffer(pixels)
+        sequence = C.c_ulonglong()
+        deadline = time.monotonic() + self.WAIT
+        reattached = False
+        while True:
+            with self.lock:
+                ring = self.rings.get(cam)
+                if ring is None:
+                    ring = self.lib.frames_open(os.fsencode(cam))
+                    if not ring:
+                        return None
+                    self.rings[cam] = ring
+                    reattached = True
+                age = self.lib.frames_read(ring, buffer, size, C.byref(sequence))
+                if not 0 <= age < self.FRESH_MS and not reattached:
+                    # Gone quiet: the recorder may have restarted under the
+                    # same name, so look the ring up again.
+                    self._drop(cam)
+                    continue
+            if 0 <= age < self.FRESH_MS:
+                break
+            # Attached just now: the recorder copies the next frame in.
+            if time.monotonic() >= deadline:
+                with self.lock:
+                    self._drop(cam)
+                return None
+            time.sleep(0.05)
+        del buffer
+        image = Image.frombuffer("RGBA", (self.WIDTH, self.HEIGHT), bytes(pixels),
+                                 "raw", "BGRA", 0, 1)
+        return image.convert("RGB").resize((480, 270), Image.BILINEAR)
+
+
 class Sources:
     def __init__(self, settings):
         self.api = settings.get("frigate_url", "").rstrip("/")
@@ -142,45 +253,49 @@ class Sources:
         self.object_ids = {False: {}, True: {}}
         self.object_clips = {False: {}, True: {}}
         self.archive_script = (HERE / "archive.py").read_bytes()
+        self.local_frames = None
+        self.local_frames_lock = threading.Lock()
 
     def timelapse(self, camera, fps=TIMELAPSE_FPS):
         """Render a camera's timelapse where its pictures are (the recorder,
-        over SSH when remote) and return (path there, picture count)."""
-        name = "kilix-nvr-timelapse-" + "".join(c if c.isalnum() or c in "-_" else "_" for c in camera) + ".mp4"
-        if self.host:
-            # Non-interactive SSH has no ~/.local/bin on PATH, where the
-            # recorder's kilix-nvr usually is (as in nvr() below).
-            script = ('PATH="$HOME/.local/bin:$PATH"; d="${XDG_RUNTIME_DIR:-/tmp}"; '
-                      f'kilix-nvr timelapse export {shlex.quote(camera)} "$d/{name}" --fps {int(fps)}'
-                      ' >/dev/null && printf "%s\\n" "$d/' + name + '"; '
-                      f'kilix-nvr timelapse list {shlex.quote(camera)} | wc -l')
-            done = subprocess.run(self.ssh + [script], capture_output=True, text=True, timeout=180)
-        else:
-            binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
-            path = str(Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / name)
-            done = subprocess.run([binary, "timelapse", "export", camera, path, "--fps", str(int(fps))],
-                                  capture_output=True, text=True, timeout=180)
-            if done.returncode == 0:
-                count = subprocess.run([binary, "timelapse", "list", camera],
-                                       capture_output=True, text=True, timeout=30)
-                done = subprocess.CompletedProcess(done.args, 0, path + "\n" + str(
-                    len(count.stdout.splitlines())) + "\n", done.stderr)
-        lines = done.stdout.split()
-        if done.returncode or len(lines) < 2 or not lines[-1].isdigit():
-            raise ValueError((done.stderr.strip().rpartition("timelapse: ")[2]
-                              or "no timelapse pictures yet"))
-        return lines[0], int(lines[-1])
+        over SSH when remote) and return (private local preview, picture count)."""
+        preview = PreviewFile()
+        try:
+            if self.host:
+                # Stream the movie out of a private directory. The remote
+                # shell owns cleanup even when the client disconnects.
+                script = ('set -e; umask 077; PATH="$HOME/.local/bin:$PATH"; '
+                          'd=$(mktemp -d) || exit 1; '
+                          "trap 'rm -f \"$d/preview.mp4\"; rmdir \"$d\"' EXIT; "
+                          f'kilix-nvr timelapse export {shlex.quote(camera)} '
+                          f'"$d/preview.mp4" --fps {int(fps)} >/dev/null; '
+                          'cat -- "$d/preview.mp4"')
+                with preview.path.open("wb") as out:
+                    subprocess.run(self.ssh + [script], stdout=out, stderr=subprocess.PIPE,
+                                   timeout=180, check=True)
+                listing = self.ssh + ['PATH="$HOME/.local/bin:$PATH" ' +
+                                      shlex.join(["kilix-nvr", "timelapse", "list", camera])]
+            else:
+                binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
+                subprocess.run([binary, "timelapse", "export", camera, preview.path,
+                                "--fps", str(int(fps))], capture_output=True, timeout=180, check=True)
+                listing = [binary, "timelapse", "list", camera]
+            count = subprocess.run(listing, capture_output=True, timeout=30, check=True)
+            return preview, len(count.stdout.splitlines())
+        except BaseException:
+            preview.directory.cleanup()
+            raise
 
     def archive(self, action, camera="", stamp=""):
-        args = [action] + ([camera] if camera else [])
+        args = [action] + ([camera] if camera or stamp else [])
         if stamp:
             args.append(str(stamp))
         binary = action in ("snapshot", "thumbnail", "frame", "finding_thumbnail")
         if self.host or binary:
             cmd = (
-                self.ssh + [shlex.join(["python3", "-", *args])]
+                self.ssh + [shlex.join(["python3", "-I", "-", *args])]
                 if self.host
-                else ["python3", "-", *args]
+                else ["python3", "-I", "-", *args]
             )
             data = subprocess.run(
                 cmd,
@@ -328,6 +443,14 @@ class Sources:
     def snapshot(self, cam, frigate, boxes=False):
         from PIL import Image
 
+        if not frigate and not self.host:
+            with self.local_frames_lock:
+                if self.local_frames is None:
+                    self.local_frames = LocalFrames()
+            frame = self.local_frames.latest(cam)
+            if frame is not None:
+                frame.info["received_at"] = time.time()
+                return frame
         data = (
             request(
                 f"{self.api}/api/{urllib.parse.quote(cam, safe='')}/latest.jpg",
@@ -337,13 +460,44 @@ class Sources:
             if frigate
             else self.archive("snapshot", cam)
         )
+        received_at = time.time()
         with Image.open(io.BytesIO(data)) as im:
-            return im.convert("RGB")
+            frame = im.convert("RGB")
+        frame.info["received_at"] = received_at
+        return frame
+
+
+class RemoteClip:
+    """One cancellable transfer shared by decoders seeking in the same file."""
+    def __init__(self, sources, path):
+        self.path = path
+        self.directory = tempfile.TemporaryDirectory(prefix="kilix-replay-")
+        self.local = Path(self.directory.name) / "clip.mkv"
+        with self.local.open("wb") as out:
+            self.proc = subprocess.Popen(sources.ssh + [shlex.join(["cat", "--", path])],
+                                         stdout=out, stderr=subprocess.DEVNULL)
+        self.deadline = time.monotonic() + 25
+
+    def ready(self):
+        try:
+            rc = self.proc.wait(timeout=max(0, self.deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.cancel()
+            raise
+        if rc:
+            raise OSError("Recording transfer failed")
+        return str(self.local)
+
+    def cancel(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
 
 
 class Player:
     def __init__(self, sources):
         self.sources = sources
+        self.download = None
         self.generation = 0
         self.frame = None
         self.status = ""
@@ -359,8 +513,11 @@ class Player:
         self.loop = False
         self.loop_from = 0.0
 
-    def stop(self):
+    def stop(self, keep_download=None):
         with self.lock:
+            if self.download is not None and self.download.path != keep_download:
+                self.download.cancel()
+                self.download = None
             self.generation += 1
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
@@ -403,7 +560,7 @@ class Player:
         self.start(row, seek)
 
     def start(self, row, seek):
-        self.stop()
+        self.stop(row[3] if row[4] == "Kilix" and self.sources.host else None)
         generation = self.generation
         self.row, self.ended = row, False
         self.position = seek
@@ -417,101 +574,102 @@ class Player:
         from PIL import Image
 
         _, _, _, path, origin = row
-        with tempfile.TemporaryDirectory(prefix="kilix-replay-") as temp:
-            try:
-                if origin in ("Kilix", "Timelapse") and self.sources.host:
-                    dest = Path(temp) / "clip.mkv"
-                    with dest.open("wb") as f:
-                        subprocess.run(
-                            self.sources.ssh + [shlex.join(["cat", "--", path])],
-                            stdout=f,
-                            stderr=subprocess.DEVNULL,
-                            timeout=25,
-                            check=True,
-                        )
-                    path = str(dest)
-                if origin == "Kilix":
-                    duration = subprocess.run(
-                        [
-                            "ffprobe",
-                            "-v",
-                            "error",
-                            "-show_entries",
-                            "format=duration",
-                            "-of",
-                            "csv=p=0",
-                            path,
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=8,
-                    )
-                    if generation == self.generation and duration.returncode == 0:
-                        try:
-                            seconds = float(duration.stdout)
-                            if math.isfinite(seconds) and seconds > 0:
-                                self.duration = seconds
-                        except ValueError:
-                            pass
+        try:
+            if origin == "Kilix" and self.sources.host:
                 with self.lock:
                     if generation != self.generation:
                         return
-                    proc = self.proc = subprocess.Popen(
-                        [
-                            "ffmpeg",
-                            "-nostdin",
-                            "-loglevel",
-                            "error",
-                            "-threads",
-                            "2",
-                            "-ss",
-                            str(seek),
-                            "-i",
-                            path,
-                            "-an",
-                            "-vf",
-                            "fps=8,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
-                            "-threads",
-                            "1",
-                            "-pix_fmt",
-                            "rgb24",
-                            "-f",
-                            "rawvideo",
-                            "pipe:1",
-                        ],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                    )
-                try:
-                    next_position = seek
-                    deadline = time.monotonic()
-                    while generation == self.generation:
-                        data = proc.stdout.read(640 * 360 * 3)
-                        if len(data) != 640 * 360 * 3:
-                            break
-                        frame = Image.frombytes("RGB", (640, 360), data)
-                        with self.lock:
-                            while generation == self.generation and self.frame is not None:
-                                if self.paused:
-                                    self.lock.wait()
-                                    deadline = time.monotonic()
-                                    continue
-                                remaining = deadline + 1 / (8 * self.speed) - time.monotonic()
-                                if remaining <= 0:
-                                    break
-                                self.lock.wait(remaining)
-                            if generation != self.generation:
+                    if self.download is None or self.download.proc.poll() not in (None, 0):
+                        self.download = RemoteClip(self.sources, path)
+                    download = self.download
+                path = download.ready()
+                with self.lock:
+                    if generation != self.generation:
+                        return
+            if origin == "Kilix":
+                duration = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "csv=p=0",
+                        path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=8,
+                )
+                if generation == self.generation and duration.returncode == 0:
+                    try:
+                        seconds = float(duration.stdout)
+                        if math.isfinite(seconds) and seconds > 0:
+                            self.duration = seconds
+                    except ValueError:
+                        pass
+            with self.lock:
+                if generation != self.generation:
+                    return
+                proc = self.proc = subprocess.Popen(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-loglevel",
+                        "error",
+                        "-threads",
+                        "2",
+                        "-ss",
+                        str(seek),
+                        *tls_input(path),
+                        "-i",
+                        path,
+                        "-an",
+                        "-vf",
+                        "fps=8,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                        "-threads",
+                        "1",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            try:
+                next_position = seek
+                deadline = time.monotonic()
+                while generation == self.generation:
+                    data = proc.stdout.read(640 * 360 * 3)
+                    if len(data) != 640 * 360 * 3:
+                        break
+                    frame = Image.frombytes("RGB", (640, 360), data)
+                    with self.lock:
+                        while generation == self.generation and self.frame is not None:
+                            if self.paused:
+                                self.lock.wait()
+                                deadline = time.monotonic()
+                                continue
+                            remaining = deadline + 1 / (8 * self.speed) - time.monotonic()
+                            if remaining <= 0:
                                 break
-                            self.frame, self.status = frame, ""
-                            self.position = next_position
-                            next_position += 1 / 8
-                            deadline = time.monotonic()
-                finally:
-                    proc.stdout.close()
-                    if proc.poll() is None and generation != self.generation:
-                        proc.terminate()
-                    rc = proc.wait()
+                            self.lock.wait(remaining)
+                        if generation != self.generation:
+                            break
+                        self.frame, self.status = frame, ""
+                        self.position = next_position
+                        next_position += 1 / 8
+                        deadline = time.monotonic()
+            finally:
+                proc.stdout.close()
+                if proc.poll() is None and generation != self.generation:
+                    proc.terminate()
+                rc = proc.wait()
+            with self.lock:
                 if (generation == self.generation and self.loop and rc == 0
                         and self.frame is not None and self.row == row):
                     self.start(row, self.loop_from)
@@ -523,9 +681,9 @@ class Player:
                         if rc == 0 and self.frame
                         else "Footage unavailable"
                     )
-            except (OSError, subprocess.SubprocessError):
-                if generation == self.generation:
-                    self.status = "Footage unavailable"
+        except (OSError, subprocess.SubprocessError):
+            if generation == self.generation:
+                self.status = "Footage unavailable"
 
 
 def grouped_clips(events, expanded, now, show_recents=True):
@@ -629,6 +787,7 @@ class Wall:
         self.player = Player(sources)
         self.camera = None
         self.anchor = 0
+        self.local_events = set()
         self.events_offset = 0
         self.motion_camera = None
         self.motion_anchor = None
@@ -651,6 +810,8 @@ class Wall:
         self.feedback = ""
         self.feedback_until = 0
         self.manager_requested = False
+        self.key_row = 0
+        self.keyboard_focus = False
         self.focus_panel = "clips"
         self.thumbnails = OrderedDict()
         self.thumb_jobs = {}
@@ -661,9 +822,9 @@ class Wall:
         self.custom_page = 1
         self.custom_rows = []
         self.custom_groups = {}
+        self.finding_inputs = None
         self.finding_info = {}
         self.finding_boxes = {}
-        self.detector_labels = {}
         # A box being drawn by hand: camera, detector, label, the frozen
         # picture and its moment; where it is shown, and the drag so far.
         self.drawing = None
@@ -688,10 +849,21 @@ class Wall:
         self.timelapse_job = None
 
     def update(self, key, seconds, fn, *args):
+        if isinstance(key, tuple) and key[0] == "row boxes":
+            old = getattr(self, "playback_box_key", None)
+            if old != key:
+                job = self.jobs.pop(old, None)
+                if job:
+                    job.cancel()
+                for cache in (self.results, self.next, self.errors):
+                    cache.pop(old, None)
+                self.playback_box_key = key
         future = self.jobs.get(key)
         if future and future.done():
             try:
                 self.results[key] = future.result()
+                if isinstance(key, tuple) and key[0] == "frame" and self.results[key] is not None:
+                    self.results[key].info.setdefault("received_at", time.time())
                 self.errors.pop(key, None)
             except (
                 OSError,
@@ -726,8 +898,13 @@ class Wall:
         if src.api:
             parts.append(self.update("Frigate events", 12, src.objects) or NOTHING)
             parts.append(self.update("Archived objects", 900, src.objects, True) or NOTHING)
+        visible = {name for _, name in self.camera_tiles}
+        if self.camera:
+            visible = {self.camera} if self.live else set()
+        if self.saver_on or self.maximized not in (None, "camera"):
+            visible.clear()
         for name in self.names:
-            if not self.saver_on and (not self.camera or (self.live and name == self.camera)):
+            if name in visible:
                 frigate = name in self.frigate and (self.frigate[name] > 0 or name not in self.local)
                 self.update(
                     ("frame", name), 0.5 if self.live else 1, src.snapshot, name, frigate,
@@ -774,17 +951,25 @@ class Wall:
                 row = self.selected
                 self.update(("row boxes", self.camera, row[0]), 30, src.archive, "boxes",
                             self.camera, f"{row[0] - 1:.0f}|{row[1] + 1:.0f}")
-        found = self.update("Kilix findings", 12, src.archive, "findings") or []
-        rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
-        # (id, verdict, the label a person gave) for each finding; verdicts
-        # given since the last read stay until the recorder reports them.
-        info = {tuple(row[:4]): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
-        self.finding_boxes = {tuple(row[:4]): row[7:11] for row in rows if len(row) >= 11}
-        for key, pending in self.pending_verdicts.items():
-            if key in info and info[key][1:] != pending[1:]:
-                info[key] = pending
-        self.finding_info = info
-        self.findings = sorted(info, key=lambda r: (-r[1], r[3], r[0], r[2]))
+        found = self.update("Kilix findings", 12, src.archive, "findings") or NOTHING
+        if (self.finding_inputs is None or self.finding_inputs[0] is not found
+                or self.finding_inputs[1] != self.names):
+            self.finding_inputs = (found, self.names)
+            rows = [row for row in found if len(row) >= 4 and row[0] in self.names]
+            # (id, verdict, the label a person gave) for each finding; verdicts
+            # given since the last read stay until the recorder reports them.
+            def key_for(row):
+                return tuple(row[:5] if len(row) > 4 and row[4] else row[:4])
+            info = {key_for(row): tuple((list(row[4:7]) + [0, "", ""])[:3]) for row in rows}
+            self.finding_boxes = {key_for(row): row[7:11] for row in rows if len(row) >= 11}
+            for fid, pending in self.pending_verdicts.copy().items():
+                key = next((key for key in info if info[key][0] == fid), None)
+                if key is None or info[key] == pending:
+                    self.pending_verdicts.pop(fid, None)
+                else:
+                    info[key] = pending
+            self.finding_info = info
+            self.findings = sorted(info, key=lambda r: (-r[1], r[3], r[0], r[2]))
         self.detection_rows = detection_rows(self.subjects)
         inputs = []
         ready = True
@@ -830,8 +1015,14 @@ class Wall:
             if (ready and self.history and self.selected is None and not self.live
                     and self.timelapse_job is None):
                 # Prefer a clip or segment covering the clicked instant.
+                candidates = self.history
+                if self.playing_event is not None or self.player.loop:
+                    candidates = [r for r in candidates if r[0] <= self.anchor < r[1]]
+                    if not candidates:
+                        self.player.status = "Footage unavailable"
+                        return
                 row = min(
-                    self.history,
+                    candidates,
                     key=lambda r: (
                         max(r[0] - self.anchor, self.anchor - r[1], 0),
                         r[2] != "Motion clip",
@@ -914,14 +1105,14 @@ class Wall:
             self.anchor = item[1]
             self.player.stop()
             self.selected = None  # tick resolves detections without a direct clip
-            if self.subject_playback:
-                self.select_object_clip(item)
+            self.select_object_clip(item)
         else:
             self.anchor = item[0]
             self.select(item)
             self.align_recording(item)
 
     def select(self, row):
+        self.cancel_timelapse()
         self.live = False
         self.selected = row
         seek = max(0, self.anchor - row[0]) if row[0] <= self.anchor < row[1] else 0
@@ -929,12 +1120,15 @@ class Wall:
             # A looping detection shows its whole clip, or for a long
             # recording segment the stretch from a little before the moment.
             seek = 0 if row[1] - row[0] <= LOOP_WHOLE_CLIP else max(0, seek - LOOP_LEAD_IN)
+        if self.saver_on:
+            self.wake()
         self.player.play(row, seek)
 
     def open_clip(self, event, visible_row):
         self.motion_anchor = (event, visible_row)
         self.open(event[0], event[1], keep_motion_list=True)
         self.playing_event = event
+        self.select_object_clip(event)
 
     def open_subject(self, event):
         self.open(event[0], event[1], keep_motion_list=True)
@@ -946,6 +1140,8 @@ class Wall:
     def select_object_clip(self, event):
         if event not in self.local_events:
             clips = self.sources.object_clips
+            if not isinstance(clips, dict):
+                return
             row = clips[False].get(event) or clips[True].get(event)
             if row:
                 self.select(row)
@@ -955,12 +1151,14 @@ class Wall:
         self.live = True
 
     def go_live(self):
+        self.cancel_timelapse()
         self.player.stop()
         self.selected = None
         self.playing_event = None
         self.live = True
 
     def open(self, cam, stamp, keep_motion_list=False):
+        self.cancel_timelapse()
         self.live = False
         self.player.stop()
         self.player.loop = False
@@ -981,7 +1179,7 @@ class Wall:
         self.expanded_detectors.symmetric_difference_update({name})
 
     def open_finding(self, finding):
-        cam, stamp, _label, _detector = finding
+        cam, stamp, _label, _detector = finding[:4]
         self.open(cam, stamp, keep_motion_list=True)
         self.player.loop = True
 
@@ -1000,15 +1198,17 @@ class Wall:
             verdict = "disagree"
         else:
             verdict = "clear"
-        self.pending_verdicts[finding] = (info[0], "" if verdict == "clear" else verdict, label)
-        self.finding_info[finding] = self.pending_verdicts[finding]
+        self.finding_inputs = None
+        self.pending_verdicts[info[0]] = (info[0], "" if verdict == "clear" else verdict, label)
+        self.finding_info[finding] = self.pending_verdicts[info[0]]
 
         def send():
             try:
                 self.sources.verdict(info[0], verdict, label)
                 self.message(f"Saved for {finding[3]}: {action} — kept for training")
             except (OSError, subprocess.SubprocessError) as exc:
-                self.pending_verdicts.pop(finding, None)
+                self.finding_inputs = None
+                self.pending_verdicts.pop(info[0], None)
                 self.finding_info[finding] = info
                 self.message("Could not save the verdict: " + str(exc))
             self.next["Kilix findings"] = 0
@@ -1031,6 +1231,12 @@ class Wall:
     def toggle_group(self, camera):
         self.motion_anchor = None
         self.expanded_cameras.symmetric_difference_update({camera})
+
+    def panel_targets(self):
+        actions = {"clips": (self.open_clip,), "custom": (self.open_finding,),
+                   "subjects": (self.open_subject,),
+                   "recordings": (self.toggle_recordings, self.open_recording)}
+        return [target for target in self.targets if target[1] in actions[self.focus_panel]]
 
     def scroll(self, step):
         if self.focus_panel == "clips":
@@ -1096,19 +1302,21 @@ class Wall:
         return sorted((custom.get("attached") or {}).get(camera, []))
 
     def labels_of(self, detector):
-        if detector not in self.detector_labels:
-            try:
-                self.detector_labels[detector] = self.sources.detector_labels(detector)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                self.message(f"Could not ask {detector} for its classes: {exc}")
-                return []
-        return self.detector_labels[detector]
+        return self.update(("detector labels", detector), 60,
+                           self.sources.detector_labels, detector) or []
+
+    @staticmethod
+    def frame_age(frame):
+        if frame is None or "received_at" not in frame.info:
+            return ""
+        return f" · last picture {max(0, int(time.time() - frame.info['received_at']))}s ago"
 
     def picture_of(self, camera, selection):
         """The picture a right-click was on, frozen, and its moment."""
         if selection[0] == "snapshot" and selection[1] is not None:
-            return selection[1].copy(), time.time()
-        if selection[0] == "row" and self.player.frame is not None and self.camera == camera:
+            return selection[1].copy(), selection[1].info.get("received_at", time.time())
+        if (selection[0] == "row" and selection[1] == self.selected
+                and self.player.frame is not None and self.camera == camera):
             return self.player.frame.copy(), selection[1][0] + self.player.position
         return None, None
 
@@ -1162,7 +1370,7 @@ class Wall:
         second = math.floor(at)
         return [r[2:8] for r in rows or [] if r[0] == camera and second - 1 <= r[1] <= second]
 
-    def canvas(self, w, h):
+    def canvas(self, w, h, clear=True):
         """The frame to draw on, cleared, kept from frame to frame. Its
         pixels are `self.pixels`, which the terminal is given directly."""
         from PIL import Image
@@ -1176,7 +1384,8 @@ class Wall:
                 image, buffer = Image.new("RGBA", (w, h)), None
             self.canvas_image = image
             self.pixels = None if buffer is None else (C.c_ubyte * len(buffer)).from_buffer(buffer)
-        self.canvas_image.paste(BACKGROUND, (0, 0, w, h))
+        if clear:
+            self.canvas_image.paste(BACKGROUND, (0, 0, w, h))
         return self.canvas_image
 
     def variant(self, font, size):
@@ -1351,7 +1560,8 @@ class Wall:
         if kind == 3 and value in (ord("q"), 27):
             if self.camera:
                 self.player.stop()
-                self.camera = None
+                self.camera = self.selected = None
+                self.cancel_timelapse()
                 self.live = False
                 if self.motion_camera:
                     self.motion_camera = self.motion_anchor = None
@@ -1375,15 +1585,35 @@ class Wall:
             self.select(self.history[idx])
             self.align_recording(self.selected)
             return True
+        if kind in (1, 2):
+            self.keyboard_focus = False
+            self.key_row = 0
         if kind in (1, 2) and x >= self.split:
             self.focus_panel = ("clips" if y < self.panel_boundary else
                                 "custom" if y < self.custom_boundary else
                                 "subjects" if y < self.record_boundary else "recordings")
         if kind == 3 and value == 9:
+            self.keyboard_focus = True
+            self.key_row = 0
             panels = ("clips", "custom", "subjects", "recordings")
             self.focus_panel = panels[(panels.index(self.focus_panel) + 1) % len(panels)]
-        if kind == 2 or (kind == 3 and value in (ord("j"), ord("k"))):
-            self.scroll(value * 3 if kind == 2 else (1 if value == ord("j") else -1))
+        if kind == 3 and value in (ord("j"), ord("k"), 13):
+            self.keyboard_focus = True
+            rows = self.panel_targets()
+            if rows:
+                self.key_row = min(self.key_row, len(rows) - 1)
+                if value == 13:
+                    _, action, args = rows[self.key_row]
+                    action(*args)
+                else:
+                    step = 1 if value == ord("j") else -1
+                    if 0 <= self.key_row + step < len(rows):
+                        self.key_row += step
+                    else:
+                        self.scroll(step)
+            return True
+        if kind == 2:
+            self.scroll(value * 3)
         if kind == 1:
             if self.camera and self.selected and self.scrubber:
                 left, top, right, bottom = self.scrubber
@@ -1494,7 +1724,9 @@ class Wall:
                 del self.media_targets[saved[3]:]
 
         begin("camera")
-        if self.camera:
+        if self.maximized not in (None, "camera"):
+            self.camera_labels = []
+        elif self.camera:
             text(pad, pad, "‹  Camera wall", accent)
             self.targets.append(((0, 0, split, line), self.input, (3, 0, 0, 27)))
             text(pad, line + pad, self.camera)
@@ -1512,7 +1744,7 @@ class Wall:
                         overlay(placed, self.boxes_at(self.camera), self.camera)
                 failed = ("frame", self.camera) in self.errors
                 text(pad, h - line * 4,
-                     "Live picture unavailable · retrying" if failed
+                     "Live picture unavailable · retrying" + self.frame_age(frame) if failed
                      else "● Live   ·   pick a motion clip on the right to play it",
                      muted if failed else accent)
             else:
@@ -1568,7 +1800,7 @@ class Wall:
                       for speed in (0.25, 0.5, 1, 2, 4)),
                 ]
                 if row[4] != "Timelapse":
-                    controls.append(("Save as…", self.save_as, (self.camera, ("row", row))))
+                    controls.append(("Save as…", self.request_save_as, (self.camera, ("row", row))))
                 seeks = [(f"{'‹' if s < 0 else '›'} {abs(s)}s", self.player.skip, (s,))
                          for s in (-3, -2, -1, 1, 2, 3)]
                 buttons = [(i, len(controls), h - 3 * line, c) for i, c in enumerate(controls)]
@@ -1630,7 +1862,7 @@ class Wall:
                 text(
                     x,
                     y,
-                    name + (" · offline" if failed else ""),
+                    name + (" · offline" + self.frame_age(frame) if failed else ""),
                     muted if failed else ink,
                 )
                 if frame and box[3] - y > line + pad:
@@ -1768,7 +2000,7 @@ class Wall:
         if not self.custom_rows:
             text(split + pad, custom_top + line + pad, "No custom detections", muted)
         for i, finding in enumerate(self.custom_rows[self.custom_offset:self.custom_offset + self.custom_page]):
-            cam, stamp, label, detector = finding
+            cam, stamp, label, detector = finding[:4]
             y = custom_top + line + pad + (i // card_cols) * custom_step
             left = split + (i % card_cols) * (w - split) // card_cols
             right = split + ((i % card_cols) + 1) * (w - split) // card_cols
@@ -1851,11 +2083,13 @@ class Wall:
             self.targets.append((box, self.open_subject, (item,)))
             self.media_targets.append((box, cam, ("event", item)))
         end()
+        failed_sources = [key for key in ("Kilix cameras", "Frigate cameras") if key in self.errors]
+        discovery_status = (", ".join(failed_sources) + " unavailable · retrying") if failed_sources else ""
         begin("recordings")
         text(
             split + pad,
             record_top + pad,
-            f"Camera recordings   {len(self.names)} cameras",
+            discovery_status or f"Camera recordings   {len(self.names)} cameras",
             accent,
         )
         end()
@@ -1896,7 +2130,7 @@ class Wall:
             )
         end()
         begin("recordings")
-        if not self.names:
+        if not self.names and not discovery_status:
             text(split + pad, record_top + line + pad, "No cameras available", muted)
         column_width = (w - split) // self.record_cols
         for i, (cam, row) in enumerate(
@@ -1932,6 +2166,11 @@ class Wall:
                     else (center - unit, edge, center + unit, edge))
             d.line(grip, fill=color, width=max(3, self.grip_radius))
         end()
+        if self.keyboard_focus and not self.context:
+            rows = self.panel_targets()
+            if rows:
+                self.key_row = min(self.key_row, len(rows) - 1)
+                d.rectangle(rows[self.key_row][0], outline=accent, width=2)
         # Each shown pane's maximize (or restore) button, top right; ahead
         # of every other target, so it wins over a header's own.
         buttons = []
@@ -1979,7 +2218,9 @@ class Wall:
                 options = [f"{name} › {label}" for name in self.attached_detectors(camera)
                            for label in self.labels_of(name)]
                 if not options:
-                    options = ["(no classes to offer)"]
+                    pending = any(("detector labels", name) in self.jobs
+                                  for name in self.attached_detectors(camera))
+                    options = ["(loading classes…)" if pending else "(no classes to offer)"]
             elif selection[0] == "finding":
                 options += verdict_options(selection[1], self.finding_info.get(selection[1]),
                                            self.findings)
@@ -1994,7 +2235,8 @@ class Wall:
                             "List zones", "Add zone", "Paint zones", "Remove zone",
                             "Apply changes", "Remove"]
             if selection[0] != "add":
-                if selection[0] in ("snapshot", "row") and self.attached_detectors(camera):
+                if (selection[0] == "snapshot" or (selection[0] == "row" and selection[1] == self.selected
+                        and self.camera == camera)) and self.attached_detectors(camera):
                     options.insert(0, "Add detection ›")
                 options.append("Hide detection boxes" if self.show_boxes else "Show detection boxes")
                 if selection[0] in ("snapshot", "row"):
@@ -2011,7 +2253,7 @@ class Wall:
             for i, action in enumerate(options, 1):
                 yy = top + i * step
                 text(left+pad, yy+2, action)
-                if action not in ("Cancel", "(no classes to offer)"):
+                if action not in ("Cancel", "(loading classes…)", "(no classes to offer)"):
                     self.context_targets.append(((left, yy, left+width, yy+step), action))
         if self.drawing is not None:
             drawing = self.drawing
@@ -2030,6 +2272,11 @@ class Wall:
             self.drawing["placed"] = placed
         return im
 
+
+    def cancel_timelapse(self):
+        if self.timelapse_job is not None:
+            self.timelapse_job[1].cancel()
+            self.timelapse_job = None
 
     def open_timelapse(self, camera):
         """Play a camera's timelapse in the camera pane, looping; it is
@@ -2061,21 +2308,25 @@ class Wall:
         """Video playing (a recording, a clip, or one camera live) or the
         person mid-task keeps the screensaver away."""
         playing = bool(self.camera and (self.live or (
-            self.player.row and not self.player.paused and not self.player.ended)))
+            self.player.row and self.player.status != "Footage unavailable"
+            and not self.player.paused and not self.player.ended)))
         return (playing or self.timelapse_job is not None or self.drawing is not None
                 or self.context is not None or self.dragging_camera is not None
                 or self.drag_divider is not None)
 
     def saver_marks_now(self):
-        marks = (tuple(self.subjects[:1]), tuple(self.findings[:1]))
+        marks = (frozenset(self.subjects), frozenset(self.findings))
         if self.saver_settings["wake_on_motion"]:
-            marks += (tuple(self.events[:1]),)
+            marks += (frozenset(self.events),)
         return marks
 
     def check_saver(self):
         now = time.monotonic()
         if self.saver_on:
-            if self.saver_marks_now() != self.saver_marks:
+            marks = self.saver_marks_now()
+            added = any(current - previous for current, previous in zip(marks, self.saver_marks))
+            self.saver_marks = marks
+            if self.saver_blocked() or added:
                 self.wake()
             return
         if not self.saver_settings["enabled"] or self.saver_blocked():
@@ -2097,22 +2348,26 @@ class Wall:
         if self.saver is None or (self.saver.w, self.saver.h) != (w, h):
             self.saver = screensaver.FloatingPictures((w, h), font)
         pictures = []
-        for kind, item in screensaver.choose(self.findings, self.subjects,
+        eligible = (f for f in self.findings if (self.finding_info.get(f) or (0, "", ""))[1] != "disagree")
+        for kind, item in screensaver.choose(eligible, self.subjects,
                                              self.saver_settings["thumbnails"]):
             image = self.cached_thumbnail(item, finding=kind == "finding")
             when = dt.datetime.fromtimestamp(item[1]).strftime("%b %d %H:%M")
             pictures.append((item, image, f"{item[2]} · {item[0]} · {when}"))
         self.saver.set_pictures(pictures)
         now = time.monotonic()
-        frame = self.saver.step(min(0.5, max(0.0, now - self.saver_clock)))
+        frame = self.saver.step(min(0.5, max(0.0, now - self.saver_clock)), self.canvas(w, h, clear=False))
         self.saver_clock = now
         self.targets, self.media_targets, self.camera_tiles = [], [], []
         self.context_targets = []
-        return frame.convert("RGBA")
+        return frame
 
     def message(self, message):
         self.feedback = message
         self.feedback_until = time.monotonic() + 8
+
+    def request_save_as(self, camera, selection):
+        self.command = ("Save as…", camera, selection)
 
     def save_as(self, camera, selection):
         if self.export_job is not None:
@@ -2120,7 +2375,7 @@ class Wall:
             return
         item = media_item(self.sources, camera, selection, self.local_events)
         kind, value = selection
-        stamp = time.time() if kind == "snapshot" else value[1] if kind == "event" else value[0]
+        stamp = value.info.get("received_at", time.time()) if kind == "snapshot" else value[1] if kind == "event" else value[0]
         filename = suggested_name(camera, stamp, item[2])
         with tempfile.TemporaryDirectory() as tmp:
             result = Path(tmp) / "destination"
@@ -2144,7 +2399,7 @@ def verdict_text(info, label):
 def verdict_options(finding, info, findings):
     """Right-click entries for a custom detection: right, wrong, or another
     of the detector's classes; and undo."""
-    cam, stamp, label, detector = finding
+    cam, stamp, label, detector = finding[:4]
     others = sorted({f[2] for f in findings if f[3] == detector and f[2] != label})
     options = [f"✓ Right: {label}", f"✗ Wrong: not {label}"]
     options += [f"✗ It is {other}" for other in others]
@@ -2250,6 +2505,13 @@ def box_guide(t, wall, pixels):
         time.sleep(max(0, 1 / 120 - (time.monotonic() - started)))
 
 
+def manager_command(host, binary, args):
+    if host:
+        return ["ssh", "-t", "-oBatchMode=yes", "--", host,
+                'PATH="$HOME/.local/bin:$PATH" ' + shlex.join(["kilix-nvr", *args])]
+    return [binary, *args]
+
+
 def run(sources, config_path=CONFIG):
     from PIL import ImageFont
 
@@ -2264,12 +2526,14 @@ def run(sources, config_path=CONFIG):
     try:
         running = True
         while running:
+            if editor is not None and editor.poll() is not None:
+                editor = None
             if wall.manager_requested or wall.command:
                 wall.manager_requested = False
                 binary = os.environ.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
                 command, wall.command = wall.command, None
                 if not command and not sources.host and os.environ.get("DISPLAY"):
-                    if editor is None or editor.poll() is not None:
+                    if editor is None:
                         editor = subprocess.Popen([binary, "camera", "gui"])
                         editor_started = time.monotonic()
                     elif time.monotonic() - editor_started > 2:
@@ -2288,18 +2552,7 @@ def run(sources, config_path=CONFIG):
                             wall.save_as(command[1], command[2])
                             continue
                         args = ["camera", "tui"] + ([command[1], "--action", command[0]] if command else [])
-                        cmd = (
-                            [
-                                "ssh",
-                                "-t",
-                                "-oBatchMode=yes",
-                                "--",
-                                sources.host,
-                                shlex.join(["kilix", "nvr", *args]),
-                            ]
-                            if sources.host
-                            else [binary, *args]
-                        )
+                        cmd = manager_command(sources.host, binary, args)
                         if subprocess.run(cmd).returncode:
                             wall.message("Camera action could not be completed.")
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -2341,8 +2594,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--inside", action="store_true", help="use the current graphics terminal"
     )
-    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--config", type=Path)
     args = parser.parse_args()
+    if args.config is not None and not args.config.is_file():
+        parser.error(f"wall profile does not exist: {args.config}")
+    explicit = args.config is not None
+    args.config = args.config or CONFIG
     if not args.inside:
         os.execlp(
             "kilix",
@@ -2354,7 +2611,6 @@ if __name__ == "__main__":
             sys.executable,
             str(Path(__file__).resolve()),
             "--inside",
-            "--config",
-            str(args.config.resolve()),
+            *(["--config", str(args.config.resolve())] if explicit else []),
         )
     run(Sources(json.loads(args.config.read_text()) if args.config.exists() else {}), args.config)

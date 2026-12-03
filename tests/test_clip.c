@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -38,9 +40,54 @@
 static const int64_t NOW = 1760000000;
 static const char *CONFIG = "build/test-clip-cameras.db";
 
-/* A segment on disk, with the mtime the sweep reads as its age. */
-static bool segment(const char *camera, const char *name, int64_t at)
+/*
+ * The tests below speak of segments by label ("old", "recent"); on disk
+ * each is an old-style recording named for the minute that ends at `at`,
+ * since only names the recorder writes are segments at all.
+ */
+static struct {
+    char camera[32];
+    char label[32];
+    char name[64];
+} labels[32];
+
+static const char *named(const char *camera, const char *label, int64_t at,
+                         bool create)
 {
+    size_t free_slot = sizeof(labels) / sizeof(labels[0]);
+
+    if (label[0] >= '0' && label[0] <= '9') {
+        return label;
+    }
+    for (size_t i = 0u; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        if (labels[i].camera[0] == '\0') {
+            if (free_slot == sizeof(labels) / sizeof(labels[0])) free_slot = i;
+            continue;
+        }
+        if (strcmp(labels[i].camera, camera) == 0 && strcmp(labels[i].label, label) == 0) {
+            if (!create) return labels[i].name;
+            free_slot = i;
+            break;
+        }
+    }
+    if (!create || free_slot == sizeof(labels) / sizeof(labels[0])) {
+        return label;
+    }
+    time_t start = (time_t)(at - 60);
+    struct tm local;
+
+    (void)localtime_r(&start, &local);
+    (void)snprintf(labels[free_slot].camera, sizeof(labels[free_slot].camera), "%s", camera);
+    (void)snprintf(labels[free_slot].label, sizeof(labels[free_slot].label), "%s", label);
+    (void)strftime(labels[free_slot].name, sizeof(labels[free_slot].name),
+                   "%Y-%m-%d_%H.%M.%S.mkv", &local);
+    return labels[free_slot].name;
+}
+
+/* A segment on disk, with the mtime the sweep reads as its end. */
+static bool segment(const char *camera, const char *label, int64_t at)
+{
+    const char *name = named(camera, label, at, true);
     char segments[KNVR_PATH_MAX];
     char directory[KNVR_PATH_MAX];
     char path[KNVR_PATH_MAX];
@@ -70,8 +117,9 @@ static bool segment(const char *camera, const char *name, int64_t at)
     return utime(path, &when) == 0;
 }
 
-static bool exists(const char *camera, const char *name)
+static bool exists(const char *camera, const char *label)
 {
+    const char *name = named(camera, label, 0, false);
     char segments[KNVR_PATH_MAX];
     char path[KNVR_PATH_MAX];
     struct stat info;
@@ -276,6 +324,217 @@ static bool test_activity_retention(void)
     return true;
 }
 
+static bool test_segment_names(void)
+{
+    char path[KNVR_PATH_MAX];
+    const char *dir = "build/test-clip-home/segments/cam1/2020-01-01_00.00.30.mkv";
+    knvr_event event = {.camera = "cam1", .ended = 1577836802};
+    CHECK(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    CHECK(segment("cam1", "2020-01-01_00.00.00.mkv", NOW));
+    /* The coverage lookup verifies packet times in its chosen candidate. */
+    CHECK(system("ffmpeg -nostdin -loglevel error -y -f lavfi "
+                 "-i color=size=16x16:rate=1:duration=30 -c:v ffv1 "
+                 "build/test-clip-home/segments/cam1/2020-01-01_00.00.00.mkv") == 0);
+    CHECK(segment("cam1", "2020-01-01_00.00.15.notes", NOW));
+    (void)rmdir(dir);
+    CHECK(mkdir(dir, 0700) == 0);
+    CHECK(knvr_clip_segment_covering("cam1", event.ended + 20, path, sizeof(path)));
+    CHECK(strcmp(strrchr(path, '/'), "/2020-01-01_00.00.00.mkv") == 0);
+    CHECK(!knvr_clip_ready(&event, event.ended + 20, 90));
+    CHECK(rmdir(dir) == 0);
+    return true;
+}
+
+/* An index file, as the recorder writes one. */
+static bool index_file(const char *camera, const char *session, const char *records)
+{
+    char segments[KNVR_PATH_MAX];
+    char path[KNVR_PATH_MAX];
+    FILE *file;
+
+    if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
+        snprintf(path, sizeof(path), "%s/%s/.%s.kseg", segments, camera, session) < 0) {
+        return false;
+    }
+    file = fopen(path, "w");
+    if (file == NULL) {
+        return false;
+    }
+    (void)fprintf(file, "kilix-segments 1 %s\n%s", session, records);
+    return fclose(file) == 0;
+}
+
+/*
+ * Numbered segments: three that rotated inside one second, and a restart
+ * at the same clock reading.  None of the names says when; the index does.
+ * Footage from before sessions is found beside them by its name.
+ */
+static bool test_segment_identities(void)
+{
+    const int64_t t = 1577836800;   /* 2020-01-01 00:00:00 UTC */
+    const char *a = "20200101T000100Z-0000000a";
+    const char *b = "20200101T000100Z-0000000b";
+    char records[512], path[KNVR_PATH_MAX], directory[KNVR_PATH_MAX];
+    char name[96];
+    int64_t start = 0;
+    size_t count = 0u;
+    krtsp_segment *all;
+
+    CHECK(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    CHECK(segment("idcam", "2020-01-01_00.00.00.mkv", t + 30));
+    CHECK(system("ffmpeg -nostdin -loglevel error -y -f lavfi "
+                 "-i color=size=16x16:rate=1:duration=30 -c:v ffv1 "
+                 "build/test-clip-home/segments/idcam/2020-01-01_00.00.00.mkv") == 0);
+    struct utimbuf written = {(time_t)t + 30, (time_t)t + 30};
+    CHECK(utime("build/test-clip-home/segments/idcam/2020-01-01_00.00.00.mkv",
+                &written) == 0);
+    for (int n = 0; n < 3; n++) {
+        (void)snprintf(name, sizeof(name), "%s-%06d.mkv", a, n);
+        CHECK(segment("idcam", name, t + 61));
+    }
+    (void)snprintf(name, sizeof(name), "%s-000000.mkv", b);
+    CHECK(segment("idcam", name, t + 130));
+    CHECK(system("ffmpeg -nostdin -loglevel error -y -f lavfi "
+                 "-i color=size=16x16:rate=1:duration=30 -c:v ffv1 "
+                 "build/test-clip-home/segments/idcam/20200101T000100Z-0000000a-000002.mkv") == 0);
+    (void)snprintf(records, sizeof(records),
+                   "done 0 %lld %lld\ndone 1 %lld %lld\ndone 2 %lld %lld\n",
+                   (long long)(t + 60) * 1000000000LL,
+                   (long long)(t + 60) * 1000000000LL + 300000000LL,
+                   (long long)(t + 60) * 1000000000LL + 300000000LL,
+                   (long long)(t + 60) * 1000000000LL + 600000000LL,
+                   (long long)(t + 60) * 1000000000LL + 600000000LL,
+                   (long long)(t + 90) * 1000000000LL);
+    CHECK(index_file("idcam", a, records));
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n",
+                   (long long)(t + 100) * 1000000000LL,
+                   (long long)(t + 130) * 1000000000LL);
+    CHECK(index_file("idcam", b, records));
+
+    all = knvr_clip_segments("idcam", directory, sizeof(directory), &count);
+    CHECK(all != NULL && count == 5u);
+    CHECK(strcmp(all[0].name, "2020-01-01_00.00.00.mkv") == 0 && all[0].start == t);
+    for (int n = 0; n < 3; n++) {
+        (void)snprintf(name, sizeof(name), "%s-%06d.mkv", a, n);
+        CHECK(strcmp(all[1 + n].name, name) == 0 && all[1 + n].start == t + 60);
+    }
+    CHECK(strncmp(all[4].name, b, strlen(b)) == 0 && all[4].start == t + 100);
+    for (size_t i = 0u; i < count; i++) {
+        CHECK(all[i].finalized);
+    }
+    free(all);
+
+    CHECK(knvr_clip_segment_at("idcam", t + 75, path, sizeof(path), &start));
+    CHECK(strcmp(strrchr(path, '/') + 1, "20200101T000100Z-0000000a-000002.mkv") == 0);
+    CHECK(start == t + 60);
+    CHECK(knvr_clip_segment_at("idcam", t + 10, path, sizeof(path), &start));
+    CHECK(strcmp(strrchr(path, '/'), "/2020-01-01_00.00.00.mkv") == 0 && start == t);
+    knvr_event event = {.camera = "idcam", .started = t + 70, .ended = t + 75};
+    CHECK(knvr_clip_ready(&event, t + 76, 90));
+    return true;
+}
+
+static bool hold_index(const char *camera, const char *session, int *fd)
+{
+    char segments[KNVR_PATH_MAX];
+    char path[KNVR_PATH_MAX];
+
+    if (!knvr_paths_subdir(segments, sizeof(segments), "segments") ||
+        snprintf(path, sizeof(path), "%s/%s/.%s.kseg", segments, camera, session) < 0) {
+        return false;
+    }
+    *fd = open(path, O_RDWR | O_CLOEXEC);
+    return *fd >= 0 && flock(*fd, LOCK_EX | LOCK_NB) == 0;
+}
+
+/*
+ * Retention takes only what a recorder has finished.  Two recorders write
+ * into one camera's directory with the clock stepped back far past the
+ * horizon, so by every time they carry their footage is ancient; still,
+ * the segment each is writing survives the age rule and is never offered
+ * to the size cap.  Once they stop, everything goes.
+ */
+static bool test_retention_spares_live_segments(void)
+{
+    const int64_t t = NOW - 400 * DAY;
+    const char *first = "20200101T000100Z-00000011";
+    const char *second = "20200101T000100Z-00000012";
+    const char *ended = "20191231T000000Z-0000000d";
+    knvr_config *config = NULL;
+    knvr_camera policy;
+    knvr_prune_result result;
+    knvr_size_files files;
+    knvr_size_file *listed = NULL;
+    size_t listed_count = 0u;
+    char records[256], name[96];
+    int lease[2] = {-1, -1};
+
+    (void)remove(CONFIG);
+    CHECK(knvr_config_open(&config, CONFIG));
+    CHECK(camera(config, "livecam", KNVR_RECORD_CONTINUOUS, 0));
+    for (int n = 0; n < 2; n++) {
+        (void)snprintf(name, sizeof(name), "%s-%06d.mkv", first, n);
+        CHECK(segment("livecam", name, t + 90));
+    }
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\nopen 1 %lld\n",
+                   (long long)t * 1000000000LL, (long long)(t + 60) * 1000000000LL,
+                   (long long)(t + 60) * 1000000000LL);
+    CHECK(index_file("livecam", first, records));
+    (void)snprintf(name, sizeof(name), "%s-000000.mkv", second);
+    CHECK(segment("livecam", name, t + 90));
+    (void)snprintf(records, sizeof(records), "open 0 %lld\n",
+                   (long long)(t + 30) * 1000000000LL);
+    CHECK(index_file("livecam", second, records));
+    (void)snprintf(name, sizeof(name), "%s-000000.mkv", ended);
+    CHECK(segment("livecam", name, t - 40));
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n",
+                   (long long)(t - 100) * 1000000000LL, (long long)(t - 40) * 1000000000LL);
+    CHECK(index_file("livecam", ended, records));
+    CHECK(hold_index("livecam", first, &lease[0]));
+    CHECK(hold_index("livecam", second, &lease[1]));
+
+    /* The cap's candidates: the finished two, oldest first; neither live one. */
+    CHECK(knvr_clip_segment_files(config, NOW, &files));
+    CHECK(files.list(files.context, &listed, &listed_count));
+    CHECK(listed_count == 2u);
+    CHECK(strstr(listed[0].path, ended) != NULL && listed[0].at == t - 100);
+    CHECK(strstr(listed[1].path, first) != NULL && strstr(listed[1].path, "-000000.mkv"));
+    free(listed);
+    knvr_clip_segment_files_free(&files);
+
+    /* The age rule, a day of history: the same two and nothing else. */
+    CHECK(knvr_config_get(config, "livecam", &policy));
+    policy.retain_days = 1;
+    CHECK(knvr_config_put(config, &policy));
+    (void)memset(&result, 0, sizeof(result));
+    CHECK(knvr_clip_prune_segments(config, NOW, false, &result));
+    CHECK(result.media_removed == 2u);
+    (void)snprintf(name, sizeof(name), "%s-000001.mkv", first);
+    CHECK(exists("livecam", name));
+    (void)snprintf(name, sizeof(name), "%s-000000.mkv", second);
+    CHECK(exists("livecam", name));
+    (void)snprintf(name, sizeof(name), "%s-000000.mkv", first);
+    CHECK(!exists("livecam", name));
+    (void)snprintf(name, sizeof(name), ".%s.kseg", ended);
+    CHECK(!exists("livecam", name));
+
+    /* The recorders stop: now their last segments are finished too. */
+    close(lease[0]);
+    close(lease[1]);
+    (void)memset(&result, 0, sizeof(result));
+    CHECK(knvr_clip_prune_segments(config, NOW, false, &result));
+    CHECK(result.media_removed == 2u);
+    size_t left = 0u;
+    char directory[KNVR_PATH_MAX];
+    krtsp_segment *all = knvr_clip_segments("livecam", directory, sizeof(directory), &left);
+    CHECK(all != NULL && left == 0u);
+    free(all);
+    knvr_config_close(config);
+    return true;
+}
+
 static bool test_rejections(void)
 {
     CHECK(!knvr_clip_prune_segments(NULL, NOW, false, NULL));
@@ -320,8 +579,11 @@ int main(void)
         {"clips with video_days keeps the full video",
          test_clips_with_video_days_keeps_the_full_video},
         {"what is left alone", test_what_is_left_alone},
+        {"segment identities", test_segment_identities},
+        {"retention spares live segments", test_retention_spares_live_segments},
         {"a dry run removes nothing", test_a_dry_run_removes_nothing},
         {"activity and padding", test_activity_retention},
+        {"segment candidates", test_segment_names},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

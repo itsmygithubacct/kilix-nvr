@@ -130,15 +130,22 @@ typedef struct knvr_config knvr_config;
  * directory.
  */
 bool knvr_config_open(knvr_config **config, const char *path);
+/* On failure, copy the diagnostic to caller-owned storage. */
+bool knvr_config_open_report(knvr_config **config, const char *path,
+                            char *error, size_t capacity);
 void knvr_config_close(knvr_config *config);
 
 /* The last failure, as a short phrase for an error message, or NULL. */
 const char *knvr_config_error(const knvr_config *config);
 
+/* Serialize a read-modify-write edit. Finish with false to roll it back. */
+bool knvr_config_begin_edit(knvr_config *config);
+bool knvr_config_finish_edit(knvr_config *config, bool ok);
+
 /* -------------------------------- cameras ------------------------------- */
 
 /*
- * Add a camera with every capability off.  Fails if the name is already
+ * Add a camera with continuous recording, motion on and 14 days of retention.  Fails if the name is already
  * known - changing one is what `set` is for, and silently overwriting a
  * camera's policy because its name was typed twice is how a recording
  * stops without anybody noticing.
@@ -158,9 +165,21 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera);
  * and reports the number available through `count`, so a caller can tell a
  * full buffer from an exact fit.
  */
+/* Caller frees the complete active and retired recording-policy inventory. */
+bool knvr_config_retention_cameras(const knvr_config *config, knvr_camera **out,
+                                   size_t *count);
+
 bool knvr_config_list(
     const knvr_config *config, knvr_camera *out, size_t capacity,
     size_t *count);
+
+/*
+ * The operator's global size cap, in MiB, which every `prune` applies
+ * unless told otherwise for one run; 0 is none.  Kept here so the hourly
+ * job, which runs `prune` with no arguments, enforces it too.
+ */
+bool knvr_config_size_cap(const knvr_config *config, uint64_t *megabytes);
+bool knvr_config_set_size_cap(knvr_config *config, uint64_t megabytes);
 
 /* ------------------------------- settings ------------------------------- */
 
@@ -204,6 +223,7 @@ typedef enum knvr_detector_mode {
     KNVR_DETECTOR_SWEEP       /* retained segments, after the fact */
 } knvr_detector_mode;
 
+#define KNVR_DETECTOR_LABELS_MAX 4096
 #define KNVR_DETECTOR_NAME_MAX 32
 #define KNVR_DETECTOR_MAX 64   /* attachments across all cameras */
 
@@ -213,7 +233,7 @@ typedef struct knvr_detector {
     knvr_detector_mode mode;
     double min_score;
     int interval;            /* seconds; live and sweep */
-    char labels[192];        /* comma list naming class 0, 1, ...; empty
+    char labels[KNVR_DETECTOR_LABELS_MAX];        /* comma list naming class 0, 1, ...; empty
                               * asks the detector (`--labels`) */
     int repeat;              /* seconds before the same label is stored
                               * again; 0 stores every one */
@@ -222,7 +242,7 @@ typedef struct knvr_detector {
 #define KNVR_DEFAULT_DETECTOR_REPEAT 30
 
 /* The defaults an attachment gets before any key=value is applied. */
-void knvr_detector_init(knvr_detector *detector, const char *camera,
+bool knvr_detector_init(knvr_detector *detector, const char *camera,
                         const char *name);
 bool knvr_detector_name_is_safe(const char *name);
 const char *knvr_detector_mode_name(knvr_detector_mode mode);

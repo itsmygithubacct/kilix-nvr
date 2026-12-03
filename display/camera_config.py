@@ -117,10 +117,19 @@ def sections(text):
     return chunks
 
 
+# How the camera's certificate is checked (kilix-rtsp README, "Secure
+# streams").  Not edited here, and never dropped by a URL edit.
+TLS_KEYS = ("tls", "tls_ca", "tls_pin")
+
+
 def substitute(text, name, urls):
     chunks = []
+    tls = []
     for kind, title, lines in sections(text):
         if kind == "camera" and title == name:
+            tls = [line if line.endswith("\n") else line + "\n"
+                   for line in lines[1:]
+                   if line.partition("=")[1] and line.partition("=")[0].strip() in TLS_KEYS]
             continue
         if urls is None and kind == "group":
             kept, members, changed = [], 0, False
@@ -143,6 +152,7 @@ def substitute(text, name, urls):
         chunks.extend(
             f"{key} = {url}\n" for key, url in zip(("main", "sub"), urls) if url
         )
+        chunks.extend(tls)
     return "".join(chunks)
 
 
@@ -269,6 +279,8 @@ class Manager:
             }
             write_private(self.pending, json.dumps(intent))
             self.finish(intent)
+        if action == "add" and not policy:
+            return "Continuous recording and motion enabled, kept 14 days. " + CONFIG_MESSAGE
         return CONFIG_MESSAGE
 
     def configure(self, name, settings):
@@ -299,6 +311,10 @@ class Manager:
         return self.native("check", name, "--seconds", "10")
 
     def apply(self):
+        with self.locked():
+            return self._reload()
+
+    def _reload(self):
         # try-restart leaves a deliberately stopped service stopped.
         cmd = ["systemctl", "--user"]
         state = subprocess.run(

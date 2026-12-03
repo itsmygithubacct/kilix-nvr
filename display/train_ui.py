@@ -29,7 +29,7 @@ import training  # noqa: E402
 from training import Problem  # noqa: E402
 
 COLOURS = ("#f5c542", "#4fc3f7", "#ef5350", "#66bb6a", "#ab47bc", "#ff8a65", "#26a69a", "#d4e157")
-MODES = ("off", "motion", "live", "sweep")
+MODES = ("keep current", "off", "motion", "live", "sweep")
 KINDS = ("motion", "detection", "finding", "recording")
 
 
@@ -152,7 +152,7 @@ class App:
                     self.root.after(0, lambda: done(result))
             except Exception as exc:  # shown, not swallowed
                 self.task_progress = (0.0, f"{label}: {exc}")
-                self.root.after(0, lambda: self.error(exc))
+                self.root.after(0, lambda error=exc: self.error(error))
             self.root.after(0, self.refresh)
 
         thread = threading.Thread(target=body, daemon=True)
@@ -168,15 +168,34 @@ class App:
         self.root.after(700, self.poll)
 
     def open(self, name):
+        if self.task and self.task[0].is_alive():
+            self.project_var.set(self.project.name if self.project else "")
+            if getattr(self, "pending_project", None) is None:
+                self.root.after(100, self.open_pending)
+            self.pending_project = name
+            return
+        self.pending_project = None
         try:
+            project = training.Project(name)
             if self.project:
                 self.project.close()
-            self.project = training.Project(name)
+            self.project = project
         except Problem as exc:
             return self.error(exc)
         self.project_var.set(name)
+        self.detector_var.set(name)
+        self.mode_vars.clear()
+        self.refresh_install()
+        self.selected = self.drag = None
+        self.sight_tree.delete(*self.sight_tree.get_children())
         self.image_id = None
         self.refresh()
+
+    def open_pending(self):
+        name = self.pending_project
+        self.pending_project = None
+        if name:
+            self.open(name)
 
     def new_project(self):
         from tkinter import simpledialog
@@ -332,7 +351,7 @@ class App:
         flt = ttk.Combobox(left, textvariable=self.filter_var, state="readonly", width=12,
                            values=("todo", "review", "labelled", "negative", "all"))
         flt.pack(fill="x")
-        flt.bind("<<ComboboxSelected>>", lambda _: self.refresh_images())
+        flt.bind("<<ComboboxSelected>>", lambda _: self.refresh_label_filter())
         self.image_list = tk.Listbox(left, width=34, exportselection=False)
         self.image_list.pack(fill="y", expand=True)
         self.image_list.bind("<<ListboxSelect>>", lambda _: self.pick_image())
@@ -442,9 +461,15 @@ class App:
         if self.image_id in ids:
             self.image_list.selection_set(ids.index(self.image_id))
             self.image_list.see(ids.index(self.image_id))
-        elif ids and self.image_id is None:
-            self.image_id = ids[0]
-            self.image_list.selection_set(0)
+        else:
+            self.selected = self.drag = None
+            self.image_id = ids[0] if ids else None
+            if ids:
+                self.image_list.selection_set(0)
+
+    def refresh_label_filter(self):
+        self.refresh_images()
+        self.show()
 
     def pick_image(self):
         chosen = self.image_list.curselection()
@@ -488,10 +513,18 @@ class App:
             return
         from PIL import Image, ImageTk
         width, height = max(50, canvas.winfo_width()), max(50, canvas.winfo_height())
-        self.scale = min(width / image["width"], height / image["height"])
-        picture = Image.open(self.project.root / "images" / image["file"])
-        picture = picture.resize((max(1, int(image["width"] * self.scale)),
-                                  max(1, int(image["height"] * self.scale))))
+        try:
+            with Image.open(self.project.root / "images" / image["file"]) as source:
+                if source.size != (image["width"], image["height"]):
+                    raise ValueError("frame dimensions changed")
+                self.scale = min(width / source.width, height / source.height)
+                picture = source.resize((max(1, int(source.width * self.scale)),
+                                         max(1, int(source.height * self.scale))))
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            self.photo = self.selected = self.drag = None
+            self.scale = 0
+            self.frame_info["text"] = "Unreadable project image. Use Remove frame and import it again."
+            return
         self.photo = ImageTk.PhotoImage(picture)
         canvas.create_image(0, 0, anchor="nw", image=self.photo)
         names = self.project.classes()
@@ -529,7 +562,7 @@ class App:
         return min(found)[1:] if found else (None, None)
 
     def press(self, event):
-        if not self.project or self.image_id is None:
+        if not self.project or self.image_id is None or not self.scale:
             return
         x, y = event.x / self.scale, event.y / self.scale
         target, box = self.hit(x, y)
@@ -797,7 +830,8 @@ class App:
         tree = self.jobs_tree
         selected = tree.selection()
         tree.delete(*tree.get_children())
-        for status in self.project.job_history()[:50]:
+        recent = self.project.job_history(limit=50)
+        for status in recent:
             live = self.project.jobs.get(status["id"])
             if status["state"] == "running" and not live:
                 status["state"] = "stopped"   # from a GUI that has since closed
@@ -807,7 +841,7 @@ class App:
         for iid in selected:
             if tree.exists(iid):
                 tree.selection_add(iid)
-        finished = {s["id"] for s in self.project.job_history() if s["state"] == "done"}
+        finished = {s["id"] for s in recent if s["state"] == "done"}
         if finished - getattr(self, "seen_done", set()):
             self.seen_done = finished
             self.refresh_models()
@@ -874,8 +908,10 @@ class App:
     def refresh_install(self):
         for child in self.camera_modes.winfo_children():
             child.destroy()
+        self.mode_vars.clear()
         for i, camera in enumerate(self.cameras):
-            var = self.mode_vars.setdefault(camera, self.tk.StringVar(value="off"))
+            var = self.tk.StringVar(value="keep current")
+            self.mode_vars[camera] = var
             self.ttk.Label(self.camera_modes, text=camera).grid(row=i // 4, column=(i % 4) * 2, sticky="e", padx=4)
             self.ttk.Combobox(self.camera_modes, textvariable=var, values=MODES, state="readonly",
                               width=8).grid(row=i // 4, column=(i % 4) * 2 + 1, sticky="w", padx=4)
@@ -896,7 +932,7 @@ class App:
         version = (self.models_tree.selection() or [project.selected()])[0]
         if not version:
             raise Problem("Pick or select a model.")
-        cameras = {c: v.get() for c, v in self.mode_vars.items()}
+        cameras = {c: v.get() for c, v in self.mode_vars.items() if v.get() != "keep current"}
         detector = self.detector_var.get().strip()
         confidence = float(self.confidence_var.get())
 
@@ -953,7 +989,7 @@ class App:
                         f"wrong: {row[6]}" if verdict and row[6] else "wrong" if verdict else "")
                 if name == detector and (not camera or cam == camera):
                     tree.insert("", "end", iid=f"{i}", text=stamp(at), values=(cam, label, name, said),
-                                tags=(json.dumps([cam, at]),))
+                                tags=(json.dumps([cam, at, row[4] if len(row) > 4 else 0, label]),))
         self.background("reading sightings", fn, done)
 
     def import_verdicts(self):
@@ -978,19 +1014,20 @@ class App:
 
         def fn(progress, cancel):
             added = []
-            for index, (camera, at) in enumerate(picked):
-                rows = self.recorder.archive("candidates", camera, f"{at - 1},{at + 1},finding,1,30")
-                for row in rows:
-                    data = self.recorder.archive("frame", camera, "%.3f|%s" % (row["offset"], row["path"]))
-                    image_id, _ = project.add_frame(data, camera, row["at"], "finding", row["label"])
-                    added.append(image_id)
+            for index, (camera, at, finding, label) in enumerate(picked):
+                if cancel.is_set():
+                    break
+                stamp = f"{finding}|{at}" if finding else at
+                data = self.recorder.archive("finding_frame", camera, stamp)
+                image_id, _ = project.add_frame(data, camera, at, "finding", label)
+                added.append(image_id)
                 progress((index + 1) / len(picked), f"{index + 1}/{len(picked)}")
             if model and added:
                 project.propose(model, added, self.settings)
             return len(added)
 
         def done(count):
-            self.filter_var.set("review")
+            self.filter_var.set("review" if model else "todo")
             self.tabs.select(1)
             self.message(f"{count} sightings ready to review.")
         self.background("pulling sightings", fn, done)
@@ -1030,7 +1067,12 @@ def main(argv=None):
     except tk.TclError as exc:
         print(f"kilix-nvr train needs a display: {exc}", file=sys.stderr)
         return 1
-    App(root, args.project)
+    try:
+        App(root, args.project)
+    except Problem as exc:
+        root.destroy()
+        print(f"kilix-nvr train: {exc}", file=sys.stderr)
+        return 1
     root.mainloop()
     return 0
 

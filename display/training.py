@@ -23,7 +23,9 @@ This module holds no GUI code: train_ui.py drives it, and so do the tests.
 """
 
 import datetime
+import fcntl
 import hashlib
+from functools import lru_cache
 import io
 import json
 import os
@@ -45,13 +47,41 @@ HERE = Path(__file__).resolve().parent
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,30}")
 CLASS = re.compile(r"[^\s,]{1,40}")
 VALIDATION_SHARE = 0.2
+IMAGE_FIELDS = ("id", "file", "width", "height", "camera", "captured", "source", "hint",
+                "negative", "done")
 JOB_KINDS = ("train", "evaluate", "export", "review")
 # What kilix-coral-export adds to a model that the recorder needs.
 CORAL_FILES = ("model_edgetpu.tflite", "coral.json")
 
 
+@lru_cache(maxsize=32)
+def export_digest(path, inode, size, changed):
+    # Keyed by file identity and change time so refreshing the picker does
+    # not rehash every checkpoint.
+    return file_sha256(path)
+
+
+def ready_export(directory):
+    graph = directory / "model.onnx"
+    try:
+        info = graph.stat()
+        manifest = json.loads((directory / "manifest.json").read_text())
+        if not graph.is_file() or not isinstance(manifest, dict):
+            return False
+        expected = manifest.get("onnx_sha256")
+        # Other trainer implementations can omit this optional digest.
+        return expected is None or expected == export_digest(graph, info.st_ino, info.st_size, info.st_ctime_ns)
+    except (OSError, ValueError):
+        return False
+
+
 class Problem(Exception):
     """A refusal to show the user as it is."""
+
+
+def validate_class(name):
+    if not CLASS.fullmatch(name or ""):
+        raise Problem("A class name is 1-40 characters with no spaces or commas.")
 
 
 def home():
@@ -108,9 +138,14 @@ DEFAULT_SETTINGS = {
 def load_settings():
     values = dict(DEFAULT_SETTINGS)
     try:
-        values.update(json.loads(settings_path().read_text()))
-    except (OSError, ValueError):
+        saved = json.loads(settings_path().read_text())
+        if not isinstance(saved, dict):
+            raise ValueError("expected a settings object")
+        values.update(saved)
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError) as exc:
+        raise Problem(f"Cannot read training settings at {settings_path()}.") from exc
     if values.get("recorder_ssh") is None:
         wall = settings_path().with_name("display.json")
         try:
@@ -124,7 +159,17 @@ def save_settings(values):
     path = settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     keep = {k: values.get(k, v) for k, v in DEFAULT_SETTINGS.items()}
-    path.write_text(json.dumps(keep, indent=2) + "\n")
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        stage = Path(stream.name)
+        try:
+            json.dump(keep, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(stage, path)
+        finally:
+            stage.unlink(missing_ok=True)
+
 
 
 def sha256(data):
@@ -140,8 +185,26 @@ def file_sha256(path):
 
 
 def png_size(data):
-    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+    if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
         raise Problem("Frames must be PNG images.")
+    try:
+        from PIL import Image
+    except ImportError:
+        # PNG import also works on headless recorders without Pillow.
+        decoded = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-xerror",
+                                  "-f", "image2pipe", "-c:v", "png", "-i", "pipe:0",
+                                  "-frames:v", "1", "-f", "null", "-"],
+                                 input=data, capture_output=True, timeout=30)
+        if decoded.returncode or decoded.stderr:
+            raise Problem("The PNG frame could not be decoded.")
+    else:
+        try:
+            with Image.open(io.BytesIO(data)) as frame:
+                frame.verify()
+            with Image.open(io.BytesIO(data)) as frame:
+                frame.load()
+        except (OSError, SyntaxError, ValueError, struct.error, Image.DecompressionBombError) as exc:
+            raise Problem("The PNG frame could not be decoded.") from exc
     return struct.unpack(">II", data[16:24])
 
 
@@ -189,6 +252,12 @@ CREATE TABLE IF NOT EXISTS verdict_import (
   box INTEGER NOT NULL DEFAULT 0,
   proposal INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS source_verdict (
+  identity TEXT PRIMARY KEY, decided REAL NOT NULL,
+  image INTEGER NOT NULL REFERENCES image(id) ON DELETE CASCADE,
+  box INTEGER REFERENCES box(id) ON DELETE SET NULL,
+  proposal INTEGER REFERENCES proposal(id) ON DELETE SET NULL
+);
 """
 
 
@@ -205,6 +274,9 @@ class Project:
             raise Problem(f"No training project {name}.")
         if exists and create:
             raise Problem(f"Training project {name} already exists.")
+        classes = list(classes)
+        for label in classes:
+            validate_class(label)
         for sub in ("", "images", "datasets", "models", "jobs"):
             (self.root / sub).mkdir(exist_ok=True)
         os.chmod(self.root, 0o700)
@@ -213,9 +285,15 @@ class Project:
         with self.lock, self.db:
             self.db.executescript(SCHEMA)
             self.db.execute("PRAGMA foreign_keys=ON")
-        for name in classes:
-            self.add_class(name)
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(source_verdict)")}
+            if "decision" not in columns:
+                self.db.execute("ALTER TABLE source_verdict ADD COLUMN decision TEXT")
+            self.db.executemany("INSERT OR IGNORE INTO class(name) VALUES (?)",
+                                ((label,) for label in classes))
         self.jobs = {}
+        self._job_index_time = None
+        self._job_dirs = []
+        self._finished_status = {}
 
     def close(self):
         self.db.close()
@@ -228,15 +306,13 @@ class Project:
             return [n for (n,) in self.db.execute("SELECT name FROM class ORDER BY id")]
 
     def add_class(self, name):
-        if not CLASS.fullmatch(name or ""):
-            raise Problem("A class name is 1-40 characters with no spaces or commas.")
+        validate_class(name)
         with self.lock, self.db:
             self.db.execute("INSERT OR IGNORE INTO class(name) VALUES (?)", (name,))
         return self.classes().index(name)
 
     def rename_class(self, old, new):
-        if not CLASS.fullmatch(new or ""):
-            raise Problem("A class name is 1-40 characters with no spaces or commas.")
+        validate_class(new)
         with self.lock, self.db:
             if self.db.execute("UPDATE class SET name=? WHERE name=?", (new, old)).rowcount != 1:
                 raise Problem(f"No class {old}.")
@@ -311,19 +387,19 @@ class Project:
             where.append("negative=1")
         elif state == "review":
             where.append("EXISTS (SELECT 1 FROM proposal p WHERE p.image=image.id AND p.state='pending')")
-        query = "SELECT id, file, width, height, camera, captured, source, hint, negative, done FROM image"
+        query = "SELECT " + ", ".join(IMAGE_FIELDS) + " FROM image"
         if where:
             query += " WHERE " + " AND ".join(where)
-        keys = ("id", "file", "width", "height", "camera", "captured", "source", "hint",
-                "negative", "done")
         with self.lock:
-            return [dict(zip(keys, r)) for r in self.db.execute(query + " ORDER BY captured, id", args)]
+            return [dict(zip(IMAGE_FIELDS, r)) for r in self.db.execute(query + " ORDER BY captured, id", args)]
 
     def image(self, image_id):
-        rows = [r for r in self.images() if r["id"] == image_id]
-        if not rows:
+        with self.lock:
+            row = self.db.execute("SELECT " + ", ".join(IMAGE_FIELDS) + " FROM image WHERE id=?",
+                                  (image_id,)).fetchone()
+        if row is None:
             raise Problem("That frame is gone.")
-        return rows[0]
+        return dict(zip(IMAGE_FIELDS, row))
 
     def image_path(self, image_id):
         return self.root / "images" / self.image(image_id)["file"]
@@ -352,8 +428,9 @@ class Project:
             x, w = x + w, -w
         if h < 0:
             y, h = y + h, -h
+        right, bottom = min(x + w, image["width"]), min(y + h, image["height"])
         x, y = max(0.0, x), max(0.0, y)
-        w, h = min(w, image["width"] - x), min(h, image["height"] - y)
+        w, h = right - x, bottom - y
         if w < 2 or h < 2:
             raise Problem("A box must be at least 2 pixels each way inside the frame.")
         return x, y, w, h
@@ -481,12 +558,43 @@ class Project:
         return done
 
     def forget_import(self, image_id, box, proposal):
-        """Undo what one imported verdict added to the labels."""
+        """Undo only annotations still owned by this verdict."""
+        with self.lock:
+            removed = self.db.execute("DELETE FROM box WHERE id=? AND image=?",
+                                      (box, image_id)).rowcount
+            removed += self.db.execute("DELETE FROM proposal WHERE id=? AND image=?",
+                                       (proposal, image_id)).rowcount
+            if removed and not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
+                rejected = self.db.execute(
+                    "SELECT 1 FROM proposal WHERE image=? AND state='rejected'", (image_id,)).fetchone()
+                pending = self.db.execute(
+                    "SELECT 1 FROM proposal WHERE image=? AND state='pending'", (image_id,)).fetchone()
+                negative = int(bool(rejected and not pending))
+                self.db.execute("UPDATE image SET done=?, negative=? WHERE id=?",
+                                (negative, negative, image_id))
+
+    @staticmethod
+    def verdict_identity(recorder, row):
+        fields = ("id", "camera", "detector", "at", "mode", "label", "x", "y", "w", "h")
+        return json.dumps([getattr(recorder, "host", ""), *[row[key] for key in fields]])
+
+    def migrate_verdict(self, row, identity):
+        # Historical imports predate source identities. Only claim an annotation
+        # when both its frame provenance and its recorded origin still agree.
         with self.lock, self.db:
-            self.db.execute("DELETE FROM box WHERE id=?", (box,))
-            self.db.execute("DELETE FROM proposal WHERE id=?", (proposal,))
-            if not self.db.execute("SELECT 1 FROM box WHERE image=?", (image_id,)).fetchone():
-                self.db.execute("UPDATE image SET done=0, negative=0 WHERE id=?", (image_id,))
+            old = self.db.execute("""
+                SELECT v.decided, i.id, b.id, p.id FROM verdict_import v
+                JOIN image i ON i.id=v.image
+                LEFT JOIN box b ON b.id=v.box AND b.image=i.id AND b.origin IN ('agreed','corrected')
+                LEFT JOIN proposal p ON p.id=v.proposal AND p.image=i.id AND p.model='wall'
+                WHERE v.finding=? AND i.camera=? AND i.captured=? AND i.source='verdict'
+                AND substr(i.hint,1,?)=?""", (row["id"], row["camera"], row["at"],
+                    len(row["detector"]) + 2, row["detector"] + ": ")).fetchone()
+            if old:
+                self.db.execute("INSERT OR IGNORE INTO source_verdict(identity,decided,image,box,proposal) VALUES (?,?,?,?,?)",
+                                (identity, *old))
+                self.db.execute("DELETE FROM verdict_import WHERE finding=?", (row["id"],))
+            return old
 
     def import_verdicts(self, recorder, detector=None, progress=None, cancel=None):
         """Turn verdicts given on the camera wall into labels.
@@ -500,64 +608,109 @@ class Project:
         outcome = Counter()
         with self.lock:
             done = {f: (d, i, b, p) for f, d, i, b, p in
-                    self.db.execute("SELECT finding, decided, image, box, proposal FROM verdict_import")}
+                    self.db.execute("SELECT identity, decided, image, box, proposal FROM source_verdict")}
         # A verdict cleared on the wall takes back what it added.  Only
         # findings that still exist without a verdict count: one that aged
         # out of retention keeps its label, since the label is the point.
         try:
-            cleared = set(recorder.archive("unjudged", detector or self.name) or []) & set(done)
+            unjudged = recorder.archive("unjudged", detector or self.name) or []
+            cleared = set()
+            for row in unjudged:
+                if not isinstance(row, dict):
+                    continue  # bare legacy IDs cannot safely identify a retraction
+                key = self.verdict_identity(recorder, row)
+                if key not in done:
+                    old = self.migrate_verdict(row, key)
+                    if old:
+                        done[key] = old
+                if key in done:
+                    cleared.add(key)
         except Problem:
             cleared = set()             # an older recorder: nothing to take back
         for finding in cleared:
-            self.forget_import(*done.pop(finding)[1:])
             with self.lock, self.db:
-                self.db.execute("DELETE FROM verdict_import WHERE finding=?", (finding,))
+                self.db.execute("BEGIN IMMEDIATE")
+                current = self.db.execute("SELECT decided,image,box,proposal FROM source_verdict WHERE identity=?",
+                                          (finding,)).fetchone()
+                snapshot = done.pop(finding)
+                if not current or current[0] != snapshot[0]:
+                    continue
+                self.forget_import(*current[1:])
+                self.db.execute("DELETE FROM source_verdict WHERE identity=?", (finding,))
             outcome["cleared"] += 1
         for index, row in enumerate(rows):
             if cancel and cancel.is_set():
                 break
-            previous = done.get(row["id"])
-            if previous and previous[0] == row["decided"]:
+            identity = self.verdict_identity(recorder, row)
+            previous = done.get(identity) or self.migrate_verdict(row, identity)
+            decision = json.dumps([row["verdict"], row["correct"], row["label"]])
+            with self.lock:
+                known = self.db.execute("SELECT decided,decision FROM source_verdict WHERE identity=?",
+                                        (identity,)).fetchone()
+            if known and (known[0] > row["decided"] or known == (row["decided"], decision)):
                 outcome["unchanged"] += 1
                 continue
-            if previous:
-                self.forget_import(*previous[1:])
-            try:
-                data = recorder.archive("finding_frame", row["camera"], row["at"])
-            except Problem:
-                outcome["video expired"] += 1
+            label = row["correct"] or row["label"]
+            if not CLASS.fullmatch(label):
+                outcome["invalid class"] += 1
                 continue
-            said = (f"confirmed {row['label']}" if row["verdict"] == "agree"
-                    else f"{row['correct']}, not {row['label']}" if row["correct"]
-                    else f"not {row['label']}")
-            image_id, _ = self.add_frame(data, row["camera"], row["at"], "verdict",
-                                         f"{row['detector']}: {said}")
-            image = self.image(image_id)
+            if previous and self.image_path(previous[1]).is_file():
+                image_id = previous[1]
+            else:
+                try:
+                    stamp = f"{row['id']}|{row['at']}"
+                    data = recorder.archive("finding_frame", row["camera"], stamp)
+                except Problem:
+                    outcome["video expired"] += 1
+                    continue
+                said = (f"confirmed {label}" if row["verdict"] == "agree" else
+                        f"{label}, not {row['label']}" if row["correct"] else f"not {label}")
+                image_id, _ = self.add_frame(data, row["camera"], row["at"], "verdict",
+                                             f"{row['detector']}: {said}")
             box = None
             if row.get("frame_w") and row.get("frame_h") and row["w"] > 0 and row["h"] > 0:
+                image = self.image(image_id)
                 sx, sy = image["width"] / row["frame_w"], image["height"] / row["frame_h"]
-                box = (row["x"] * sx, row["y"] * sy, row["w"] * sx, row["h"] * sy)
-            box_id = proposal_id = 0
-            if box is None:
-                outcome["needs a box drawn"] += 1     # the frame waits in Label
-            elif row["verdict"] == "agree" or row["correct"]:
-                box_id = self.add_box(image_id, row["correct"] or row["label"], box,
-                                      origin="agreed" if row["verdict"] == "agree" else "corrected")
-                outcome["agreed" if row["verdict"] == "agree" else "corrected"] += 1
-            else:
-                if row["label"] not in self.classes():
-                    self.add_class(row["label"])
-                cls = self.classes().index(row["label"])
-                with self.lock, self.db:
-                    proposal_id = self.db.execute(
-                        """INSERT INTO proposal(image, model, class, score, x, y, w, h, state)
-                        VALUES (?,?,?,?,?,?,?,?, 'pending')""",
-                        (image_id, "wall", cls, row["score"], *box)).lastrowid
-                self.reject(proposal_id)
-                outcome["rejected"] += 1
+                try:
+                    box = self._clip(image_id, (row["x"] * sx, row["y"] * sy, row["w"] * sx, row["h"] * sy))
+                except Problem:
+                    outcome["invalid box"] += 1
+                    continue
             with self.lock, self.db:
-                self.db.execute("INSERT OR REPLACE INTO verdict_import VALUES (?,?,?,?,?)",
-                                (row["id"], row["decided"], image_id, box_id, proposal_id))
+                self.db.execute("BEGIN IMMEDIATE")
+                current = self.db.execute(
+                    "SELECT decided,image,box,proposal,decision FROM source_verdict WHERE identity=?",
+                    (identity,)).fetchone()
+                if current and (current[0] > row["decided"] or
+                                (current[0] == row["decided"] and current[4] == decision)):
+                    outcome["unchanged"] += 1
+                    continue
+                if current:
+                    self.forget_import(*current[1:4])
+                box_id = proposal_id = None
+                result = "needs a box drawn"
+                if box:
+                    self.db.execute("INSERT OR IGNORE INTO class(name) VALUES (?)", (label,))
+                    if row["verdict"] == "agree" or row["correct"]:
+                        result = "agreed" if row["verdict"] == "agree" else "corrected"
+                        box_id = self.db.execute(
+                            "INSERT INTO box(image,class,x,y,w,h,origin) VALUES (?,?,?,?,?,?,?)",
+                            (image_id, self.class_id(label), *box, result)).lastrowid
+                        self.db.execute("UPDATE image SET negative=0,done=1 WHERE id=?", (image_id,))
+                    else:
+                        result = "rejected"
+                        proposal_id = self.db.execute("""
+                            INSERT INTO proposal(image,model,class,score,x,y,w,h,state)
+                            VALUES (?,'wall',?,?,?,?,?,?,'rejected')""",
+                            (image_id, self.classes().index(label), row["score"], *box)).lastrowid
+                        self.db.execute("""UPDATE image SET negative=1,done=1 WHERE id=? AND
+                            NOT EXISTS (SELECT 1 FROM box WHERE image=?) AND NOT EXISTS
+                            (SELECT 1 FROM proposal WHERE image=? AND state='pending')""",
+                            (image_id, image_id, image_id))
+                self.db.execute("""INSERT OR REPLACE INTO source_verdict
+                    (identity,decided,image,box,proposal,decision) VALUES (?,?,?,?,?,?)""",
+                    (identity, row["decided"], image_id, box_id, proposal_id, decision))
+            outcome[result] += 1
             if progress:
                 progress((index + 1) / max(1, len(rows)), f"{index + 1}/{len(rows)} verdicts")
         return dict(outcome)
@@ -603,8 +756,9 @@ class Project:
         fresh = sorted((d for d in by_day if d not in fixed), key=lambda d: sha256(d.encode()))
         val = sum(len(by_day[d]) for d, p in parts.items() if p == "val")
         total = sum(len(v) for v in by_day.values())
-        for day in fresh:
-            if val < VALIDATION_SHARE * total and len(by_day) > 1:
+        for index, day in enumerate(fresh):
+            can_hold_out = index + 1 < len(fresh) or "train" in parts.values()
+            if val < VALIDATION_SHARE * total and can_hold_out:
                 parts[day] = "val"
                 val += len(by_day[day])
             else:
@@ -640,9 +794,35 @@ class Project:
             rows.append(image)
         if not any(r["labels"] for r in rows):
             raise Problem("Label some frames first.")
-        parts = self.splits(rows)
-        version = next_version(self.root / "datasets", "d")
-        out = self.root / "datasets" / version
+        directory = self.root / "datasets"
+        # Serialize the allocation and the publication of all version artifacts.
+        lock = os.open(directory, os.O_DIRECTORY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            parts = self.splits(rows)
+            version = next_version(directory, "d")
+            with tempfile.TemporaryDirectory(prefix=".freeze-", dir=directory) as staging:
+                out = Path(staging) / version
+                audit = self._export_dataset(out, names, rows, parts, note, repeat_cap)
+                published = []
+                try:
+                    for suffix in (".zip", ".zip.sha256"):
+                        target = directory / (version + suffix)
+                        os.replace(out.with_suffix(suffix), target)
+                        published.append(target)
+                    os.replace(out, directory / version)
+                except OSError:
+                    for target in published:
+                        target.unlink(missing_ok=True)
+                    raise
+                with self.lock, self.db:
+                    self.db.executemany("INSERT OR IGNORE INTO split(day, part) VALUES (?,?)", parts.items())
+            return version, audit
+        finally:
+            os.close(lock)
+
+    def _export_dataset(self, out, names, rows, parts, note, repeat_cap):
+        version = out.name
         out.mkdir()
         (out / "images").mkdir()
         (out / "annotations").mkdir()
@@ -726,29 +906,42 @@ class Project:
         archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
         audit["sha256"] = digest
         (out / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
-        with self.lock, self.db:
-            for day, part in parts.items():
-                self.db.execute("INSERT OR IGNORE INTO split(day, part) VALUES (?,?)", (day, part))
         make_private(out)
-        return version, audit
+        return audit
 
     def datasets(self):
         rows = []
         for path in sorted((self.root / "datasets").glob("d*/audit.json")):
-            rows.append(json.loads(path.read_text()))
+            if path.parent.with_suffix(".zip.sha256").is_file() and path.parent.with_suffix(".zip").is_file():
+                rows.append(json.loads(path.read_text()))
         return rows
 
     def verify_dataset(self, version):
         """True when the frozen zip still has the hash it was frozen with
         and every image still matches the manifest."""
         out = self.root / "datasets" / version
-        recorded = out.with_suffix(".zip.sha256").read_text().split()[0]
-        if file_sha256(out.with_suffix(".zip")) != recorded:
-            return False
-        for line in (out / "manifest.jsonl").read_text().splitlines():
-            row = json.loads(line)
-            if file_sha256(out / row["file"]) != row["sha256"]:
+        try:
+            archive = out.with_suffix(".zip")
+            recorded = out.with_suffix(".zip.sha256").read_text().split()[0]
+            if file_sha256(archive) != recorded:
                 return False
+            with zipfile.ZipFile(archive) as frozen:
+                for entry in frozen.infolist():
+                    path = out / entry.filename
+                    with frozen.open(entry) as original:
+                        if entry.filename == "audit.json":
+                            audit = json.loads(path.read_text())
+                            if audit.pop("sha256", None) != recorded or audit != json.load(original):
+                                return False
+                        else:
+                            with path.open("rb") as current:
+                                while block := original.read(1 << 20):
+                                    if current.read(len(block)) != block:
+                                        return False
+                                if current.read(1):
+                                    return False
+        except (OSError, ValueError, IndexError, zipfile.BadZipFile):
+            return False
         return True
 
     # -------------------------------------------------------------- models
@@ -782,7 +975,7 @@ class Project:
                     info[name.split(".")[0]] = json.loads((path / name).read_text())
                 except (OSError, ValueError):
                     pass
-            info["onnx"] = (path / "model.onnx").is_file()
+            info["onnx"] = ready_export(path)
             rows.append(info)
         return rows
 
@@ -791,7 +984,7 @@ class Project:
         if not note.strip():
             raise Problem("Say why this model was selected; it is the record later versions are judged against.")
         path = self.model_dir(version)
-        if not (path / "model.onnx").is_file():
+        if not ready_export(path):
             raise Problem("Export the model before selecting it.")
         selection = {"selected": datetime.datetime.now().isoformat(timespec="seconds"),
                      "reason": note.strip(), "onnx_sha256": file_sha256(path / "model.onnx")}
@@ -861,13 +1054,27 @@ class Project:
         job.start()
         return job
 
-    def job_history(self):
+    def job_history(self, limit=None):
+        folder = self.root / "jobs"
+        stamp = folder.stat().st_mtime_ns
+        if self._job_index_time != stamp:
+            self._job_dirs = sorted((d for d in folder.iterdir() if d.is_dir()), reverse=True)
+            self._job_index_time = stamp
+            self._finished_status = {d: self._finished_status[d] for d in self._job_dirs
+                                     if d in self._finished_status}
         rows = []
-        for path in sorted((self.root / "jobs").glob("*/status.json"), reverse=True):
-            try:
-                rows.append(json.loads(path.read_text()))
-            except ValueError:
-                continue
+        for directory in self._job_dirs:
+            if limit is not None and len(rows) >= limit:
+                break
+            status = self._finished_status.get(directory)
+            if status is None:
+                try:
+                    status = json.loads((directory / "status.json").read_text())
+                except (FileNotFoundError, ValueError):
+                    continue
+                if status["state"] in ("done", "failed", "cancelled"):
+                    self._finished_status[directory] = status
+            rows.append(status.copy())
         return rows
 
     # ------------------------------------------------------------- install
@@ -880,7 +1087,7 @@ class Project:
         if not NAME.fullmatch(detector):
             raise Problem("Detector names are lower-case letters, digits, - and _.")
         source = self.model_dir(version)
-        if not (source / "model.onnx").is_file():
+        if not ready_export(source):
             raise Problem("Export the model before installing it.")
         staging = Path(tempfile.mkdtemp(prefix="kilix-detector-"))
         try:
@@ -889,6 +1096,8 @@ class Project:
             for name in ("model.onnx", "labels.txt", "manifest.json", "selection.json") + CORAL_FILES:
                 if (source / name).is_file():
                     shutil.copyfile(source / name, package / name)
+            if not ready_export(package):
+                raise Problem("The exported graph and manifest changed during packaging.")
             if not (package / "labels.txt").is_file():
                 (package / "labels.txt").write_text("\n".join(self.classes()) + "\n")
             shutil.copyfile(runtime_script(), package / "kilix-yolox-detect")
@@ -898,18 +1107,30 @@ class Project:
                 "installed": datetime.datetime.now().isoformat(timespec="seconds")}, indent=2))
             host = settings.get("recorder_ssh") or ""
             python = settings.get("recorder_python") or settings.get("runtime_python") or "python3"
-            script = (
-                "set -e; umask 077; D=\"$HOME/.local/share/kilix-nvr/detectors\"; mkdir -p \"$D\"; "
-                f"rm -rf \"$D/{detector}.new\"; tar -C \"$D\" -xf - --transform 's,^{detector},{detector}.new,'; "
-                f"rm -rf \"$D/{detector}.old\"; [ ! -d \"$D/{detector}\" ] || mv \"$D/{detector}\" \"$D/{detector}.old\"; "
-                f"mv \"$D/{detector}.new\" \"$D/{detector}\"; rm -rf \"$D/{detector}.old\"; "
-                "mkdir -p \"$HOME/.local/bin\"; "
-                f"printf '#!/bin/sh\\nexec %s -I \"%s\" --model \"%s\" \"$@\"\\n' "
-                f"{shlex.quote(shlex.quote(python))} \"$D/{detector}/kilix-yolox-detect\" \"$D/{detector}\" "
-                f"> \"$HOME/.local/bin/kilix-detect-{detector}\"; "
-                f"chmod 700 \"$HOME/.local/bin/kilix-detect-{detector}\"; "
-                f"\"$HOME/.local/bin/kilix-detect-{detector}\" --labels"
-            )
+            interpreter = shlex.join(shlex.split(python))
+            script = f"""
+set -eu
+umask 077
+D="$HOME/.local/share/kilix-nvr/detectors"
+B="$HOME/.local/bin"
+mkdir -p "$D" "$B"
+exec 9<"$D"
+flock -x 9
+stage=$(mktemp -d "$D/.install.XXXXXX")
+launcher=$(mktemp "$B/.launcher.XXXXXX")
+target="$D/{detector}"
+trap 'rm -rf "$stage"; rm -f "$launcher"' EXIT
+tar -C "$stage" -xf -
+{interpreter} -I "$stage/{detector}/kilix-yolox-detect" --model "$stage/{detector}" --labels
+printf '%s\\n' '#!/bin/sh' {shlex.quote('exec ' + interpreter + ' -I "$HOME/.local/share/kilix-nvr/detectors/' + detector + '/kilix-yolox-detect" --model "$HOME/.local/share/kilix-nvr/detectors/' + detector + '" "$@"')} > "$launcher"
+chmod 700 "$launcher"
+[ ! -d "$target" ] || mv "$target" "$stage/previous"
+if ! mv "$stage/{detector}" "$target" || ! mv -f "$launcher" "$B/kilix-detect-{detector}"; then
+    rm -rf "$target"
+    [ ! -d "$stage/previous" ] || mv "$stage/previous" "$target"
+    exit 1
+fi
+"""
             tar = subprocess.run(["tar", "-C", str(staging), "-cf", "-", detector],
                                  capture_output=True, check=True).stdout
             cmd = (["ssh", "-oBatchMode=yes", "--", host, script] if host else ["sh", "-c", script])
@@ -953,8 +1174,8 @@ class Recorder:
 
     def archive(self, action, camera="", stamp=""):
         args = [action] + ([camera] if camera else []) + ([str(stamp)] if stamp else [])
-        cmd = self.ssh + [shlex.join(["python3", "-", *args])] if self.host else \
-            [sys.executable, "-", *args]
+        cmd = self.ssh + [shlex.join(["python3", "-I", "-", *args])] if self.host else \
+            [sys.executable, "-I", "-", *args]
         done = subprocess.run(cmd, input=self.script, capture_output=True, timeout=60)
         if done.returncode != 0:
             raise Problem(f"Recorder {action} failed: " + done.stderr.decode(errors="replace").strip()[-300:])
@@ -1063,7 +1284,7 @@ class Auto:
         if manual or now - state.get("pulled", 0) >= pull:
             outcome = self.project.import_verdicts(self.recorder, self.detector)
             state["pulled"] = now
-            fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected"))
+            fresh = sum(n for k, n in outcome.items() if k in ("agreed", "corrected", "rejected", "cleared"))
             if fresh:
                 state["pending"] = state.get("pending", 0) + fresh
                 state["last_verdict"] = now
@@ -1084,12 +1305,13 @@ class Auto:
     def round(self, state, now=None):
         project = self.project
         current = project.selected()
-        version, audit = project.freeze(f"auto: {state.get('pending', 0)} new verdicts from the wall")
-        state["pending"] = 0
+        state["pending"] = max(1, state.get("pending", 0))
         state["last_round"] = time.time() if now is None else now
         self.save(state)
-        result = {"dataset": version, "current": current}
+        result = {"current": current}
         try:
+            version, _ = project.freeze(f"auto: {state['pending']} new verdicts from the wall")
+            result["dataset"] = version
             job = self.run_job("train", dataset=version, base=current,
                                epochs=int(self.settings.get("auto_epochs", 30)))
             candidate = job.args["model"]
@@ -1104,12 +1326,14 @@ class Auto:
             ok, why = better_or_equal(new, old)
             result["accepted"], result["reason"] = ok, why
             if ok:
-                project.select(candidate, f"auto round on {version}: {why}")
                 result["installed"] = project.install(candidate, self.detector, {}, self.settings,
                                                       self.recorder)
+                project.select(candidate, f"auto round on {version}: {why}")
                 if self.settings.get("restart_recorder", True):
                     self.recorder.restart(self.settings.get("after_restart") or "")
                     result["recorder"] = "restarted"
+            state["pending"] = 0
+            self.save(state)
         except Problem as exc:
             result["accepted"], result["error"] = False, str(exc)
         self.record(result)
@@ -1128,7 +1352,8 @@ class Auto:
 
 
 def next_version(directory, prefix):
-    numbers = [int(p.name[1:4]) for p in directory.glob(prefix + "[0-9][0-9][0-9]*")]
+    numbers = [int(p.name[len(prefix):]) for p in directory.glob(prefix + "*")
+               if p.is_dir() and p.name[len(prefix):].isascii() and p.name[len(prefix):].isdigit()]
     return f"{prefix}{max(numbers + [0]) + 1:03d}"
 
 
@@ -1193,6 +1418,7 @@ class Job:
                        **{k: v for k, v in args.items() if k in ("dataset", "model", "base", "epochs")}}
         self.cancel_event = threading.Event()
         self.process = None
+        self.process_lock = threading.Lock()
         self.thread = threading.Thread(target=self.run, daemon=True, name="train-" + job_id)
 
     def start(self):
@@ -1203,9 +1429,14 @@ class Job:
         return self.thread.is_alive()
 
     def cancel(self):
-        self.cancel_event.set()
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        with self.process_lock:
+            self.cancel_event.set()
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
+
+    def check_cancelled(self):
+        if self.cancel_event.is_set():
+            raise Problem("cancelled")
 
     def save(self):
         (self.dir / "status.json").write_text(json.dumps(self.status, indent=2))
@@ -1223,6 +1454,7 @@ class Job:
         self.status["state"] = "running"
         self.save()
         try:
+            self.check_cancelled()
             if self.kind == "review":
                 self.review()
             else:
@@ -1254,18 +1486,32 @@ class Job:
         dataset = self.args.get("dataset")
         if dataset is None:
             dataset = json.loads((model_dir / "train.json").read_text())["dataset"]
+        if not isinstance(dataset, str) or not re.fullmatch(r"d[0-9]{3,}", dataset):
+            raise Problem("Expected a frozen dataset version in this project.")
         dataset_dir = project / "datasets" / dataset
+        if (dataset_dir.is_symlink() or not dataset_dir.is_dir()
+                or dataset_dir.resolve().parent != project.resolve() / "datasets"):
+            raise Problem("Dataset directory lies outside the project or is missing.")
         words = shlex.split(self.settings.get("trainer") or "kilix-train-yolox")
-        if words == ["kilix-train-yolox"] and not shutil.which(words[0]) and trainer_script():
-            words = [sys.executable, str(trainer_script())]
         host = self.settings.get("train_host") or ""
+        if not host and words == ["kilix-train-yolox"] and not shutil.which(words[0]) and trainer_script():
+            words = [sys.executable, str(trainer_script())]
         if host:
             remote = self.settings.get("remote_dir") or "~/.cache/kilix-nvr-train"
-            base = f"{remote}/{self.project.name}"
-            self.sync(["ssh", "-oBatchMode=yes", "--", host,
-                       f"mkdir -p {base}/datasets {base}/models && chmod 700 {remote} {base}"])
-            self.sync(["rsync", "-a", str(dataset_dir), f"{host}:{base}/datasets/"])
-            self.sync(["rsync", "-a", str(model_dir), f"{host}:{base}/models/"])
+            # Expand a leading home shorthand on the trainer. The operator's
+            # remaining directory text and the project name are literal data.
+            if remote == "~" or remote.startswith("~/"):
+                folder = '"$HOME"' + shlex.quote(remote[1:])
+            else:
+                folder = shlex.quote(remote)
+            setup = (f"set -e; umask 077; d={folder}; base=$d/{shlex.quote(self.project.name)}; "
+                     'mkdir -p -- "$base/datasets" "$base/models"; chmod 700 -- "$d" "$base"; '
+                     'CDPATH= cd -- "$base" && pwd -P')
+            base = self.sync(["ssh", "-oBatchMode=yes", "--", host, setup]).rstrip("\n")
+            if not base.startswith("/") or "\n" in base:
+                raise Problem("Trainer returned an invalid work directory.")
+            self.sync(["rsync", "-a", "--protect-args", "--", str(dataset_dir), f"{host}:{base}/datasets/"])
+            self.sync(["rsync", "-a", "--protect-args", "--", str(model_dir), f"{host}:{base}/models/"])
             d_arg, m_arg = f"{base}/datasets/{dataset}", f"{base}/models/{model_dir.name}"
         else:
             d_arg, m_arg = str(dataset_dir), str(model_dir)
@@ -1274,7 +1520,7 @@ class Job:
             if self.args.get("base"):
                 base_model = project / "models" / self.args["base"] / "checkpoint.pth"
                 if host:
-                    self.sync(["rsync", "-a", str(base_model),
+                    self.sync(["rsync", "-a", "--protect-args", "--", str(base_model),
                                f"{host}:{m_arg}/base.pth"])
                     argv += ["--base", f"{m_arg}/base.pth"]
                 else:
@@ -1308,19 +1554,20 @@ class Job:
         if host:
             argv = ["ssh", "-oBatchMode=yes", "--", host, shlex.join(argv)]
         self.log("$ " + shlex.join(argv))
-        self.process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL, text=True, bufsize=1)
-        for line in self.process.stdout:
-            self.log(line.rstrip("\n"))
-            if line.startswith("progress "):
-                parts = line.split(maxsplit=2)
-                try:
-                    self.report(float(parts[1]), parts[2].strip() if len(parts) > 2 else "")
-                except ValueError:
-                    pass
+        self.spawn(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                   stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        with self.process.stdout as output:
+            for line in output:
+                self.log(line.rstrip("\n"))
+                if line.startswith("progress "):
+                    parts = line.split(maxsplit=2)
+                    try:
+                        self.report(float(parts[1]), parts[2].strip() if len(parts) > 2 else "")
+                    except ValueError:
+                        pass
         code = self.process.wait()
         if host:
-            self.sync(["rsync", "-a", f"{host}:{m_arg}/", str(model_dir) + "/"])
+            self.sync(["rsync", "-a", "--protect-args", "--", f"{host}:{m_arg}/", str(model_dir) + "/"])
         if foreign and code == 0:
             # Scored on another version's dataset: keep it beside, not over,
             # the model's own evaluation.
@@ -1352,11 +1599,29 @@ class Job:
             for name in CORAL_FILES + ("model_int8.tflite",):
                 (model_dir / name).unlink(missing_ok=True)
 
+    def spawn(self, argv, **options):
+        with self.process_lock:
+            self.check_cancelled()
+            self.process = subprocess.Popen(argv, **options)
+            return self.process
+
     def sync(self, argv):
+        self.check_cancelled()
         self.log("$ " + shlex.join(argv))
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
-        if done.returncode != 0:
-            raise Problem(f"{argv[0]} failed: {done.stderr.strip()[-300:]}")
+        proc = self.spawn(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.DEVNULL, text=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=3600)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        self.check_cancelled()
+        if proc.returncode:
+            raise Problem(f"{argv[0]} failed: {stderr.strip()[-300:]}")
+        return stdout
+
+        return done.stdout
 
     def review(self):
         """Run the model over frames of recorded video here and keep what it

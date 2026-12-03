@@ -22,12 +22,155 @@ from PIL import Image, ImageFont
 
 
 class DisplayTests(unittest.TestCase):
+    def test_snapshot_received_before_wall_poll(self):
+        import io
+        from concurrent.futures import Future
+        encoded = io.BytesIO()
+        Image.new("RGB", (20,10)).save(encoded, format="JPEG")
+        sources = display.Sources({})
+        with patch.object(sources, "archive", return_value=encoded.getvalue()), patch.object(display.time, "time", return_value=100):
+            image = sources.snapshot("cam1", False)
+        wall = display.Wall(sources)
+        self.addCleanup(wall.pool.shutdown)
+        result = Future()
+        result.set_result(image)
+        key = ("frame","cam1")
+        wall.jobs[key] = result
+        with patch.object(display.time, "time", return_value=160):
+            frame = wall.update(key, 30, lambda: None)
+            self.assertEqual(wall.picture_of("cam1", ("snapshot",frame))[1], 100)
+
+    def test_local_tiles_read_the_recorder_ring(self):
+        """Kilix tiles on the recorder's machine read its published frames
+        through one attachment instead of starting a decoder per picture,
+        fall back to the camera when the feed stops, and recover."""
+        import io
+        producer_binary = BINARY.parent / "ring-producer"
+        encoded = io.BytesIO()
+        Image.new("RGB", (32, 18), (1, 2, 3)).save(encoded, format="JPEG")
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        launch = subprocess.Popen  # the wall's own launches are patched below
+
+        def producer(fill):
+            proc = launch([str(producer_binary), "cam1", str(fill)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(proc.kill)
+            self.assertEqual(proc.stdout.readline().strip(), b"ready")
+            return proc
+
+        with patch.dict(os.environ, {"KILIX_NVR_HOME": home.name}), \
+             patch.object(display.LocalFrames, "FRESH_MS", 400), \
+             patch.object(display.LocalFrames, "WAIT", 0.6):
+            sources = display.Sources({})
+            first = producer(0x40)
+            with patch.object(sources, "archive", return_value=encoded.getvalue()) as archive, \
+                 patch.object(display.subprocess, "run") as run, \
+                 patch.object(display.subprocess, "Popen") as popen:
+                for _ in range(5):
+                    image = sources.snapshot("cam1", False)
+                    self.assertEqual(image.size, (480, 270))
+                    self.assertEqual(image.getpixel((240, 135)), (0x40, 0x40, 0x40))
+                    self.assertIn("received_at", image.info)
+                archive.assert_not_called()
+                run.assert_not_called()
+                popen.assert_not_called()
+
+                # The recorder stops: the camera's own snapshot again.
+                first.stdin.close()
+                first.wait(timeout=5)
+                time.sleep(0.5)  # past FRESH_MS: its last frame is stale
+                image = sources.snapshot("cam1", False)
+                archive.assert_called_once_with("snapshot", "cam1")
+                self.assertEqual(image.size, (32, 18))
+
+                # It comes back under the same name: its frames again.
+                archive.reset_mock()
+                second = producer(0x80)
+                image = sources.snapshot("cam1", False)
+                archive.assert_not_called()
+                self.assertEqual(image.getpixel((0, 0)), (0x80, 0x80, 0x80))
+                second.stdin.close()
+                second.wait(timeout=5)
+
+            # A remote recorder's rings are not this machine's.
+            remote = display.Sources({"recorder_ssh": "nvr.example.invalid"})
+            with patch.object(remote, "archive", return_value=encoded.getvalue()) as archive:
+                remote.snapshot("cam1", False)
+                archive.assert_called_once_with("snapshot", "cam1")
+
+    def test_keyboard_activates_motion_card(self):
+        src = Mock(api="",host=None,screensaver={})
+        wall = display.Wall(src)
+        self.addCleanup(wall.pool.shutdown)
+        wall.open_clip = Mock()
+        events = [("cam1",100,"motion"),("cam1",101,"person")]
+        wall.targets = [((200,10+i*30,300,40+i*30),wall.open_clip,(event,i))
+                        for i,event in enumerate(events)]
+        wall.clips = events
+        wall.clip_page = 2
+        wall.grip_radius = 4
+        wall.split,wall.panel_boundary = 150,150
+        wall.custom_boundary,wall.record_boundary = 170,190
+        wall.input(3,0,0,ord("j"))
+        wall.input(3,0,0,13)
+        wall.open_clip.assert_called_once_with(events[1],1)
+        wall.open_clip.reset_mock()
+        wall.input(1,230,45,0)
+        wall.open_clip.assert_called_once_with(events[1],1)
+
+
+    def test_stale_snapshot_time(self):
+        wall = display.Wall(Mock())
+        self.addCleanup(wall.pool.shutdown)
+        from concurrent.futures import Future
+        key = ("frame","cam1")
+        image = Image.new("RGB",(20,10))
+        for error in (False,True):
+            done = Future()
+            if error:
+                done.set_exception(OSError("offline"))
+            else:
+                done.set_result(image)
+            wall.jobs[key] = done
+            with patch.object(display.time, "time", return_value=200 if error else 100):
+                frame = wall.update(key,30,lambda: None)
+        with patch.object(display.time, "time", return_value=200):
+            self.assertIn("100s",wall.frame_age(frame))
+            self.assertEqual(wall.picture_of("cam1",("snapshot",frame))[1],100)
+            wall.local_events = set()
+            with patch.object(display,"suggested_name",return_value="cam1.jpg") as name, patch.object(display.subprocess,"run"):
+                wall.save_as("cam1",("snapshot",frame))
+            name.assert_called_once_with("cam1",100,".jpg")
+
+
+    def test_remote_manager_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp) / ".local/bin"
+            bindir.mkdir(parents=True)
+            (bindir / "kilix-nvr").symlink_to(BINARY)
+            args = display.manager_command("example.invalid", str(BINARY), ["camera", "tui", "--help"])
+            self.assertEqual(args[:5], ["ssh", "-t", "-oBatchMode=yes", "--", "example.invalid"])
+            result = subprocess.run(["sh", "-c", args[-1]], env={"HOME": tmp, "PATH": "/usr/bin:/bin"},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
+    def test_missing_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = subprocess.run([BINARY, "display", "--inside", "--config", Path(tmp)/"absent.json"],
+                               capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("absent.json", p.stderr)
+
+
     def test_command_opens_new_tab_and_keeps_config_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             tool = Path(tmp) / "kilix"
             tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
             tool.chmod(0o700)
             config = Path(tmp) / "camera wall.json"
+            config.write_text("{}")
             args = subprocess.check_output(
                 [BINARY, "display", "--config", config],
                 env={**os.environ, "PATH": tmp + os.pathsep + os.environ["PATH"]},
@@ -46,9 +189,12 @@ class DisplayTests(unittest.TestCase):
                 "KITTYFB_SKIP_PROBE": "1",
                 "KITTYFB_TRANSPORT": "inline",
             }
+            # The PTY is the terminal: an enclosing tmux would wrap frames.
+            env.pop("TMUX", None)
             fcntl.ioctl(
                 slave, termios.TIOCSWINSZ, struct.pack("HHHH", 120, 384, 3840, 2160)
             )
+            (Path(tmp) / "empty.json").write_text("{}")
             proc = subprocess.Popen(
                 [
                     BINARY,
@@ -84,6 +230,291 @@ class DisplayTests(unittest.TestCase):
                 proc.wait()
                 os.close(master)
                 os.close(slave)
+
+    def test_live_boxes_preserve_empty_camera(self):
+        import sqlite3
+        import archive
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "state").mkdir()
+            db = sqlite3.connect(root / "state/events.db")
+            db.executescript("""CREATE TABLE finding(camera, at, detector, label, score,
+                x, y, w, h, frame_w, frame_h);
+                INSERT INTO finding VALUES('cam1',105,'pets','cat',1,1,1,2,2,10,10);""")
+            db.close()
+            for remote in (False, True):
+                source = display.Sources({"recorder_ssh": "example.invalid"} if remote else {})
+                if remote:
+                    source.ssh = ["sh", "-c"]
+                wall = display.Wall(source)
+                with patch.object(archive, "ROOT", root), patch.dict(os.environ, {
+                        "KILIX_NVR_HOME": tmp, "KILIX_RTSP_HOME": tmp}):
+                    wall.results["Kilix boxes"] = source.archive("boxes", "", "100|110")
+                with patch.object(time, "time", return_value=106):
+                    self.assertEqual(wall.boxes_at("cam1")[0][0], "pets: cat")
+
+    def test_maximize_during_playback(self):
+        wall = display.Wall(Mock())
+        wall.names = ["cam1"]
+        wall.events = []
+        wall.local_events = set()
+        row = (100, 110, "Recording", "sample.mkv", "Kilix")
+        wall.player.play = Mock()
+        wall.open_recording("cam1", row)
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+        for _ in range(2):
+            wall.toggle_maximized("recordings")
+            wall.draw(1000, 800, font)
+            self.assertEqual(wall.selected, row)
+
+    def test_bound_recording_box_queries(self):
+        wall = display.Wall(Mock())
+        try:
+            for i in [*range(50), 0]:
+                key = ("row boxes", "cam1", i)
+                wall.update(key, 60, lambda: [i])
+                wall.jobs[key].result()
+                self.assertEqual(wall.update(key, 60, lambda: []), [i])
+            for cache in (wall.jobs, wall.next, wall.results, wall.errors):
+                self.assertLessEqual(len(cache), 1)
+        finally:
+            wall.pool.shutdown()
+
+    def test_distinct_finding_ids_and_acknowledgment(self):
+        wall = display.Wall(Mock(api=""))
+        key = ("cam1", 100, "cat", "pets")
+        rows = [[*key, i, "", ""] for i in (1, 2)]
+        data = {"Kilix cameras": ["cam1"], "Kilix findings": rows}
+        wall.update = lambda k, *a: data.get(k)
+        wall.tick()
+        self.assertEqual(len(wall.findings), 2)
+        first = next(k for k in wall.findings if wall.finding_info[k][0] == 1)
+        wall.give_verdict("✓ Right: cat", first)
+        wall.pool.shutdown()
+        data["Kilix findings"] = list(rows)
+        rows[0][5] = "agree"
+        wall.tick()
+        data["Kilix findings"] = list(rows)
+        rows[0][5] = "disagree"
+        wall.tick()
+        self.assertEqual(wall.finding_info[first][1], "disagree")
+
+    def test_queue_playback_save_dialog(self):
+        wall = display.Wall(Mock())
+        wall.names = ["cam1"]
+        wall.events = []
+        wall.local_events = set()
+        row = (100, 110, "Recording", "sample.mkv", "Kilix")
+        wall.player.play = Mock()
+        wall.open_recording("cam1", row)
+        wall.draw(1600, 900, ImageFont.truetype("DejaVuSans.ttf", 16))
+        box, action, args = next(t for t in wall.targets if t[2] == ("cam1", ("row", row)))
+        with patch.object(subprocess, "run", side_effect=OSError("chooser unavailable")):
+            action(*args)
+        self.assertEqual(wall.command, ("Save as…", "cam1", ("row", row)))
+        self.assertEqual(wall.selected, row)
+
+    def test_reap_manager_during_wall_loop(self):
+        sources = Mock(host=None)
+        manager = Mock()
+        manager.poll.return_value = 0
+        wall = Mock(manager_requested=True, command=None, saver_on=False, drag_divider=None)
+        wall.camera = None
+        wall.draw.return_value = wall.canvas_image
+        wall.pixels = b"rgba"
+        wall.input.return_value = False
+        term = Mock()
+        term.display_start.return_value = 0
+        term.display_frame.return_value = 1
+        with patch.object(display.C, "CDLL", return_value=term), patch.object(
+                display, "Wall", return_value=wall), patch.dict(os.environ, {"DISPLAY": ":0"}), patch.object(
+                subprocess, "Popen", return_value=manager):
+            term.display_input.side_effect = [0, 3]
+            term.display_frame.side_effect = [1, 0]
+            wall.input.return_value = True
+            display.run(sources)
+        manager.poll.assert_called()
+
+    def test_private_preview_in_spaced_directory(self):
+        import gc
+        source = display.Sources({})
+        with tempfile.TemporaryDirectory(prefix="runtime space ") as tmp:
+            def render(args, **kwargs):
+                if "export" in args:
+                    Path(args[4]).write_bytes(b"movie")
+                return subprocess.CompletedProcess(args, 0, "one\n" if kwargs.get("text") else b"one\n", "")
+            with patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmp}), patch.object(subprocess, "run", render):
+                preview, count = source.timelapse("cam1")
+                path = Path(preview)
+                self.assertEqual(path.read_bytes(), b"movie")
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotEqual(path.parent, Path(tmp))
+                self.assertEqual(count, 1)
+                del preview
+                gc.collect()
+                self.assertFalse(path.exists())
+
+    def test_discard_obsolete_timelapse(self):
+        from concurrent.futures import Future
+        wall = display.Wall(Mock())
+        job = Future()
+        job.set_running_or_notify_cancel()
+        wall.pool.submit = Mock(return_value=job)
+        wall.open_timelapse("cam1")
+        wall.open_clip(("cam1", 101, "motion"), 0)
+        job.set_result(("movie.mp4", 80))
+        wall.finish_timelapse()
+        self.assertIsNone(wall.selected)
+        wall.player.play = Mock()
+        wall.saver_on = True
+        wall.select((100, 110, "Recording", "sample.mkv", "Kilix"))
+        self.assertFalse(wall.saver_on)
+        wall.go_live()
+        self.assertIsNone(wall.player.row)
+
+    def test_event_clip_and_selected_label_frame(self):
+        src = display.Sources({})
+        wall = display.Wall(src)
+        item = ("cam1", 5, "cat")
+        clip = (5, 10, "Motion clip", "clip.mp4", "Frigate")
+        src.object_clips[False][item] = clip
+        wall.local_events = set()
+        wall.player.play = Mock()
+        wall.open_clip(item, 0)
+        self.assertEqual(wall.selected, clip)
+        wall.player.frame = Image.new("RGB", (20, 20))
+        other = (100, 105, "Recording", "sample.mkv", "Kilix")
+        self.assertEqual(wall.picture_of("cam1", ("row", other)), (None, None))
+        data = {"Kilix cameras": ["cam1"], ("history", "cam1", "Kilix"): [other]}
+        wall.update = lambda key, *args: data.get(key)
+        wall.open_clip(("cam1", 12, "motion"), 0)
+        wall.tick()
+        self.assertIsNone(wall.selected)
+        self.assertEqual(wall.player.status, "Footage unavailable")
+
+    def test_reuse_remote_transfer_on_seek(self):
+        import threading
+        source = display.Sources({"recorder_ssh":"example.invalid"})
+        row = (0, 60, "Recording", "sample.mkv", "Kilix")
+        player = display.Player(source)
+        started = threading.Event()
+        stopped = threading.Event()
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.kill.side_effect = stopped.set
+        def wait(timeout=None):
+            stopped.wait(2)
+            return 1
+        proc.wait.side_effect = wait
+        def launch(*a, **kw):
+            started.set()
+            return proc
+        with patch.object(subprocess, "Popen", side_effect=launch) as spawn:
+            player.play(row)
+            try:
+                self.assertTrue(started.wait(2))
+                for at in range(1, 5):
+                    player.seek(at)
+                player.stop()
+                self.assertEqual(spawn.call_count, 1)
+                self.assertTrue(stopped.is_set())
+            finally:
+                stopped.set()
+                player.stop()
+
+    def test_poll_only_visible_camera_tiles(self):
+        wall = display.Wall(Mock(api=""))
+        wall.camera_tiles = [((0, 0, 20, 20), "cam1")]
+        keys = []
+        def fetch(key, *args):
+            keys.append(key)
+            if key == "Kilix cameras":
+                return ["cam1", "cam2"]
+        wall.update = fetch
+        wall.tick()
+        self.assertIn(("frame", "cam1"), keys)
+        self.assertNotIn(("frame", "cam2"), keys)
+        keys.clear()
+        wall.maximized = "recordings"
+        wall.tick()
+        self.assertFalse(any(isinstance(k, tuple) and k[0] == "frame" for k in keys))
+
+    def test_wake_only_for_additions_after_failed_playback(self):
+        wall = display.Wall(Mock())
+        wall.camera = "cam1"
+        wall.player.row = (0, 10, "Recording", "missing", "Kilix")
+        wall.player.status = "Footage unavailable"
+        wall.subjects = [("cam1", 10, "cat"), ("cam1", 9, "dog")]
+        wall.last_activity -= 600
+        wall.check_saver()
+        self.assertTrue(wall.saver_on)
+        wall.subjects.pop(0)
+        wall.check_saver()
+        self.assertTrue(wall.saver_on)
+        wall.subjects.append(("cam1", 8, "person"))
+        wall.check_saver()
+        self.assertFalse(wall.saver_on)
+
+    def test_interrupted_source_and_discovery_feedback(self):
+        import http.client
+        from PIL import ImageDraw
+        reply = Mock()
+        reply.read.side_effect = http.client.IncompleteRead(b"")
+        with patch.object(display.urllib.request, "urlopen") as opener:
+            opener.return_value.__enter__.return_value = reply
+            with self.assertRaises(OSError):
+                display.request("https://example.invalid", raw=True)
+        wall = display.Wall(Mock())
+        wall.names = wall.events = []
+        wall.errors["Kilix cameras"] = "PermissionError"
+        with patch.object(ImageDraw.ImageDraw, "text") as draw:
+            wall.draw(1000, 800, ImageFont.truetype("DejaVuSans.ttf", 16))
+        self.assertTrue(any("Kilix cameras unavailable" in str(c) for c in draw.call_args_list))
+
+    def test_detector_label_query_does_not_block_input(self):
+        import threading
+        release = threading.Event()
+        src = Mock()
+        src.detector_labels.side_effect = lambda name: release.wait(1) and ["cat"]
+        wall = display.Wall(src)
+        try:
+            wall.labels_of("pets")
+            self.assertIn(("detector labels", "pets"), wall.jobs)
+            wall.context = (0, 0, "cam1", ("add", None))
+            wall.input(3, 0, 0, 27)
+            self.assertIsNone(wall.context)
+            release.set()
+            wall.jobs[("detector labels", "pets")].result(timeout=2)
+            self.assertEqual(wall.labels_of("pets"), ["cat"])
+        finally:
+            release.set()
+            wall.pool.shutdown()
+
+    def test_reuse_unchanged_finding_indexes(self):
+        wall = display.Wall(Mock(api=""))
+        data = {"Kilix cameras":["cam1"], "Kilix findings":[["cam1", 10, "cat", "pets"]]}
+        wall.update = lambda key, *args: data.get(key)
+        wall.tick()
+        index = wall.finding_info
+        wall.tick()
+        self.assertIs(wall.finding_info, index)
+        data["Kilix findings"] = [["cam1", 20, "cat", "pets"]]
+        wall.tick()
+        self.assertEqual(wall.findings[0][1], 20)
+
+    def test_reuse_saver_pixels_and_filter_rejections(self):
+        wall = display.Wall(Mock())
+        key = ("cam1", 10, "cat", "pets")
+        wall.findings = [key]
+        wall.finding_info[key] = (1, "disagree", "")
+        wall.cached_thumbnail = Mock(return_value=None)
+        wall.saver_on = True
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+        first = wall.draw(3840, 2160, font)
+        second = wall.draw(3840, 2160, font)
+        self.assertIs(first, second)
+        self.assertIs(first, wall.canvas_image)
+        self.assertNotIn(key, wall.saver.cards)
 
     def test_recording_endpoint_uses_matching_float_converters(self):
         source = display.Sources({"frigate_url": "http://example.invalid"})
@@ -306,7 +737,10 @@ class DisplayTests(unittest.TestCase):
             self.assertNotIn(finding, [a[0] for _, act, a in wall.targets if act == wall.open_finding])
             self.assertEqual(sum(wall.custom_groups.values()), len(wall.findings) - 1)
             # Until the recorder reports it, the wall keeps showing the verdict.
-            wall.results["Kilix findings"] = [["side", now-5, "plate", "plates", 41, "", ""]]
+            wall.jobs.pop("Kilix findings", None)
+            wall.results["Kilix findings"] = [list(row) + ([41, "", ""] if tuple(row) == finding else [])
+                                              for row in values["findings"]]
+            finding = (*finding, 41)
             wall.tick()
             self.assertEqual(wall.finding_info[finding][1], "disagree")
             # An old recorder gives no ids: say so rather than fail.
@@ -456,6 +890,8 @@ class DisplayTests(unittest.TestCase):
             add = [b for b, a in wall.context_targets if a == "Add detection ›"][0]
             wall.input(1, add[0] + 1, add[1] + 1, 0)
             wall.draw(1000, 800, font)
+            wall.jobs[("detector labels", "pets")].result(timeout=2)
+            wall.draw(1000, 800, font)
             # Which detector, and which of its classes.
             self.assertEqual([a for _, a in wall.context_targets], ["pets › Bella", "pets › Rover"])
             first = wall.context_targets[0][0]
@@ -504,6 +940,7 @@ class DisplayTests(unittest.TestCase):
             (root / "state/service.env").write_text(f"KILIX_DETECTOR_PETS={script}\n")
             with patch.object(archive, "ROOT", root), patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("KILIX_DETECTOR_PETS", None)
+                os.environ["KILIX_NVR_EXECUTABLE"] = str(BINARY)
                 self.assertEqual(archive.drawn_frame("yard", "100.0"), root / "labels/yard-100.png")
                 self.assertIsNone(archive.drawn_frame("yard", 101))
                 self.assertEqual(archive.detector_labels("pets"), ["Bella", "Rover"])
@@ -614,7 +1051,7 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual([a[0] for _, a in seeks], [-3, -2, -1, 1, 2, 3])
             loop = next(box for box, action, _ in wall.targets if action == wall.player.toggle_loop)
             self.assertLess(seeks[0][0][1], loop[1])  # the seek row sits above
-            self.assertTrue(any(action == wall.save_as for _, action, _ in wall.targets))
+            self.assertTrue(any(action == wall.request_save_as for _, action, _ in wall.targets))
             wall.player.skip = Mock()
             wall.input(3, 0, 0, 0xE006)
             wall.input(3, 0, 0, 0xE007)
@@ -1134,6 +1571,8 @@ class DisplayTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(frame.getpixel((545, 60))[:3], (255, 0, 0))
             box, name = wall.camera_tiles[0]
+            wait_for(lambda: ("frame", name) in wall.results)
+            wall.draw(800, 460, font)
             wall.input(4, box[0] + 2, box[1] + 2, 0)
             self.assertEqual(wall.context[2], name)
             wall.draw(800, 460, font)
@@ -1198,6 +1637,8 @@ class DisplayTests(unittest.TestCase):
                 wait_for(lambda: wall.selected is not None)
                 wall.draw(800, 460, font)
                 self.assertEqual(wall.playing_event[1], stamp)
+            src.object_clips = {False: {(camera, now - 60, "person"):
+                                (now - 60, now - 50, "Motion clip", "event.mp4", "Frigate")}, True: {}}
             click_neighbor(now - 60)
             click_neighbor(now - 30)
             self.assertEqual(clicked_box(), clip)

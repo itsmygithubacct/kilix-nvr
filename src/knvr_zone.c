@@ -12,6 +12,9 @@
 
 #include "kilix_mask.h"
 
+#include <errno.h>
+#include <sys/stat.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +33,7 @@ typedef struct watched {
     int hits;
     int64_t since;
     bool used;
+    bool loiter_reported;
 } watched;
 
 struct knvr_zones {
@@ -255,6 +259,7 @@ bool knvr_zones_track(
     }
     if (entry->region != region) {
         entry->region = region;
+        entry->loiter_reported = false;
         entry->hits = 0;
         entry->since = at_ms;
     }
@@ -271,11 +276,24 @@ bool knvr_zones_track(
     hit->since = entry->since;
     hit->settled = region != 0u &&
                    (zone == NULL || entry->hits >= zone->inertia);
+    hit->loiter_reported = entry->loiter_reported;
     hit->loitering = hit->settled && zone != NULL &&
                      zone->loiter_seconds > 0 &&
                      at_ms - entry->since >=
                          (int64_t)zone->loiter_seconds * 1000;
     return true;
+}
+
+void knvr_zones_mark_loiter(knvr_zones *zones, int64_t track_id)
+{
+    if (zones == NULL) return;
+    for (size_t i = 0; i < WATCHED_MAX; i++) {
+        watched *entry = &zones->watching[i];
+        if (entry->used && entry->track == track_id) {
+            entry->loiter_reported = true;
+            return;
+        }
+    }
 }
 
 void knvr_zones_forget(knvr_zones *zones, int64_t track_id)
@@ -609,6 +627,11 @@ bool knvr_mask_paint_polygon(const char *path, uint8_t region,
         return false;
     }
     if (!kmask_load(&mask, path)) {
+        struct stat existing;
+        if (lstat(path, &existing) == 0 || errno != ENOENT) {
+            if (reason != NULL) { *reason = "cannot read the existing mask"; }
+            return false;
+        }
         if (!create || width <= 0 || height <= 0 ||
             !kmask_create(&mask, width, height, cell > 0 ? cell : 1)) {
             if (reason != NULL) {
@@ -625,9 +648,11 @@ bool knvr_mask_paint_polygon(const char *path, uint8_t region,
         const float step = (float)kmask_cell(mask);
 
         for (int cy = 0; cy < grid_h; cy++) {
+            const float top = (float)cy * step;
+            const float y = (top + fminf(top + step, source_h)) / (2.0f * source_h);
             for (int cx = 0; cx < grid_w; cx++) {
-                const float x = ((float)cx + 0.5f) * step / source_w;
-                const float y = ((float)cy + 0.5f) * step / source_h;
+                const float left = (float)cx * step;
+                const float x = (left + fminf(left + step, source_w)) / (2.0f * source_w);
 
                 if (inside(xy, points, x, y)) {
                     kmask_set(mask, cx, cy, region);

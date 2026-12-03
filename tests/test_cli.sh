@@ -120,3 +120,91 @@ if "$command_path" label nobody plates plate 4,2,10,8 --frame 32x18 < "$scratch/
 "$command_path" sweep --budget 5 | grep -q '^swept 0 segments'
 "$command_path" remove porch
 test -z "$("$command_path" detector list --tsv)"
+
+(
+    export HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/units"
+    export KILIX_NVR_HOME="$scratch/help-state"
+    mkdir -p "$HOME" "$scratch/bin"
+    printf '%s\n' '#!/bin/sh' 'touch "$HOME/service-called"' > "$scratch/bin/systemctl"
+    chmod +x "$scratch/bin/systemctl"
+    export PATH="$scratch/bin:$PATH"
+    for action in install remove; do
+        "$command_path" service "$action" --help > "$scratch/help"
+        grep -q 'service' "$scratch/help"
+        test ! -e "$HOME/service-called"
+        test ! -e "$KILIX_NVR_HOME"
+    done
+)
+
+# Exercise the documented SQLite backup and restore in a fresh home.
+python3 - "$KILIX_NVR_HOME" "$scratch/restored" <<'PYTEST'
+from pathlib import Path
+import sqlite3, sys, shutil
+root, restored = map(Path, sys.argv[1:])
+assert 'sqlite3.Connection.backup' in Path('docs/configuration.md').read_text()
+(restored / 'state').mkdir(parents=True)
+db = 'state/events.db'
+with sqlite3.connect(root / db) as source, sqlite3.connect(restored / db) as target:
+    event = source.execute("INSERT INTO event(camera,started) VALUES('cam1',100)").lastrowid
+    source.execute("INSERT INTO detection(event,at,label,score,x,y,w,h) VALUES(?,100,'person',1,1,2,3,4)",(event,))
+    source.execute("INSERT INTO object(event,track,camera,label,first_seen,last_seen) VALUES(?,1,'cam1','person',100,101)",(event,))
+    finding = source.execute("INSERT INTO finding(camera,detector,at,label) VALUES('cam1','fixture',100,'person')").lastrowid
+    source.execute("INSERT INTO verdict(finding,verdict,at) VALUES(?,'agree',101)",(finding,))
+    source.commit()
+    source.backup(target)
+    for table in ('event', 'detection', 'object', 'finding', 'verdict'):
+        query = 'SELECT * FROM ' + table + ' ORDER BY rowid'
+        assert list(source.execute(query)) == list(target.execute(query))
+shutil.copytree(root / 'labels', restored / 'labels')
+assert list((restored / 'labels').glob('*.png'))
+PYTEST
+
+python3 - "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO event(id,camera,started) VALUES(80001,'cam1',1)")
+PYTEST
+"$command_path" objects 80001 | grep -q 'tracked nothing'
+if "$command_path" objects 80002 2>"$scratch/err"; then exit 1; fi
+grep -q 'no event 80002' "$scratch/err"
+
+printf "test footage" > "$scratch/fixture.mkv"
+python3 - "$KILIX_NVR_HOME/state/events.db" "$scratch/fixture.mkv" <<'PYTEST'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO event(id,camera,started) VALUES(2026,'cam1',2000000000)")
+    db.execute("INSERT INTO media(event,kind,path) VALUES(2026,'clip',?)",(sys.argv[2],))
+PYTEST
+if "$command_path" play 2026-12-01 >"$scratch/out" 2>"$scratch/err"; then exit 1; fi
+grep -q 'event ID' "$scratch/err"
+"$command_path" play 2026 | grep -Fxq "$scratch/fixture.mkv"
+
+python3 - "$command_path" "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+import sqlite3, subprocess, sys
+with sqlite3.connect(sys.argv[2]) as db:
+    db.executemany("INSERT INTO event(id,camera,started) VALUES(?,'page-cam1',10)", [(i,) for i in range(90000,90201)])
+args = [sys.argv[1], 'events', '--camera','page-cam1']
+first = subprocess.check_output(args,text=True).splitlines()
+cursor = first[-1].split('--before ')[1]
+second = subprocess.check_output(args + ['--before',cursor],text=True).splitlines()
+ids = [int(row.split()[0]) for row in first[1:-1] + second[1:]]
+assert ids == list(range(90200,89999,-1))
+PYTEST
+
+python3 - "$command_path" <<'PYTEST'
+import re, subprocess, sys
+from pathlib import Path
+doc = Path('README.md').read_text().split('## What you configure')[1].split('## ')[0]
+rows = [s.split('|')[1].strip() for s in doc.splitlines() if s.startswith('|')]
+assert not {'container','pre-roll','decode size'} & set(rows)
+subprocess.run([sys.argv[1],"add","cam1"],check=True)
+examples = {'motion detection':'motion=on','object detection':'detect=on-view',
+            'object classes':'objects=person','audio record':'audio=on',
+            'audio detection':'sound_events=on','zone map':'zones=/tmp/zones.png','retain days':'retain_days=7',
+            'retain mode':'retain_mode=motion'}
+assert set(rows[2:]) == set(examples) | {'record'}
+for label in examples:
+    subprocess.run([sys.argv[1],'set','cam1',examples[label]], check=True)
+for mode in re.findall(r'`([a-z]+)`',next(s for s in doc.splitlines() if s.startswith('| record |')).split('|')[2]):
+    subprocess.run([sys.argv[1],'set','cam1','record='+mode],check=True)
+PYTEST

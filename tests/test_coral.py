@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -43,9 +44,9 @@ def yolox():
 FAKE_TFLITE = """
 import numpy as np, os
 class Interpreter:
-    def __init__(self, model_path, experimental_delegates=None, num_threads=None):
-        self.data = open(model_path, "rb").read()
-        if self.data != b"model":
+    def __init__(self, model_content, experimental_delegates=None, num_threads=None):
+        self.data = model_content
+        if self.data not in (b"model", b"model2"):
             raise ValueError("not a model")
         self.value = None
     def allocate_tensors(self):
@@ -61,7 +62,7 @@ class Interpreter:
     def invoke(self):
         pass
     def get_tensor(self, index):
-        return self.value + index
+        return self.value + index + (10 if self.data == b"model2" else 0)
 def load_delegate(path, options):
     if os.environ.get("FAKE_NO_TPU"):
         raise ValueError("Failed to load delegate from libedgetpu.so.1")
@@ -100,6 +101,73 @@ class CoralTests(unittest.TestCase):
             self.assertIn(series, {"any", "3.11", "3.12"}, name)
         for wheel in ("tflite_runtime.whl", "numpy.whl", "pillow.whl"):
             self.assertEqual({r[1] for r in rows if r[0] == wheel}, {"3.11", "3.12"})
+
+    def test_privileged_rule_uses_verified_package(self):
+        # Exercise the privileged branch with a private destination and no sudo.
+        script = INSTALLER.read_text().split('if [ "$udev" = 1 ]; then', 1)[1]
+        script = script.split('elif [ ! -e "$UDEV_RULE" ]; then', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rule = "60-libedgetpu1-std.rules"
+            (root / rule).write_text("# changed after staging")
+            package = root / "package"
+            (package / "DEBIAN").mkdir(parents=True)
+            (package / "DEBIAN").chmod(0o755)
+            (package / "DEBIAN/control").write_text(
+                "Package: fixture\nVersion: 1\nArchitecture: all\n"
+                "Maintainer: Test <test@example.invalid>\nDescription: test rule\n")
+            rules = package / "usr/lib/udev/rules.d"
+            rules.mkdir(parents=True)
+            (rules / rule).write_text("# approved")
+            deb = root / "runtime.deb"
+            subprocess.run(["dpkg-deb", "--build", str(package), str(deb)],
+                           capture_output=True, check=True)
+            import hashlib
+            pin = hashlib.sha256(deb.read_bytes()).hexdigest()
+            target = root / "installed"
+            env = dict(os.environ, PREFIX=str(root), deb=str(deb), UDEV_RULE=str(target),
+                       PINS="libedgetpu.deb any " + pin, USER="fixture")
+            simulated = ('set -eu; sudo() { if [ "$1" != udevadm ]; then "$@"; fi; }; '
+                         'log() { :; }; ' + script)
+            subprocess.run(["bash", "-c", simulated], env=env, check=True)
+            self.assertEqual(target.read_text(), "# approved")
+            deb.write_bytes(b"changed")
+            self.assertNotEqual(subprocess.run(["bash", "-c", simulated], env=env,
+                                               capture_output=True).returncode, 0)
+            self.assertEqual(target.read_text(), "# approved")
+
+    def test_only_replace_and_remove_installed_runtimes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prefix = root / "runtime"
+            backup = root / "runtime.old"
+            stage = root / "stage"
+            for tree in (prefix, backup, stage):
+                tree.mkdir()
+            (prefix / "keep").touch()
+            (backup / "keep").touch()
+            env = dict(os.environ, HOME=str(root), KILIX_CORAL_HOME=str(prefix))
+            # Keep both the user service and the network outside this fixture.
+            for command in ("systemctl", "curl"):
+                stub = root / command
+                stub.write_text("#!/bin/sh\nexit 1\n")
+                stub.chmod(0o755)
+            env["PATH"] = folder + os.pathsep + os.environ["PATH"]
+            for args in ([], ["--uninstall"]):
+                result = subprocess.run([INSTALLER, *args], env=env, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((prefix / "keep").exists())
+                self.assertTrue((backup / "keep").exists())
+            (prefix / ".kilix-coral-runtime").write_text("kilix-coral-runtime-v1\n")
+            (stage / ".kilix-coral-runtime").write_text("kilix-coral-runtime-v1\n")
+            (stage / "new").touch()
+            subprocess.run(["bash", "-c", 'source "$1"; publish_runtime "$2"',
+                            "bash", INSTALLER, stage], env=env, check=True)
+            self.assertTrue((prefix / "new").is_file())
+            self.assertTrue((backup / "keep").is_file())
+            subprocess.run([INSTALLER, "--uninstall"], env=env, check=True)
+            self.assertFalse(prefix.exists())
+            self.assertTrue((backup / "keep").is_file())
 
     def test_refuses_root_and_relative_homes(self):
         result = subprocess.run([str(INSTALLER)], env={"PATH": "/usr/bin:/bin",
@@ -161,6 +229,36 @@ class SharedTpuTests(unittest.TestCase):
         first.close()
         second.close()
 
+    def test_model_generations_are_pinned_to_open_clients(self):
+        path = self.tmp / "model.tflite"
+        first = self.serve.Client()
+        second = self.serve.Client()
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        old = first.open(path)["handle"]
+        replacement = path.with_suffix(".new")
+        replacement.write_bytes(b"model2")
+        replacement.replace(path)
+        new = second.open(path)["handle"]
+        self.assertNotEqual(old, new)
+        self.assertEqual(first.invoke(old, bytes(12))[0], bytes([1])*12)
+        self.assertEqual(second.invoke(new, bytes(12))[0], bytes([11])*12)
+        first.close()
+        for index in range(4):
+            other = self.tmp / f"other{index}.tflite"
+            other.write_bytes(b"model")
+            transient = self.serve.Client()
+            transient.open(other)
+            transient.close()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            status, _ = second.call({"op":"status"})
+            if status["clients"] == 1:
+                break
+            time.sleep(.01)
+        self.assertEqual(status["models"], [str(path)])
+        self.assertEqual(second.invoke(new, bytes(12))[0], bytes([11])*12)
+
     def test_wrong_input_size_is_an_error_not_a_crash(self):
         client = self.serve.Client()
         handle = client.open(self.tmp / "model.tflite")["handle"]
@@ -175,6 +273,16 @@ class SharedTpuTests(unittest.TestCase):
         with self.assertRaisesRegex(self.serve.Unavailable, "cannot be opened"):
             client.open(self.tmp / "model.tflite")
         client.close()
+
+    def test_rejects_foreign_peer_before_sending(self):
+        (self.tmp / "run").mkdir(mode=0o700)
+        with patch.object(self.serve.socket, "socket") as factory:
+            sock = factory.return_value
+            sock.getsockopt.return_value = self.serve.struct.pack("3i", 1, os.getuid() + 1, 0)
+            with self.assertRaisesRegex(self.serve.Unavailable, "owner"):
+                self.serve.Client(start=False)
+            sock.sendall.assert_not_called()
+            sock.close.assert_called_once()
 
     def test_no_runtime_means_unavailable(self):
         os.environ["KILIX_CORAL_SERVE"] = str(self.tmp / "missing")
@@ -217,6 +325,22 @@ class YoloxTests(unittest.TestCase):
             self.assertEqual(x[0], y[0])
             self.assertTrue(np.allclose(x[1:], y[1:], atol=1e-4))
 
+    def test_padding_candidates_do_not_consume_output_slots(self):
+        d = yolox()
+        heads = {}
+        for stride in d.STRIDES:
+            for kind, channels in (("reg",4), ("cls",1), ("obj",1)):
+                heads[f"{kind}_s{stride}"] = np.zeros((channels,384//stride,640//stride), np.float32)
+        for row in range(d.SLOTS):
+            heads["cls_s8"][0,row,65] = .95
+            heads["obj_s8"][0,row,65] = 1
+        heads["cls_s8"][0,5,7] = .85
+        heads["obj_s8"][0,5,7] = 1
+        decoder = d.Decoder(["parcel"], (384,640), probabilities=True)
+        boxes = decoder(heads, 1., (384,384,3), .25)
+        self.assertEqual(len(boxes), 1)
+        self.assertAlmostEqual(boxes[0][1], .85)
+
     def test_converter_output_names_map_to_heads(self):
         d = yolox()
         order = ["reg_s8", "obj_s8", "cls_s8"]
@@ -236,6 +360,52 @@ class YoloxTests(unittest.TestCase):
             self.assertIsNone(d.coral_usable(tmp))
             (tmp / "model_edgetpu.tflite").unlink()
             self.assertIn("missing", d.coral_usable(tmp))
+
+    def test_explicit_coral_fails_on_invoke(self):
+        from unittest.mock import patch
+        d = yolox()
+        class Broken:
+            names, where = ["item"], "edge tpu"
+            def detect(self, image, floor):
+                raise RuntimeError("fixture invoke failed")
+        with patch.object(d, "coral_usable", return_value=None), \
+             patch.object(d, "CoralModel", return_value=Broken()), \
+             patch.object(d, "Model", side_effect=AssertionError("unexpected CPU fallback")):
+            detector = d.Detector(".", 1, "coral", say=lambda msg: None)
+            with self.assertRaisesRegex(RuntimeError, "fixture invoke failed"):
+                detector.detect(None, .25)
+
+    def test_ssd_backend_after_device_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = Path(folder)
+            script = runtime / "detect.py"
+            shutil.copyfile(ROOT / "tools/kilix-coral-detect", script)
+            (runtime / "labels.txt").write_text("0 person\n")
+            package = runtime / "pylib/tflite_runtime"
+            package.mkdir(parents=True)
+            (package / "__init__.py").touch()
+            (package / "interpreter.py").write_text("""import numpy as np
+def load_delegate(*args): return object()
+class Interpreter:
+    def __init__(self, model_path, **kwargs):
+        self.cpu = model_path.endswith("cpu_model.tflite")
+    def allocate_tensors(self): pass
+    def get_input_details(self):
+        return [{"index": 0, "shape": [1, 8, 8, 3]}]
+    def get_output_details(self):
+        return [{"index": i} for i in range(4)]
+    def set_tensor(self,i,value): pass
+    def invoke(self):
+        if not self.cpu: raise RuntimeError("fixture invoke failed")
+    def get_tensor(self,i): return np.zeros((1,1,4)) if i == 0 else np.zeros((1,)) if i == 3 else np.zeros((1,1))
+""")
+            for args, succeeds in (([], True), (["--backend", "coral"], False)):
+                done = subprocess.run([sys.executable, script, "--geometry", "8x8", *args],
+                                      input=bytes(8*8*4*2), capture_output=True,
+                                      env=dict(os.environ, KILIX_CORAL="usb"))
+                self.assertIn(b"fixture invoke failed", done.stderr)
+                self.assertEqual(done.returncode == 0, succeeds)
+                self.assertEqual(len(done.stdout), 960 if succeeds else 0)
 
     def test_falls_back_to_the_cpu_when_the_tpu_fails_mid_run(self):
         d = yolox()
@@ -257,6 +427,7 @@ class YoloxTests(unittest.TestCase):
 
         said = []
         detector = d.Detector.__new__(d.Detector)
+        detector.backend = "auto"
         detector.dir, detector.threads, detector.say, detector.model = "m", 1, said.append, Broken()
         original, d.Model = d.Model, Cpu
         try:

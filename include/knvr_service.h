@@ -11,6 +11,14 @@
  *
  * `action` is "install", "remove" or "status"; NULL means install.
  */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int knvr_service(const char *action);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* KNVR_SERVICE_H */

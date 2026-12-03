@@ -141,10 +141,21 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request("/api/export?"+q+"&start=1&end=0")[0].status, 400)
 
     def test_live_ring(self):
-        lib = c.CDLL(str(BINARY.parent/"display/terminal.so"))
+        lib = c.CDLL(str(BINARY.parent/"display/frames.so"))
         p = c.c_void_p()
+        name = c.create_string_buffer(256)
+        # The recorder's own name for the ring, under the server's home.
+        saved = os.environ.get("KILIX_NVR_HOME")
+        os.environ["KILIX_NVR_HOME"] = self.env["KILIX_NVR_HOME"]
+        try:
+            self.assertTrue(lib.knvr_run_ring_name(self.camera.encode(), name, 256))
+        finally:
+            if saved is None:
+                os.environ.pop("KILIX_NVR_HOME")
+            else:
+                os.environ["KILIX_NVR_HOME"] = saved
         lib.krtsp_frame_init_shared.argtypes = [c.POINTER(c.c_void_p),c.c_char_p,c.c_int,c.c_int,c.c_int]
-        self.assertTrue(lib.krtsp_frame_init_shared(c.byref(p),("kilix-nvr."+self.camera).encode(),640,360,2))
+        self.assertTrue(lib.krtsp_frame_init_shared(c.byref(p),name.value,640,360,2))
         self.addCleanup(lib.krtsp_frame_free,p)
         lib.krtsp_frame_back.restype = c.c_void_p
         c.memset(lib.krtsp_frame_back(p),127,640*360*4)

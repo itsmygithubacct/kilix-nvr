@@ -9,7 +9,11 @@ under <home>/timelapse/<camera>/ and no retention sweep touches them.
 """
 
 import argparse
+from bisect import bisect_right
+from functools import lru_cache
+from operator import itemgetter
 import datetime as dt
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,6 +22,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from archive import scan_segments
 
 DEFAULT = {"times": ["15:00"]}
 CATCH_UP_DAYS = 2
@@ -30,11 +36,19 @@ MAX_SEGMENT_SECONDS = 15 * 60
 
 def home():
     env = os.environ.get("KILIX_NVR_HOME")
+    if env and not Path(env).is_absolute():
+        raise Problem("KILIX_NVR_HOME must be absolute")
     return Path(env) if env else Path.home() / ".local/gpu_terminal/kilix-nvr"
 
 
 class Problem(Exception):
     pass
+
+
+def camera_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", name):
+        raise Problem(f"invalid camera name {name!r}")
+    return name
 
 
 def parse_time(text):
@@ -71,15 +85,21 @@ class Timelapse:
         return data
 
     def save(self, data):
-        self.config_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-        tmp.replace(self.config_path)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=self.config_path.parent, delete=False) as tmp:
+            try:
+                json.dump(data, tmp, indent=2, sort_keys=True)
+                tmp.write("\n")
+                tmp.close()
+                os.replace(tmp.name, self.config_path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
 
     def cameras(self):
         segments = self.root / "segments"
-        found = {p.name for p in segments.iterdir() if p.is_dir()} if segments.is_dir() else set()
-        return sorted(found | set(self.config()["cameras"]))
+        found = {p.name for p in segments.iterdir() if p.is_dir() and not p.is_symlink()} if segments.is_dir() else set()
+        return sorted(camera_name(name) for name in found | set(self.config()["cameras"]))
 
     def policy(self, camera):
         data = self.config()
@@ -92,6 +112,15 @@ class Timelapse:
         return sorted(parse_time(t) for t in policy.get("times", DEFAULT["times"]))
 
     def set(self, camera, times=None, per_day=None, start="00:00", off=None):
+        camera_name(camera)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config_path.parent.mkdir(mode=0o700, exist_ok=True)
+        lock = self.config_path.with_suffix(".lock")
+        with os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            return self._set(camera, times, per_day, start, off)
+
+    def _set(self, camera, times, per_day, start, off):
         data = self.config()
         target = data["default"] if camera == "default" else data["cameras"].setdefault(camera, {})
         if per_day is not None:
@@ -101,29 +130,64 @@ class Timelapse:
         if off is not None:
             if off:
                 target["off"] = True
+            elif camera != "default":
+                target["off"] = False
             else:
                 target.pop("off", None)
         self.save(data)
         return self.policy(camera) if camera != "default" else data["default"]
 
     # -- capture --------------------------------------------------------
+    def camera_dir(self, parent, camera):
+        folder = parent / camera_name(camera)
+        if folder.is_symlink():
+            raise Problem(f"camera directory is a symbolic link: {camera}")
+        return folder
+
     def segments(self, camera):
-        folder = self.root / "segments" / camera
+        """(local start, path), oldest first: numbered segments from the
+        recorder's index, old-style ones from their names."""
+        folder = self.camera_dir(self.root / "segments", camera)
         if not folder.is_dir():
             return []
-        found = []
+        found = [(dt.datetime.fromtimestamp(s.start), s.path) for s in scan_segments(folder)]
         for p in folder.iterdir():
             m = SEGMENT.match(p.name)
-            if m:
+            if m and m[2] != "mkv":    # .mkv ones were listed above
                 found.append((dt.datetime.strptime(m[1], STAMP), p))
         return sorted(found)
 
-    def covering(self, segments, when):
-        """(segment, offset seconds) holding `when`, from finished segments only."""
-        for (start, path), (after, _) in zip(segments, segments[1:]):
-            if start <= when < after and (when - start).total_seconds() < MAX_SEGMENT_SECONDS:
-                return path, (when - start).total_seconds()
-        return None
+    @staticmethod
+    def final_duration(path):
+        # ffmpeg writes the Matroska duration on close. Verify that the
+        # file stayed unchanged while inspecting that final metadata.
+        try:
+            before = path.stat()
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                    "format=duration", "-of", "csv=p=0", str(path)],
+                                   capture_output=True, text=True, timeout=10)
+            after = path.stat()
+            if (probe.returncode == 0 and before.st_ino == after.st_ino
+                    and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns):
+                return float(probe.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return 0.0
+
+    def covering(self, segments, when, final_duration=None):
+        """Locate a slot in the sorted segment starts; inspect a final file on demand."""
+        index = bisect_right(segments, when, key=itemgetter(0)) - 1
+        if index < 0:
+            return None
+        start, path = segments[index]
+        offset = (when - start).total_seconds()
+        if offset >= MAX_SEGMENT_SECONDS:
+            return None
+        if index + 1 == len(segments):
+            duration = final_duration or self.final_duration
+            if not offset < duration(path):
+                return None
+        return path, offset
 
     def due(self, camera, now):
         slots = []
@@ -137,30 +201,40 @@ class Timelapse:
         return slots
 
     def picture(self, camera, when):
-        return self.pictures / camera / f"{when.strftime(PICTURE)}.jpg"
+        return self.camera_dir(self.pictures, camera) / f"{when.strftime(PICTURE)}.jpg"
 
     def capture(self, now=None, extract=None):
         now = now or dt.datetime.now()
         extract = extract or extract_frame
         taken = []
+        errors = []
+        final_duration = lru_cache(maxsize=1)(self.final_duration)
         for camera in self.cameras():
             slots = self.due(camera, now)
             if not slots:
                 continue
             segments = self.segments(camera)
             for when in slots:
-                hit = self.covering(segments, when)
+                hit = self.covering(segments, when, final_duration)
                 if not hit:
                     continue
                 out = self.picture(camera, when)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                if extract(hit[0], hit[1], out):
+                try:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    if not extract(hit[0], hit[1], out):
+                        raise Problem("no frame produced")
                     taken.append((camera, when, out))
+                except (Problem, OSError, subprocess.SubprocessError) as error:
+                    errors.append(f"{camera} {when:%Y-%m-%d %H:%M}: {error}")
+        if errors:
+            raise Problem("\n".join(errors))
         return taken
 
     def list(self, camera):
-        folder = self.pictures / camera
-        return sorted(folder.glob("*.jpg")) if folder.is_dir() else []
+        folder = self.camera_dir(self.pictures, camera)
+        return sorted(p for p in folder.glob("*.jpg")
+                      if re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d\.\d\d\.jpg", p.name)
+                      and p.is_file()) if folder.is_dir() else []
 
     # -- playback -------------------------------------------------------
     def render(self, camera, output, fps=8, since=None, until=None, width=1280):
@@ -170,8 +244,14 @@ class Timelapse:
             raise Problem(f"{camera} has no timelapse pictures yet")
         with tempfile.TemporaryDirectory() as tmp:
             listing = Path(tmp) / "frames.txt"
-            listing.write_text("".join(f"file '{p}'\nduration {1 / fps:.6f}\n" for p in frames)
-                               + f"file '{frames[-1]}'\n")
+            def entry(path):
+                text = str(path.resolve())
+                if "\n" in text or "\r" in text:
+                    raise Problem("a picture path contains a line break")
+                return "file '" + text.replace("'", "'\\''") + "'\n"
+
+            listing.write_text("".join(entry(p) + f"duration {1 / fps:.6f}\n" for p in frames)
+                               + entry(frames[-1]))
             subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "concat",
                             "-safe", "0", "-i", str(listing),
                             "-vf", f"scale={width}:-2,format=yuv420p", "-r", str(fps),
@@ -181,15 +261,20 @@ class Timelapse:
 
 
 def extract_frame(segment, offset, out):
-    tmp = out.with_suffix(".part.jpg")
-    result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", f"{offset:.2f}",
-                             "-i", str(segment), "-frames:v", "1", "-q:v", "3", str(tmp)],
-                            capture_output=True, timeout=120)
-    if result.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+    with tempfile.NamedTemporaryFile(dir=out.parent, prefix=".capture-", suffix=".jpg",
+                                     delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                                 "-ss", f"{offset:.2f}", "-i", str(segment),
+                                 "-frames:v", "1", "-q:v", "3", str(tmp)],
+                                capture_output=True, text=True, timeout=120)
+        if result.returncode or not tmp.stat().st_size:
+            raise Problem(result.stderr.strip() or "ffmpeg produced no picture")
         tmp.replace(out)
         return True
-    tmp.unlink(missing_ok=True)
-    return False
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 TIMER = """[Unit]
@@ -208,17 +293,27 @@ Description=kilix-nvr: take due timelapse pictures
 
 [Service]
 Type=oneshot
-ExecStart="{exe}" timelapse capture
+ExecStart={exe} timelapse capture
 {env}NoNewPrivileges=true
 """
+
+
+def unit_quote(text):
+    """Quote a literal systemd unit value, including specifiers."""
+    escaped = text.replace('\\', '\\\\').replace('"', '\\"').replace("%", "%%")
+    return '"' + escaped + '"'
 
 
 def install_timer(executable):
     units = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "systemd/user"
     units.mkdir(parents=True, exist_ok=True)
-    env_file = home() / "state/service.env"
-    env = f"EnvironmentFile={env_file}\n" if env_file.exists() else ""
-    (units / "kilix-nvr-timelapse.service").write_text(SERVICE.format(exe=executable, env=env))
+    root = str(home().resolve())
+    if any(ord(c) < 32 for c in root):
+        raise Problem("the NVR home contains a control character")
+    env_file = Path(root) / "state/service.env"
+    env = f"EnvironmentFile={unit_quote(str(env_file))}\n" if env_file.exists() else ""
+    env += "Environment=" + unit_quote("KILIX_NVR_HOME=" + root) + "\n"
+    (units / "kilix-nvr-timelapse.service").write_text(SERVICE.format(exe=unit_quote(executable).replace("$", "$$"), env=env))
     (units / "kilix-nvr-timelapse.timer").write_text(TIMER)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "--user", "enable", "--now", "kilix-nvr-timelapse.timer"], check=True)
@@ -250,9 +345,29 @@ def main(argv=None):
         p.add_argument("--until", help="last day, YYYY-MM-DD")
     sub.add_parser("install-timer", help="take pictures every 10 minutes via a systemd user timer")
     args = parser.parse_args(argv)
-    tl = Timelapse()
+    if args.command in ("play", "export"):
+        if args.fps <= 0:
+            parser.error("--fps must be positive")
+        for date in (args.since, args.until):
+            if date is not None:
+                try:
+                    if dt.date.fromisoformat(date).isoformat() != date:
+                        raise ValueError
+                except ValueError:
+                    parser.error("dates must be valid calendar dates in YYYY-MM-DD format")
+        if args.since and args.until and args.since > args.until:
+            parser.error("--since must be on or before --until")
     try:
+        tl = Timelapse()
         if args.command in (None, "status"):
+            try:
+                active = subprocess.run(["systemctl", "--user", "is-active", "--quiet",
+                                         "kilix-nvr-timelapse.timer"], capture_output=True,
+                                        timeout=3).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                active = False
+            print("Capture timer active" if active else
+                  "Capture timer inactive or unavailable; enable with kilix-nvr timelapse install-timer")
             print(f"{'CAMERA':<16} {'TIMES':<40} PICTURES  LATEST")
             for cam in tl.cameras():
                 times = ",".join(tl.times(cam)) or "off"
@@ -276,7 +391,7 @@ def main(argv=None):
             if not shutil.which("ffplay"):
                 raise Problem("ffplay is not installed; use export instead")
             with tempfile.TemporaryDirectory() as tmp:
-                out, n = tl.render(args.camera, Path(tmp) / f"{args.camera}.mp4",
+                out, n = tl.render(args.camera, Path(tmp) / "timelapse.mp4",
                                    args.fps, args.since, args.until)
                 subprocess.run(["ffplay", "-autoexit", "-loglevel", "error",
                                 "-window_title", f"{args.camera} timelapse ({n} pictures)", str(out)])

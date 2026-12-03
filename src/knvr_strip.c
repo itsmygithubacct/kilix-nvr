@@ -11,7 +11,7 @@ void knvr_strip_draw(
     sr_canvas *canvas, const knvr_strip *strip, int x, int y, int width,
     int height)
 {
-    const int label_width = 64;
+    const int label_width = strip != NULL && strip->label != NULL ? 64 : 0;
     const int left = x + label_width;
     const int plot = width - label_width;
     const int middle = y + height / 2;

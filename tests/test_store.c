@@ -2,6 +2,8 @@
 #include "knvr_config.h"
 
 #include <stdio.h>
+#include <pthread.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -211,8 +213,9 @@ test_queries_filter(void)
 
     /* Reports what exists, not what fitted. */
     knvr_query_init(&query);
-    CHECK(knvr_store_events(store, &query, events, 2u, &count));
-    CHECK(count == 5u);
+    size_t matches;
+    CHECK(knvr_store_events_counted(store, &query, events, 2u, &count, &matches));
+    CHECK(count == 2u && matches == 5u);
     knvr_store_close(store);
     return true;
 }
@@ -285,7 +288,7 @@ test_age_retention_deletes_the_files(void)
 /* The backstop stops the moment it is under the cap: everything removed
  * past that point is footage nobody asked to lose. */
 static bool
-test_size_cap_stops_at_the_limit(void)
+check_size_cap(bool report)
 {
     knvr_store *store = NULL;
     knvr_prune_result result;
@@ -306,9 +309,11 @@ test_size_cap_stops_at_the_limit(void)
     }
 
     /* 5000 bytes stored, capped at 2500: three must go, not five. */
-    CHECK(knvr_store_prune_size(store, 2500u, false, &result));
-    CHECK(result.events_removed == 3u);
-    CHECK(result.bytes_freed == 3000u);
+    CHECK(knvr_store_prune_size(store, 2500u, false, report ? &result : NULL));
+    if (report) {
+        CHECK(result.events_removed == 3u);
+        CHECK(result.bytes_freed == 3000u);
+    }
 
     CHECK(knvr_store_events(store, NULL, events, 16u, &count));
     CHECK(count == 2u);
@@ -639,10 +644,205 @@ typedef struct test_case {
     test_function function;
 } test_case;
 
+static bool test_size_cap_stops_at_the_limit(void)
+{
+    return check_size_cap(true) && check_size_cap(false);
+}
+
+static knvr_store *second_pruner;
+static pthread_t prune_worker;
+static bool prune_started;
+static bool second_ok;
+
+static void *run_second_prune(void *unused)
+{
+    (void)unused;
+    second_ok = knvr_store_prune_size(second_pruner, 10, false, NULL);
+    return NULL;
+}
+
+/* Set just before the prune under test, so migrations that happen to
+ * mention the same query cannot start the overlap early. */
+static bool prune_armed;
+
+static int start_overlapping_prune(unsigned type, void *context, void *stmt,
+                                   void *sql)
+{
+    (void)type;
+    (void)context;
+    (void)stmt;
+    if (prune_armed && !prune_started && strstr(sql, "SELECT id FROM event") != NULL) {
+        prune_started = pthread_create(&prune_worker, NULL, run_second_prune, NULL) == 0;
+        struct timespec pause = {0, 200000000};
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
+static int trace_prune(sqlite3 *db, char **message, const sqlite3_api_routines *api)
+{
+    (void)message;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, start_overlapping_prune, NULL);
+}
+
+static bool test_concurrent_cap(void)
+{
+    knvr_store *first = NULL;
+    CHECK(fresh(&second_pruner));
+    CHECK(sqlite3_auto_extension((void (*)(void))trace_prune) == SQLITE_OK);
+    CHECK(knvr_store_open(&first, STORE));
+    sqlite3_cancel_auto_extension((void (*)(void))trace_prune);
+    const char *paths[] = {"build/cap-old.mkv", "build/cap-recent.mkv"};
+    for (int i = 0; i < 2; i++) {
+        int64_t id;
+        CHECK(write_file(paths[i], 10));
+        CHECK(knvr_store_event_open(second_pruner, "cam1", KNVR_TRIGGER_MOTION, NOW+i, &id));
+        CHECK(knvr_store_event_close(second_pruner, id, NOW+i+1));
+        CHECK(knvr_store_add_media(second_pruner, id, "clip", paths[i]));
+    }
+    prune_armed = true;
+    CHECK(knvr_store_prune_size(first, 10, false, NULL));
+    prune_armed = false;
+    CHECK(prune_started && pthread_join(prune_worker, NULL) == 0 && second_ok);
+    CHECK(access(paths[0], F_OK) != 0 && access(paths[1], F_OK) == 0);
+    remove(paths[1]);
+    knvr_store_close(first);
+    knvr_store_close(second_pruner);
+    return true;
+}
+
+static bool test_retained_identity(void)
+{
+    knvr_store *store = NULL;
+    sqlite3 *db = NULL;
+    CHECK(fresh(&store));
+    knvr_store_close(store);
+    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
+    /* Simulate an upgrade from a store whose last event already expired. */
+    CHECK(sqlite3_exec(db, "DROP TABLE IF EXISTS event_serial;"
+        "INSERT INTO snapshot(event,camera,at,path) VALUES(41,'cam1',1,'original.png')",
+        NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    CHECK(knvr_store_open(&store, STORE));
+    int64_t next;
+    CHECK(knvr_store_event_open(store, "cam2", KNVR_TRIGGER_MOTION, NOW, &next));
+    CHECK(next > 41);
+    knvr_store_close(store);
+    return true;
+}
+
+static bool stop_listing;
+
+static int interrupt_listing(unsigned kind, void *ctx, void *statement, void *unused)
+{
+    (void)kind;
+    (void)unused;
+    if (stop_listing && strstr(sqlite3_sql(statement), "SELECT id, camera, started")) {
+        stop_listing = false;
+        sqlite3_interrupt(ctx);
+    }
+    return 0;
+}
+
+static int install_interrupt(sqlite3 *db, char **message, const sqlite3_api_routines *api)
+{
+    (void)message;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_ROW, interrupt_listing, db);
+}
+
+static bool test_read_status(void)
+{
+    knvr_store *store;
+    CHECK(sqlite3_auto_extension((void (*)(void))install_interrupt) == SQLITE_OK);
+    CHECK(fresh(&store));
+    sqlite3_cancel_auto_extension((void (*)(void))install_interrupt);
+    for (int i = 0; i < 3; i++) {
+        int64_t id;
+        CHECK(knvr_store_event_open(store, "cam1", KNVR_TRIGGER_MOTION, NOW+i, &id));
+        CHECK(knvr_store_event_close(store, id, NOW+i+1));
+    }
+    size_t count;
+    knvr_event event;
+    stop_listing = true;
+    CHECK(!knvr_store_events(store, NULL, &event, 1, &count));
+    CHECK(count == 0);
+    CHECK(knvr_store_events(store, NULL, &event, 1, &count));
+    CHECK(count == 1);
+    knvr_store_close(store);
+    return true;
+}
+
+static knvr_store *other_opener;
+static pthread_t open_worker;
+static bool open_started, other_open_ok;
+static int64_t other_event;
+
+static void *open_in_parallel(void *unused)
+{
+    (void)unused;
+    other_open_ok = knvr_store_event_open(other_opener, "cam1", KNVR_TRIGGER_MOTION,
+                                          NOW, &other_event);
+    return NULL;
+}
+
+static int overlap_event(unsigned kind, void *ctx, void *stmt, void *sql)
+{
+    (void)kind;
+    (void)ctx;
+    (void)stmt;
+    if (!open_started && strstr(sql, "INSERT INTO event (") != NULL) {
+        open_started = pthread_create(&open_worker, NULL, open_in_parallel, NULL) == 0;
+        struct timespec pause = {0, 200000000};
+        nanosleep(&pause, NULL);
+    }
+    return 0;
+}
+
+static int trace_open(sqlite3 *db, char **message, const sqlite3_api_routines *api)
+{
+    (void)message;
+    (void)api;
+    return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, overlap_event, NULL);
+}
+
+static bool test_atomic_recording(void)
+{
+    knvr_store *first;
+    CHECK(fresh(&other_opener));
+    CHECK(sqlite3_auto_extension((void (*)(void))trace_open) == SQLITE_OK);
+    CHECK(knvr_store_open(&first, STORE));
+    sqlite3_cancel_auto_extension((void (*)(void))trace_open);
+    int64_t id;
+    CHECK(knvr_store_event_open(first, "cam1", KNVR_TRIGGER_MOTION, NOW, &id));
+    CHECK(open_started && pthread_join(open_worker, NULL) == 0 && other_open_ok);
+    CHECK(id == other_event);
+    sqlite3 *db;
+    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
+    CHECK(sqlite3_exec(db, "CREATE TRIGGER refuse_score BEFORE UPDATE OF best_score ON event "
+                           "BEGIN SELECT RAISE(ABORT,'refused score'); END", NULL, NULL, NULL) == SQLITE_OK);
+    knvr_detection detection = {.event=id, .score=0.8, .at=NOW, .label="dog"};
+    CHECK(!knvr_store_add_detection(first, &detection));
+    size_t count;
+    CHECK(knvr_store_detections(first, id, NULL, 0, &count) && count == 0);
+    CHECK(sqlite3_exec(db, "DROP TRIGGER refuse_score", NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(knvr_store_add_detection(first, &detection));
+    CHECK(knvr_store_detections(first, id, NULL, 0, &count) && count == 1);
+    sqlite3_close(db);
+    knvr_store_close(first);
+    knvr_store_close(other_opener);
+    return true;
+}
+
 int
 main(void)
 {
     static const test_case tests[] = {
+        {"test_concurrent_cap", test_concurrent_cap},
+        {"test_retained_identity", test_retained_identity},
+        {"test_read_status", test_read_status},
+        {"test_atomic_recording", test_atomic_recording},
         {"an event opens once", test_an_event_opens_once},
         {"stale events are closed", test_stale_events_are_closed},
         {"the best detection rides on the event",

@@ -110,15 +110,15 @@ bool knvr_png_write_bgra(const char *path, const uint8_t *bgra, int width,
     return true;
 }
 
-static void fill(uint8_t *bgra, int width, int height, int x0, int y0,
-                 int x1, int y1, uint32_t rgb)
+static void fill(uint8_t *bgra, int width, int height, int64_t x0, int64_t y0,
+                 int64_t x1, int64_t y1, uint32_t rgb)
 {
     if (x0 < 0) { x0 = 0; }
     if (y0 < 0) { y0 = 0; }
     if (x1 > width) { x1 = width; }
     if (y1 > height) { y1 = height; }
-    for (int y = y0; y < y1; y++) {
-        for (int x = x0; x < x1; x++) {
+    for (int64_t y = y0; y < y1; y++) {
+        for (int64_t x = x0; x < x1; x++) {
             uint8_t *pixel = bgra + ((size_t)y * (size_t)width + (size_t)x) * 4u;
 
             pixel[0] = (uint8_t)rgb;
@@ -135,8 +135,14 @@ void knvr_png_draw_rect(uint8_t *bgra, int width, int height, int x, int y,
     if (bgra == NULL || w <= 0 || h <= 0 || thickness <= 0) {
         return;
     }
-    fill(bgra, width, height, x, y, x + w, y + thickness, rgb);
-    fill(bgra, width, height, x, y + h - thickness, x + w, y + h, rgb);
-    fill(bgra, width, height, x, y, x + thickness, y + h, rgb);
-    fill(bgra, width, height, x + w - thickness, y, x + w, y + h, rgb);
+    const int64_t right = (int64_t)x + w;
+    const int64_t bottom = (int64_t)y + h;
+    if (thickness >= w || thickness >= h) {
+        fill(bgra, width, height, x, y, right, bottom, rgb);
+        return;
+    }
+    fill(bgra, width, height, x, y, right, (int64_t)y + thickness, rgb);
+    fill(bgra, width, height, x, bottom - thickness, right, bottom, rgb);
+    fill(bgra, width, height, x, y, (int64_t)x + thickness, bottom, rgb);
+    fill(bgra, width, height, right - thickness, y, right, bottom, rgb);
 }

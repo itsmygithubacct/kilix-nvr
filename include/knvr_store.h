@@ -103,6 +103,9 @@ typedef struct knvr_object {
 /* `path` may be NULL for the conventional location under the state
  * directory. */
 bool knvr_store_open(knvr_store **store, const char *path);
+/* On failure, copy the diagnostic to caller-owned storage. */
+bool knvr_store_open_report(knvr_store **store, const char *path,
+                            char *error, size_t capacity);
 void knvr_store_close(knvr_store *store);
 const char *knvr_store_error(const knvr_store *store);
 
@@ -179,6 +182,9 @@ typedef struct knvr_query {
     int limit;
     char severity[12];
     bool review_only;
+    /* Exclusive continuation key; before_id == 0 starts the first page. */
+    int64_t before_started;
+    int64_t before_id;
 } knvr_query;
 
 void knvr_query_init(knvr_query *query);
@@ -188,15 +194,32 @@ void knvr_query_init(knvr_query *query);
  * receives how many were written; a caller wanting more asks with a
  * bigger buffer rather than paging, because the limit is the point.
  */
+bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out);
+
 bool knvr_store_events(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
     size_t capacity, size_t *count);
+
+/* Also report total matches within the query limit for paged displays. */
+bool knvr_store_events_counted(
+    const knvr_store *store, const knvr_query *query, knvr_event *out,
+    size_t capacity, size_t *count, size_t *matches);
 
 typedef struct knvr_media {
     char kind[KNVR_STORE_LABEL_MAX];
     char path[KNVR_STORE_PATH_MAX];
     int64_t bytes;
 } knvr_media;
+
+typedef enum knvr_media_status {
+    KNVR_MEDIA_READY,
+    KNVR_MEDIA_EXPIRED,
+    KNVR_MEDIA_ERROR
+} knvr_media_status;
+
+/* Open the resolved pathname once. READY transfers a descriptor to the caller,
+ * valid through concurrent unlink; EXPIRED means the directory entry is gone. */
+knvr_media_status knvr_media_open(const knvr_media *media, int *fd);
 
 /* The files belonging to an event, for review and for playback. */
 bool knvr_store_media(
@@ -215,6 +238,10 @@ bool knvr_store_detections(
  * the recorder's answer beats loading a second copy of the model to
  * re-derive it.
  */
+bool knvr_store_detections_between(
+    const knvr_store *store, const char *camera, int64_t since, int64_t until,
+    knvr_detection *out, size_t capacity, size_t *count);
+
 bool knvr_store_recent_detections(
     const knvr_store *store, const char *camera, int64_t since,
     knvr_detection *out, size_t capacity, size_t *count);
@@ -251,6 +278,25 @@ bool knvr_store_pulse(
     knvr_store *store, const char *camera, int64_t at, float motion,
     float audio);
 
+/* One camera's second, for knvr_store_pulses(). */
+typedef struct knvr_pulse_row {
+    const char *camera;
+    knvr_pulse pulse;
+    bool has_regions;   /* motion inside the camera's regions, not just a level */
+} knvr_pulse_row;
+
+/*
+ * Record several seconds, typically every camera's just-completed one, in
+ * a single transaction: all of them or none.  Each row merges with what
+ * is stored the way knvr_store_pulse() does.
+ *
+ * A commit costs a durable write to the WAL, and the recorder steps every
+ * camera on one thread, so one commit per camera per second puts storage
+ * latency between each camera and the next.  Zero rows is a no-op.
+ */
+bool knvr_store_pulses(
+    knvr_store *store, const knvr_pulse_row *rows, size_t count);
+
 /*
  * The series between two times, resampled into `count` buckets.
  *
@@ -286,6 +332,9 @@ typedef struct knvr_prune_result {
  * reports what would go without touching anything, because the first
  * question about a delete is always "what exactly".
  */
+/* Share one read snapshot across age and size preview on this handle until close. */
+bool knvr_store_begin_prune_preview(knvr_store *store);
+
 bool knvr_store_prune_age(
     knvr_store *store, const knvr_retention *rule, int64_t now,
     bool dry_run, knvr_prune_result *result);
@@ -301,6 +350,33 @@ bool knvr_store_prune_age(
 bool knvr_store_prune_size(
     knvr_store *store, uint64_t limit_bytes, bool dry_run,
     knvr_prune_result *result);
+
+/*
+ * Files the cap counts beside the store's own media: a camera's finished
+ * segments, which ffmpeg writes without telling the store.  `list` is
+ * called once the prune holds the store's write lock and fills a malloc'd
+ * array, oldest first; `remove` deletes one, false with errno set when it
+ * cannot.  Only files that are safe to delete may be listed.
+ */
+typedef struct knvr_size_file {
+    char path[KNVR_STORE_PATH_MAX];
+    int64_t at;          /* when it began: its place among events by age */
+    uint64_t bytes;
+    size_t tag;          /* the caller's */
+} knvr_size_file;
+
+typedef struct knvr_size_files {
+    bool (*list)(void *context, knvr_size_file **files, size_t *count);
+    bool (*remove)(void *context, const knvr_size_file *file);
+    void *context;
+} knvr_size_files;
+
+/* The cap over events and `files` together, oldest first across both; a
+ * file an event already owns is counted once.  `files_result` counts the
+ * outside files removed. */
+bool knvr_store_prune_size_files(
+    knvr_store *store, uint64_t limit_bytes, const knvr_size_files *files,
+    bool dry_run, knvr_prune_result *result, knvr_prune_result *files_result);
 
 /* ------------------------------- snapshots ------------------------------ */
 
@@ -339,11 +415,14 @@ bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
  * What a custom detector saw.  Not an event: a sweep finds things hours
  * later in footage no event covers.  docs/custom-detectors.md.
  */
+/* Training accepts 40 Unicode characters, up to four UTF-8 bytes each. */
+#define KNVR_CLASS_NAME_MAX 161
+
 typedef struct knvr_finding {
     char camera[KNVR_STORE_NAME_MAX];
     char detector[KNVR_STORE_LABEL_MAX];
     int64_t at;
-    char label[KNVR_STORE_LABEL_MAX];
+    char label[KNVR_CLASS_NAME_MAX];
     float score;
     int x, y, w, h;        /* frame pixels */
     int frame_w, frame_h;  /* the frame those pixels are of; 0 when stored
@@ -361,6 +440,10 @@ bool knvr_store_finding_repeats(const knvr_store *store,
 
 /* Store one finding.  `stored` (may be NULL) says false when it fell
  * inside the repeat window of an earlier one. */
+/* Insert a manual finding and its agreement in the same transaction. */
+bool knvr_store_add_manual_finding(knvr_store *store, const knvr_finding *finding,
+                                   int64_t *id);
+
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
                             int repeat, bool *stored);
 
@@ -378,6 +461,13 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
 
 /* Forget sweep progress for segments older than `days` (how long the
  * camera's segments are kept, not its findings); 0 keeps it. */
+bool knvr_store_prune_pulse(knvr_store *store, const char *camera, int64_t before);
+bool knvr_store_prune_swept_before(knvr_store *store, const char *camera, int64_t before);
+/* Forget sweep progress for every numbered segment of `camera` not among
+ * the `count` names still on disk.  Its name carries no date for the rule
+ * above to compare, so it goes when its file does. */
+bool knvr_store_prune_swept_missing(knvr_store *store, const char *camera,
+                                    const char *const *present, size_t count);
 bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
                             int64_t now);
 
@@ -398,6 +488,21 @@ bool knvr_store_set_verdict(knvr_store *store, int64_t finding,
  * run through `detector` for `camera`, and recording that it has. */
 bool knvr_store_swept(const knvr_store *store, const char *camera,
                       const char *detector, const char *segment, bool *done);
+bool knvr_store_add_sweep_frame(knvr_store *store, const char *camera,
+                                const char *detector, const char *segment,
+                                int64_t next, const knvr_finding *findings,
+                                size_t count, int repeat, size_t *stored);
+
+bool knvr_store_sweep_origin(knvr_store *store, const char *camera,
+                             const char *detector, int64_t *origin);
+
+/* A negative next frame denotes a completed segment. */
+bool knvr_store_sweep_cursor(knvr_store *store, const char *camera,
+                             const char *detector, const char *segment,
+                             int64_t *next, int64_t *visited);
+bool knvr_store_set_sweep_cursor(knvr_store *store, const char *camera,
+                                 const char *detector, const char *segment,
+                                 int64_t next);
 bool knvr_store_mark_swept(knvr_store *store, const char *camera,
                            const char *detector, const char *segment);
 

@@ -81,7 +81,7 @@ kilix-nvr service install
 | `kilix-nvr prune` | Apply retention. |
 | `kilix-nvr detector add\|set\|remove\|list` / `findings` / `sweep` | Attach custom detectors per camera (live, motion or sweep) and read what they found. |
 | `kilix-coral-install` | Optional USB Coral detector, downloaded and verified from upstream. |
-| `make && make test` | Build and run the C, shell and Python tests. |
+| `make && make test` | Build and run the C, shell and Python tests. The C build requires SQLite, zlib and libpng development headers. |
 
 Every option and the viewer details are in [docs/commands.md](docs/commands.md).
 
@@ -94,20 +94,21 @@ when you add the camera, and you can change any of them afterwards:
 | --- | --- | --- |
 | record | `off` / `stills` / `clips` / `continuous` / `motion` | **`continuous`** |
 | retain mode | `all` / `motion` / `active_objects` | `all` |
-| pre-roll | seconds, `continuous` only | 10 s |
 | motion detection | on / off (right-click a live tile to toggle) | **on** |
 | object detection | `off` / `always` / `on-view` | off |
 | object classes | any COCO labels | person + animals |
 | audio record | on / off | off |
 | audio detection | on / off | off |
 | zone map | a kilix-mask file | — |
-| decode size | W×H | camera's substream |
-| container | `mkv` / `mp4` / `mov` | `mkv` |
 | retain days | days this camera keeps | 14 |
 
 For a week of motion footage, use `kilix-nvr set front record=motion retain_days=7`.
 See [recording retention](docs/configuration.md#recording-retention) and
 [review severity](docs/zones-and-tracking.md#review-severity).
+
+**New cameras record continuously with motion enabled and 14 days of retention**
+when the recorder runs. Set `record=off` to disable footage recording.
+Clip pre-roll is fixed at ten seconds, subject to available footage.
 
 Object detection implies motion detection, which is its gate. Motion detection
 on its own is a complete configuration — events for movement, without ever
@@ -138,7 +139,7 @@ sound detection are supervised subprocesses on a fixed-size pipe, so the
 command can run locally or on another machine. Detections become tracks, a
 track's ground point is placed in a painted zone, and zone attributes decide
 whether it raises an event or suppresses one. Events live on disk by camera and
-timestamp, and SQLite is a rebuildable index over them. The reasons are in
+timestamp, and SQLite holds the event history and must be backed up with the media. The reasons are in
 [docs/design.md](docs/design.md) and [docs/zones-and-tracking.md](docs/zones-and-tracking.md).
 
 The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yolox run`. These commands verify existing runtimes without installing or changing selection. The recorder accepts all nine sound classes and continued sound refreshes its five-second event quiet interval. Sound can open an event without motion; preclusive motion zones still suppress object requests. Provider outages remain explicit, and the live view marks unavailable providers. Sound strips display PCM amplitude and therefore have no class-probability threshold line.
@@ -231,7 +232,7 @@ recorders. If the selected moment has expired, compare the displayed recording
 timestamp with the event time. Use `--config PATH` for another installation or
 `--inside` to use the current Kilix pane.
 
-The upper list shows motion thumbnails and gives person clips priority. The lower list shows the last hour of camera recordings on the wall and the full recording history when a camera is open. Scroll over either list independently. Tab switches the list controlled by the arrow keys.
+The upper list shows motion thumbnails and gives person clips priority. The lower list shows the last hour of camera recordings on the wall and the full recording history when a camera is open. Scroll over either list independently. Tab switches lists. Use Up/Down to select a row and Enter to open it.
 
 ## Manage cameras
 
@@ -250,7 +251,7 @@ kilix nvr camera apply
 ```
 
 Add prompts privately for the main and optional secondary RTSP URLs. New
-cameras start in view-only mode. Use `camera streams NAME` to replace URLs,
+policies enable continuous recording and motion with 14 days of retention. Use `camera streams NAME` to replace URLs,
 or `camera add NAME --existing` to adopt a camera already in kilix-rtsp.
 Scripts can supply URLs one per line on standard input with `--stdin`.
 Use `camera list --json` for an inventory without credentials.

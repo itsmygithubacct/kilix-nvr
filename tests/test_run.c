@@ -37,11 +37,51 @@ static bool test_the_name_is_composed_not_guessed(void)
     char name[128];
 
     CHECK(knvr_run_ring_name("sample-camera", name, sizeof(name)));
-    CHECK(strcmp(name, "kilix-nvr.sample-camera") == 0);
+    CHECK(name[0] != 0);
     /* Both sides call this, so a viewer looking for a camera it was told
      * about finds the ring the recorder made. */
     CHECK(!knvr_run_ring_name(NULL, name, sizeof(name)));
     CHECK(!knvr_run_ring_name("sample-camera", NULL, sizeof(name)));
+    return true;
+}
+
+static bool test_rings_belong_to_their_home(void)
+{
+    char homes[2][64] = {"/tmp/knvr-home-a-XXXXXX", "/tmp/knvr-home-b-XXXXXX"};
+    char names[2][KRTSP_FRAME_NAME_MAX];
+    krtsp_frame *rings[2] = {NULL, NULL};
+    const char *env = getenv("KILIX_NVR_HOME");
+    char *original = env != NULL ? strdup(env) : NULL;
+
+    for (int i = 0; i < 2; i++) {
+        CHECK(mkdtemp(homes[i]) != NULL);
+        CHECK(setenv("KILIX_NVR_HOME", homes[i], 1) == 0);
+        CHECK(knvr_run_ring_name("cam1", names[i], sizeof(names[i])));
+        if (i == 1) CHECK(strcmp(names[0], names[1]) != 0);
+        CHECK(krtsp_frame_init_shared(&rings[i], names[i], WIDTH, HEIGHT, 2));
+        memset(krtsp_frame_back(rings[i]), i + 1, krtsp_frame_size(rings[i]));
+        krtsp_frame_publish(rings[i], NULL);
+    }
+    for (int i = 0; i < 2; i++) {
+        char name[KRTSP_FRAME_NAME_MAX];
+        krtsp_frame *reader = NULL;
+        uint64_t sequence = 0;
+        CHECK(setenv("KILIX_NVR_HOME", homes[i], 1) == 0);
+        CHECK(knvr_run_ring_name("cam1", name, sizeof(name)));
+        CHECK(krtsp_frame_attach(&reader, name));
+        const uint8_t *frame = krtsp_frame_borrow(reader, &sequence, NULL);
+        CHECK(frame != NULL && frame[0] == i + 1);
+        krtsp_frame_release(reader);
+        krtsp_frame_free(reader);
+        krtsp_frame_free(rings[i]);
+        CHECK(rmdir(homes[i]) == 0);
+    }
+    if (original) {
+        CHECK(setenv("KILIX_NVR_HOME", original, 1) == 0);
+        free(original);
+    } else {
+        CHECK(unsetenv("KILIX_NVR_HOME") == 0);
+    }
     return true;
 }
 
@@ -66,6 +106,7 @@ static bool test_options_publish_by_default(void)
 /* A frame written by one process is the frame another one reads. */
 static bool test_another_process_reads_the_frames(void)
 {
+    char camera[64];
     char name[128];
     krtsp_frame *ring = NULL;
     uint8_t *back;
@@ -74,8 +115,11 @@ static bool test_another_process_reads_the_frames(void)
     int status = 0;
 
     /* Named for a camera that does not exist, so a live recorder's ring
-     * is never what this test attaches to. */
-    CHECK(knvr_run_ring_name("test-run-ring", name, sizeof(name)));
+     * is never what this test attaches to, and for this process, so a
+     * concurrent run of the same test cannot take or remove it either. */
+    (void)snprintf(camera, sizeof(camera), "test-run-ring-%ld",
+                   (long)getpid());
+    CHECK(knvr_run_ring_name(camera, name, sizeof(name)));
     CHECK(krtsp_frame_init_shared(&ring, name, WIDTH, HEIGHT, 2));
 
     size = krtsp_frame_size(ring);
@@ -128,16 +172,89 @@ static bool test_another_process_reads_the_frames(void)
     return true;
 }
 
+/*
+ * The recorder copies a frame into the public ring only while something
+ * is attached: nothing for an unwatched camera, the next frame once a
+ * reader attaches, every frame through a full attachment table, and
+ * nothing again after the last reader leaves.  The reader table is the
+ * full 30 entries; an attachment beyond it is refused rather than left
+ * uncounted, so a counted zero really means nobody is watching.
+ */
+static bool test_frames_are_copied_only_while_watched(void)
+{
+    enum { READERS = 31 };
+    static uint8_t frame[(size_t)WIDTH * HEIGHT * 4u];
+    char name[128];
+    krtsp_frame *ring = NULL;
+    krtsp_frame *readers[READERS] = {NULL};
+    size_t attached = 0u;
+    uint64_t published = 0u;
+    uint64_t dropped = 0u;
+    uint64_t sequence = 0u;
+    const uint8_t *seen;
+
+    CHECK(knvr_run_ring_name("test-run-idle", name, sizeof(name)));
+    CHECK(krtsp_frame_init_shared(&ring, name, WIDTH, HEIGHT, 2));
+    (void)memset(frame, 0x11, sizeof(frame));
+
+    /* Zero readers: the ring stays discoverable but nothing is copied. */
+    for (int i = 0; i < 5; i++) {
+        CHECK(!knvr_run_publish_frame(ring, frame));
+    }
+    krtsp_frame_stats(ring, &published, &dropped);
+    CHECK(published == 0u);
+
+    /* The first reader gets the very next frame. */
+    CHECK(krtsp_frame_attach(&readers[0], name));
+    attached = 1u;
+    CHECK(krtsp_frame_borrow(readers[0], &sequence, NULL) == NULL);
+    (void)memset(frame, 0x22, sizeof(frame));
+    CHECK(knvr_run_publish_frame(ring, frame));
+    seen = krtsp_frame_borrow(readers[0], &sequence, NULL);
+    CHECK(seen != NULL && seen[0] == 0x22 &&
+          seen[sizeof(frame) - 1u] == 0x22);
+    krtsp_frame_release(readers[0]);
+
+    /* Overflow: a full table keeps copying, and the attachment past it
+     * is refused instead of going uncounted. */
+    while (attached < READERS &&
+           krtsp_frame_attach(&readers[attached], name)) {
+        attached++;
+    }
+    CHECK(attached == READERS - 1u);
+    CHECK(knvr_run_publish_frame(ring, frame));
+
+    /* Every reader leaves, the final one last: copies stop again. */
+    for (size_t i = 1u; i < attached; i++) {
+        krtsp_frame_free(readers[i]);
+        readers[i] = NULL;
+    }
+    CHECK(knvr_run_publish_frame(ring, frame));
+    krtsp_frame_free(readers[0]);
+    readers[0] = NULL;
+    CHECK(!knvr_run_publish_frame(ring, frame));
+    krtsp_frame_stats(ring, &published, &dropped);
+    CHECK(published == 3u);
+
+    CHECK(!knvr_run_publish_frame(NULL, frame));
+    CHECK(!knvr_run_publish_frame(ring, NULL));
+    krtsp_frame_free(ring);
+    return true;
+}
+
 int main(void)
 {
     const struct {
         const char *name;
         bool (*function)(void);
     } tests[] = {
+        {"rings belong to their recorder home", test_rings_belong_to_their_home},
         {"the ring name is composed", test_the_name_is_composed_not_guessed},
         {"a run publishes by default", test_options_publish_by_default},
         {"another process reads the frames",
-         test_another_process_reads_the_frames}
+         test_another_process_reads_the_frames},
+        {"frames are copied only while watched",
+         test_frames_are_copied_only_while_watched}
     };
     size_t passed = 0u;
 

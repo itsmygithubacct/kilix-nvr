@@ -23,6 +23,43 @@ static size_t replay_motion(kmd_detector *detector, const uint8_t *frame,
 #define kmd_detect replay_motion
 #include "../src/knvr_view.c"
 #define CHECK(c) do { if (!(c)) { fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#c);return 1;} } while (0)
+/*
+ * A recorder copies into its ring only while somebody is attached, so a
+ * view whose ring went silent cannot judge a replacement by one instant
+ * borrow: nothing is published until its own probe is counted.  The
+ * probe keeps the candidate attached until it has a fresh frame.
+ */
+static int check_probe_holds_idle_ring(knvr_store *store)
+{
+    feed at;
+    char name[KRTSP_FRAME_NAME_MAX];
+    krtsp_frame *producer = NULL;
+    bool fresh = false;
+
+    memset(&at, 0, sizeof(at));
+    strcpy(at.name, "synthetic-probe");
+    at.frame = malloc((size_t)DECODE_W * DECODE_H * 4u);
+    CHECK(at.frame != NULL);
+    CHECK(krtsp_frame_init(&at.attached, DECODE_W, DECODE_H));
+    CHECK(knvr_run_ring_name(at.name, name, sizeof(name)));
+    CHECK(krtsp_frame_init_shared(&producer, name, DECODE_W, DECODE_H, 4));
+    for (int i = 0; i < 400 && !fresh; ++i) {
+        const struct timespec pause = {0, 10000000};
+        fresh = feed_step(&at, store);
+        (void)knvr_run_publish_frame(producer, replay_pixels);
+        (void)nanosleep(&pause, NULL);
+    }
+    CHECK(fresh);
+    CHECK(krtsp_frame_name(at.attached) != NULL &&
+          strcmp(krtsp_frame_name(at.attached),
+                 krtsp_frame_name(producer)) == 0);
+    feed_stop(&at);
+    CHECK(krtsp_frame_readers(producer) == 0u);
+    krtsp_frame_free(producer);
+    puts("ok view probe holds an idle replacement ring until it publishes");
+    return 0;
+}
+
 int main(void)
 {
     feed at;
@@ -48,6 +85,7 @@ int main(void)
     CHECK(at.sound_failed && at.detector_failed);
     CHECK(at.sound == NULL && at.detector == NULL && at.box_count == 0);
     for (size_t i = 0; i < KSD_CLASS_COUNT; ++i) CHECK(at.scores[i] == 0.0f);
+    CHECK(check_probe_holds_idle_ring(store) == 0);
     knvr_store_close(store);
     puts("ok view retains explicit outages for both providers");
     return 0;

@@ -55,6 +55,47 @@ pillow.whl 3.11 bee2a6db3a7242ea309aa7ee8e2780726fed67ff4e5b40169f2c940e7eb09227
 EOF
 )
 
+check_runtime() {
+  [ ! -e "$PREFIX" ] && [ ! -L "$PREFIX" ] && return 0
+  if [ -d "$PREFIX" ] && [ ! -L "$PREFIX" ]; then
+    if [ -f "$PREFIX/.kilix-coral-runtime" ] &&
+       [ ! -L "$PREFIX/.kilix-coral-runtime" ] &&
+       [ "$(cat "$PREFIX/.kilix-coral-runtime")" = kilix-coral-runtime-v1 ]; then
+      return 0
+    fi
+    # Recognise the manifest and layout written before the marker existed.
+    if [ -f "$PREFIX/PINS" ] && [ ! -L "$PREFIX/PINS" ] &&
+       [ -x "$PREFIX/detect" ] && [ -f "$PREFIX/detect.py" ] &&
+       [ -f "$PREFIX/cpu_model.tflite" ] && [ -d "$PREFIX/pylib" ]; then
+      for series in $PYTHON_SERIES; do
+        if printf '%s\n' "$PINS" | awk -v s="$series" '$2==s || $2=="any"' |
+           cmp -s -- "$PREFIX/PINS" -; then return 0; fi
+      done
+    fi
+  fi
+  die "refusing unrelated runtime directory: $PREFIX"
+}
+
+publish_runtime() (
+  local stage=$1 parent transaction
+  parent=$(dirname "$PREFIX")
+  mkdir -p -- "$parent"
+  exec 9<"$parent"
+  flock -x 9
+  check_runtime
+  transaction=$(mktemp -d -- "$parent/.kilix-coral-install.XXXXXXXX")
+  mv -- "$stage" "$transaction/new" || { rm -rf -- "$transaction"; return 1; }
+  if [ -e "$PREFIX" ]; then mv -T -- "$PREFIX" "$transaction/previous"; fi
+  if ! mv -T -- "$transaction/new" "$PREFIX"; then
+    if [ -e "$transaction/previous" ]; then mv -T -- "$transaction/previous" "$PREFIX"; fi
+    return 1
+  fi
+  rm -rf -- "$transaction"
+)
+
+# Allow offline tests to exercise the same publication operation as install.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+
 action=install service=0 udev=0
 for arg in "$@"; do
   case "$arg" in
@@ -70,7 +111,15 @@ done
 case "$PREFIX" in /*) ;; *) die "KILIX_CORAL_HOME must be absolute: $PREFIX" ;; esac
 [ "$(uname -m)" = x86_64 ] || die "only x86_64 is pinned; this machine is $(uname -m)"
 
+PREFIX=$(realpath -ms -- "$PREFIX")
+[ "$PREFIX" != / ] || die "the root directory is not a runtime"
+check_runtime
 if [ "$action" = uninstall ]; then
+  if [ -d "$(dirname "$PREFIX")" ]; then
+    exec 9<"$(dirname "$PREFIX")"
+    flock -x 9
+    check_runtime
+  fi
   rm -rf -- "$PREFIX"
   rm -f -- "$DROPIN"
   systemctl --user daemon-reload 2>/dev/null || true
@@ -158,15 +207,23 @@ reply=$("$stage/detect" --geometry 64x64 <"$work/frame" 2>"$work/selftest.log" |
 [ "$reply" = 480 ] || { cat "$work/selftest.log" >&2; die "self-test replied $reply bytes, expected 480"; }
 log "self-test: $(tr '\n' ' ' <"$work/selftest.log")"
 
-mkdir -p "$(dirname "$PREFIX")"
-rm -rf -- "$PREFIX.old"
-[ ! -e "$PREFIX" ] || mv -- "$PREFIX" "$PREFIX.old"
-mv -- "$stage" "$PREFIX"
-rm -rf -- "$PREFIX.old"
+printf '%s\n' kilix-coral-runtime-v1 >"$stage/.kilix-coral-runtime"
+publish_runtime "$stage"
 log "installed $PREFIX"
 
 if [ "$udev" = 1 ]; then
-  sudo install -m 0644 "$PREFIX/60-libedgetpu1-std.rules" "$UDEV_RULE"
+  pin=$(awk '$1=="libedgetpu.deb" {print $3; exit}' <<<"$PINS")
+  # Verify a private privileged copy, then install from those same bytes.
+  sudo sh -ceu '
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin
+    dir=$(mktemp -d /tmp/kilix-udev.XXXXXXXX)
+    cleanup() { rm -rf -- "$dir"; }
+    trap cleanup EXIT
+    cat >"$dir/runtime.deb"
+    printf "%s  %s\n" "$1" "$dir/runtime.deb" | sha256sum --strict -c -
+    dpkg-deb -x "$dir/runtime.deb" "$dir/package"
+    install -m 0644 "$dir/package/usr/lib/udev/rules.d/60-libedgetpu1-std.rules" "$2"
+  ' sh "$pin" "$UDEV_RULE" <"$deb"
   sudo udevadm control --reload-rules
   sudo udevadm trigger --subsystem-match=usb
   id -nG | tr ' ' '\n' | grep -qx plugdev || log "add yourself to plugdev: sudo adduser $USER plugdev (then log in again)"

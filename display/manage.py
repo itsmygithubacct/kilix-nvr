@@ -58,7 +58,7 @@ def main():
         if action == "list":
             sub.add_argument("--json", action="store_true")
     for action, helptext in (
-        ("add", "Register a view-only camera"),
+        ("add", "Register with continuous recording, motion on and 14 days of retention"),
         ("streams", "Replace main and optional substream URLs"),
         ("configure", "Save recording and detection settings"),
         ("remove", "Unregister camera; preserve footage"),

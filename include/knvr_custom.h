@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define KNVR_CUSTOM_WORDS_MAX 16
+#define KNVR_CUSTOM_WORDS_MAX (KOD_ARGV_MAX + 1)
 
 /*
  * The command for detector `name`: the words of KILIX_DETECTOR_<NAME>

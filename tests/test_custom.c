@@ -94,6 +94,21 @@ static bool test_attachments_round_trip(void)
     return true;
 }
 
+static bool test_detector_name_collision(void)
+{
+    knvr_config *config = NULL;
+    knvr_detector detector;
+    CHECK(fresh(&config, NULL));
+    CHECK(knvr_config_add(config, "cam1"));
+    knvr_detector_init(&detector, "cam1", "side-door");
+    CHECK(knvr_config_detector_add(config, &detector));
+    knvr_detector_init(&detector, "cam1", "side_door");
+    CHECK(!knvr_config_detector_add(config, &detector));
+    CHECK(strstr(knvr_config_error(config), "override") != NULL);
+    knvr_config_close(config);
+    return true;
+}
+
 static bool test_settings_refuse(void)
 {
     knvr_detector detector;
@@ -136,6 +151,33 @@ static bool test_command_resolution(void)
     CHECK(strcmp(argv[0], "python3") == 0);
     CHECK(strcmp(argv[2], "--fast") == 0);
     CHECK(argv[3] == NULL);
+    FILE *tool = fopen("build/test provider", "w");
+    CHECK(tool != NULL);
+    CHECK(fputs("#!/bin/sh\n"
+                "for expected in a b c d e f g h i j k l; do\n"
+                "  [ \"$1\" = \"$expected\" ] || exit 1\n  shift\ndone\n"
+                "if [ \"$1\" = --labels ]; then echo fixture; exit; fi\n"
+                "exec python3 tests/fixture_providers.py object\n", tool) >= 0);
+    CHECK(fclose(tool) == 0 && chmod("build/test provider", 0700) == 0);
+    const char *command = "'build/test provider' a b c d e f g h i j k l";
+    CHECK(setenv("KILIX_DETECTOR_LICENCE_PLATES", command, 1) == 0);
+    char labels[64];
+    knvr_custom_probe_labels("licence-plates", labels, sizeof(labels));
+    CHECK(strcmp(labels, "fixture") == 0);
+    CHECK(knvr_custom_command("licence-plates", storage, sizeof(storage), argv, KNVR_CUSTOM_WORDS_MAX));
+    kod_options options;
+    kod_detector *engine = NULL;
+    kod_options_init(&options);
+    options.argv = argv;
+    CHECK(kod_open(&engine, &options));
+    static uint8_t pixels[320 * 320 * 4];
+    kod_box boxes[KOD_BOX_MAX];
+    size_t seen = 0;
+    CHECK(kod_detect(engine, pixels, 320, 320, boxes, KOD_BOX_MAX, &seen));
+    CHECK(seen > 0);
+    kod_close(engine);
+    CHECK(setenv("KILIX_DETECTOR_LICENCE_PLATES", "a b c d e f g h i j k l m n", 1) == 0);
+    CHECK(!knvr_custom_command("licence-plates", storage, sizeof(storage), argv, KNVR_CUSTOM_WORDS_MAX));
     CHECK(unsetenv("KILIX_DETECTOR_LICENCE_PLATES") == 0);
 
     CHECK(knvr_custom_command("licence-plates", storage, sizeof(storage),
@@ -144,6 +186,33 @@ static bool test_command_resolution(void)
     CHECK(argv[1] == NULL);
     CHECK(!knvr_custom_command("../x", storage, sizeof(storage), argv,
                                KNVR_CUSTOM_WORDS_MAX));
+    return true;
+}
+
+static bool test_class_names(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_detector detector;
+    knvr_finding rows[2];
+    kod_box boxes[2] = {{.score = 1}, {.score = 1, .class_id = 1}};
+    size_t count = 0;
+    CHECK(fresh(&config, &store));
+    knvr_detector_init(&detector, "cam1", "fixture");
+    detector.mode = KNVR_DETECTOR_SWEEP;
+    CHECK(knvr_detector_set(&detector,
+        "labels=abcdefghijklmnopqrstuvwxyz01234X,abcdefghijklmnopqrstuvwxyz01234Y", NULL));
+    CHECK(knvr_custom_record(store, &detector, boxes, 2, 100, 32, 32, NULL, NULL) == 2);
+    CHECK(knvr_store_findings(store, "cam1", "fixture", rows, 2, &count));
+    CHECK(count == 2 && strcmp(rows[0].label, rows[1].label) != 0);
+    CHECK(setenv("KILIX_DETECTOR_FIXTURE", "python3 tools/kilix-coral-detect", 1) == 0);
+    knvr_custom_probe_labels("fixture", detector.labels, sizeof(detector.labels));
+    char last[32];
+    knvr_detector_label(&detector, 79, last, sizeof(last));
+    CHECK(strcmp(last, "toothbrush") == 0);
+    CHECK(unsetenv("KILIX_DETECTOR_FIXTURE") == 0);
+    knvr_store_close(store);
+    knvr_config_close(config);
     return true;
 }
 
@@ -402,6 +471,47 @@ static bool answered(knvr_custom *custom, knvr_store *store, size_t want)
 
 /* A shared detector goes to the camera that has waited longest, not to
  * whichever camera happens to be stepped first. */
+static bool test_provider_recovers(void)
+{
+    const char *failures[] = {"build/missing-provider", "/bin/false",
+                              "python3 -c __import__('sys').stdin.buffer.read(4096)"};
+    const char *names[] = {"cam1"};
+    uint8_t frame[32 * 32 * 4] = {0};
+    for (size_t i = 0; i < 3; ++i) {
+        knvr_config *config = NULL;
+        knvr_store *store = NULL;
+        knvr_detector policy;
+        knvr_custom *custom = NULL;
+        CHECK(fresh(&config, &store));
+        CHECK(knvr_config_add(config, names[0]));
+        knvr_detector_init(&policy, names[0], "fake");
+        CHECK(knvr_detector_set(&policy, "mode=live", NULL));
+        CHECK(knvr_config_detector_add(config, &policy));
+        CHECK(setenv("KILIX_DETECTOR_FAKE", failures[i], 1) == 0);
+        CHECK(knvr_custom_open(&custom, config, names, 1, 32, NULL));
+        usleep(100000);
+        knvr_custom_frame(custom, names[0], frame, 32, 32, NULL, 0, 100);
+        usleep(100000);
+        knvr_custom_poll(custom, store, false, NULL, NULL);
+        CHECK(use_fake_detector());
+        bool recovered = false;
+        for (int j = 0; j < 100 && !recovered; ++j) {
+            knvr_finding row;
+            size_t count = 0;
+            knvr_custom_frame(custom, names[0], frame, 32, 32, NULL, 0, 200+j);
+            knvr_custom_poll(custom, store, false, NULL, NULL);
+            CHECK(knvr_store_findings(store, names[0], "fake", &row, 1, &count));
+            recovered = count == 1;
+            usleep(30000);
+        }
+        CHECK(recovered);
+        knvr_custom_close(custom);
+        knvr_store_close(store);
+        knvr_config_close(config);
+    }
+    return true;
+}
+
 static bool test_shared_detector_takes_turns(void)
 {
     knvr_config *config = NULL;
@@ -550,6 +660,44 @@ static bool test_sweep_segments(void)
     return true;
 }
 
+static bool test_private_announcement(void)
+{
+    char directory[] = "/tmp/knvr-announce-XXXXXX";
+    char program[128], result[160], line[2048];
+    char *saved = strdup(getenv("PATH"));
+    knvr_finding finding = {.camera = "cam1", .label = "parcel",
+                            .detector = "fixture", .score = 0.75f};
+    FILE *file;
+
+    CHECK(saved != NULL && mkdtemp(directory) != NULL);
+    snprintf(program, sizeof(program), "%s/curl", directory);
+    snprintf(result, sizeof(result), "%s.out", program);
+    file = fopen(program, "w");
+    CHECK(file != NULL);
+    fputs("#!/bin/sh\n{ echo \"$*\"; /bin/cat; } > \"$0.part\"\n"
+          "/bin/mv \"$0.part\" \"$0.out\"\n", file);
+    CHECK(fclose(file) == 0 && chmod(program, 0700) == 0);
+    CHECK(setenv("KILIX_NVR_FRIGATE_URL", "https://example.invalid", 1) == 0);
+    CHECK(setenv("PATH", directory, 1) == 0);
+    knvr_custom_announce(&finding);
+    CHECK(setenv("PATH", saved, 1) == 0 && unsetenv("KILIX_NVR_FRIGATE_URL") == 0);
+    free(saved);
+    for (int i = 0; i < 200 && access(result, R_OK) != 0; i++) {
+        struct timespec delay = {0, 10000000};
+        nanosleep(&delay, NULL);
+    }
+    file = fopen(result, "r");
+    CHECK(file != NULL && fgets(line, sizeof(line), file) != NULL);
+    CHECK(strstr(line, "cam1") == NULL && strstr(line, "fixture") == NULL);
+    CHECK(fgets(line, sizeof(line), file) && strstr(line, "/api/events/cam1/parcel/create"));
+    CHECK(fgets(line, sizeof(line), file) && strstr(line, "fixture") && strstr(line, "0.75"));
+    fclose(file);
+    unlink(program);
+    unlink(result);
+    rmdir(directory);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -560,11 +708,15 @@ typedef struct test_case {
 int main(void)
 {
     static const test_case tests[] = {
+        {"private Frigate announcement", test_private_announcement},
         {"attachments round trip", test_attachments_round_trip},
+        {"detector override collision", test_detector_name_collision},
         {"settings refuse", test_settings_refuse},
         {"command resolution", test_command_resolution},
+        {"class names", test_class_names},
         {"findings store", test_findings_store},
         {"live frame to finding", test_live_frame_to_finding},
+        {"provider recovers", test_provider_recovers},
         {"shared detector takes turns", test_shared_detector_takes_turns},
         {"sweep segments", test_sweep_segments},
     };

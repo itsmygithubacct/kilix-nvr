@@ -330,6 +330,67 @@ static bool test_nonsense_is_refused(void)
     return true;
 }
 
+static bool test_unreadable_mask_is_preserved(void)
+{
+    const char payload[] = "incomplete mask";
+    const float polygon[] = {0,0, 1,0, 0,1};
+    char after[sizeof(payload)];
+    const char *reason = NULL;
+    FILE *file = fopen(MAP, "wb");
+    CHECK(file != NULL && fwrite(payload, 1, sizeof(payload), file) == sizeof(payload));
+    CHECK(fclose(file) == 0);
+    CHECK(!knvr_mask_paint_polygon(MAP, 1, polygon, 3, true, 32, 32, 1, NULL, &reason));
+    CHECK(reason != NULL);
+    file = fopen(MAP, "rb");
+    CHECK(file && fread(after, 1, sizeof(after), file) == sizeof(after));
+    CHECK(memcmp(payload, after, sizeof(after)) == 0 && fgetc(file) == EOF);
+    fclose(file);
+    remove(MAP);
+    return true;
+}
+
+static bool test_partial_edge_cells(void)
+{
+    const float polygon[] = {0,0, 1,0, 1,1, 0,1};
+    knvr_zones *zones = NULL;
+    (void)remove(MAP);
+    CHECK(knvr_mask_paint_polygon(MAP, 1, polygon, 4, true, 17, 13, 4, NULL, NULL));
+    CHECK(knvr_zones_load(&zones, MAP, 17, 13));
+    for (int x = 0; x < 17; ++x) {
+        CHECK(knvr_zones_at_point(zones, x, 0) == 1);
+        CHECK(knvr_zones_at_point(zones, x, 12) == 1);
+    }
+    for (int y = 0; y < 13; ++y) {
+        CHECK(knvr_zones_at_point(zones, 0, y) == 1);
+        CHECK(knvr_zones_at_point(zones, 16, y) == 1);
+    }
+    knvr_zones_free(zones);
+    (void)remove(MAP);
+    return true;
+}
+
+static bool test_zone_capacity(void)
+{
+    knvr_zones *zones = NULL;
+    uint8_t region = 0;
+    const char *reason = NULL;
+    char name[16];
+
+    (void)remove(MAP);
+    for (unsigned i = 1; i <= KMASK_REGION_MAX; ++i) {
+        (void)snprintf(name, sizeof(name), "zone%u", i);
+        CHECK(knvr_zones_define(MAP, name, 16, 16, 2, true, 0, &region, &reason));
+    }
+    CHECK(knvr_zones_load(&zones, MAP, 16, 16));
+    CHECK(knvr_zones_count(zones) == KMASK_REGION_MAX);
+    CHECK(knvr_zone_is_preclusive(zones, region));
+    CHECK(!knvr_zones_define(MAP, "extra", 16, 16, 1, false, 0, &region, &reason));
+    CHECK(reason != NULL);
+    knvr_zones_free(zones);
+    (void)remove(MAP);
+    return true;
+}
+
 int main(void)
 {
     const struct {
@@ -337,6 +398,9 @@ int main(void)
         bool (*function)(void);
     } tests[] = {
         {"a point lands in its zone", test_a_point_lands_in_its_zone},
+        {"preserve unreadable mask", test_unreadable_mask_is_preserved},
+        {"partial edge cells", test_partial_edge_cells},
+        {"zone capacity", test_zone_capacity},
         {"geometry is reconciled", test_geometry_is_reconciled},
         {"the ground point decides", test_the_ground_point_decides},
         {"inertia holds it back", test_inertia_holds_it_back},

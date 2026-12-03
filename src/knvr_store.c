@@ -13,6 +13,8 @@
 #include "knvr_sqlite.h"
 
 #include <stdio.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -27,6 +29,7 @@
 struct knvr_store {
     sqlite3 *db;
     char error[ERROR_MAX];
+    bool preview;
 };
 
 static bool fail_sqlite(knvr_store *store, const char *what)
@@ -54,8 +57,9 @@ const char *knvr_store_error(const knvr_store *store)
 static const char SCHEMA[] =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA foreign_keys=ON;"
+    "BEGIN IMMEDIATE;"
     "CREATE TABLE IF NOT EXISTS event ("
-    "  id INTEGER PRIMARY KEY,"
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  camera TEXT NOT NULL,"
     "  started INTEGER NOT NULL,"
     "  ended INTEGER NOT NULL DEFAULT 0,"
@@ -77,6 +81,9 @@ static const char SCHEMA[] =
     "  zone TEXT NOT NULL DEFAULT ''"
     ");"
     "CREATE INDEX IF NOT EXISTS detection_by_event ON detection(event);"
+    "CREATE TRIGGER IF NOT EXISTS detection_summary AFTER INSERT ON detection BEGIN "
+    "UPDATE event SET best_score=NEW.score,best_label=NEW.label "
+    "WHERE id=NEW.event AND best_score<NEW.score; END;"
     "CREATE TABLE IF NOT EXISTS media ("
     "  event INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,"
     "  kind TEXT NOT NULL,"
@@ -217,9 +224,33 @@ static bool migrate_review(sqlite3 *db)
                NULL, NULL, NULL) == SQLITE_OK;
 }
 
+static bool migrate_media(sqlite3 *db)
+{
+    sqlite3_stmt *index = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE "
+                                "type='index' AND name='media_identity'", -1,
+                           &index, NULL) != SQLITE_OK) return false;
+    int rc = sqlite3_step(index);
+    sqlite3_finalize(index);
+    if (rc == SQLITE_ROW) return true;
+    if (rc != SQLITE_DONE) return false;
+    return sqlite3_exec(db,
+        "DELETE FROM media WHERE rowid NOT IN "
+        "(SELECT MAX(rowid) FROM media GROUP BY event,kind,path);"
+        "CREATE UNIQUE INDEX IF NOT EXISTS media_identity ON media(event,kind,path);", NULL, NULL, NULL) == SQLITE_OK;
+}
+
 static bool migrate(sqlite3 *db)
 {
-    return knvr_sqlite_add_column(db, "detection", "track",
+    return migrate_media(db) &&
+           sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS sweep_clock (camera TEXT, "
+                        "detector TEXT, origin INTEGER NOT NULL, PRIMARY KEY(camera,detector))",
+                        NULL, NULL, NULL) == SQLITE_OK &&
+           knvr_sqlite_add_column(db, "swept", "next_frame",
+                                 "INTEGER NOT NULL DEFAULT -1") &&
+           knvr_sqlite_add_column(db, "swept", "visited",
+                                  "INTEGER NOT NULL DEFAULT 0") &&
+           knvr_sqlite_add_column(db, "detection", "track",
                                   "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "detection", "zone",
                                   "TEXT NOT NULL DEFAULT ''") &&
@@ -233,10 +264,17 @@ static bool migrate(sqlite3 *db)
 
 bool knvr_store_open(knvr_store **out, const char *path)
 {
+    return knvr_store_open_report(out, path, NULL, 0);
+}
+
+bool knvr_store_open_report(knvr_store **out, const char *path,
+                            char *error, size_t capacity)
+{
     knvr_store *store;
     char resolved[KNVR_PATH_MAX];
     char *message = NULL;
 
+    if (error && capacity) snprintf(error, capacity, "cannot open the event store");
     if (out == NULL) {
         return false;
     }
@@ -246,7 +284,9 @@ bool knvr_store_open(knvr_store **out, const char *path)
         return false;
     }
     if (path == NULL) {
-        if (!knvr_paths_state_file(resolved, sizeof(resolved), "events.db")) {
+        if (!knvr_paths_state_db(resolved, sizeof(resolved), "events.db")) {
+            if (error && capacity) snprintf(error, capacity,
+                "cannot open the event store: %s", strerror(errno));
             free(store);
             return false;
         }
@@ -254,6 +294,7 @@ bool knvr_store_open(knvr_store **out, const char *path)
     }
     if (sqlite3_open(path, &store->db) != SQLITE_OK) {
         (void)fail_sqlite(store, "cannot open the event store");
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;
@@ -267,15 +308,33 @@ bool knvr_store_open(knvr_store **out, const char *path)
                        "cannot prepare the event store: %s",
                        message != NULL ? message : "unknown");
         sqlite3_free(message);
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;
     }
-    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK ||
-        !migrate(store->db) ||
-        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-        (void)snprintf(store->error, sizeof(store->error),
-                       "cannot bring the event store up to date");
+    if (!migrate(store->db)) {
+        (void)fail_sqlite(store, "cannot bring the event store up to date");
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
+        sqlite3_close(store->db);
+        free(store);
+        return false;
+    }
+    /* Older databases used a reusable rowid. Preserve the high-water mark
+     * without rebuilding live tables or disturbing their foreign keys. */
+    if (sqlite3_exec(store->db,
+        "CREATE TABLE IF NOT EXISTS event_serial(slot INTEGER PRIMARY KEY, value INTEGER NOT NULL);"
+        "INSERT OR IGNORE INTO event_serial SELECT 1,MAX("
+        " COALESCE((SELECT MAX(id) FROM event),0),"
+        " COALESCE((SELECT MAX(event) FROM snapshot),0),"
+        " COALESCE((SELECT MAX(event) FROM finding),0)) "
+        "WHERE NOT EXISTS(SELECT 1 FROM event_serial WHERE slot=1);"
+        "CREATE TRIGGER IF NOT EXISTS advance_event_serial AFTER INSERT ON event BEGIN "
+        " UPDATE event_serial SET value=MAX(value,NEW.id) WHERE slot=1; END;"
+        "COMMIT;",
+        NULL, NULL, NULL) != SQLITE_OK) {
+        (void)fail_sqlite(store, "cannot initialize event numbering");
+        if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
         return false;
@@ -316,7 +375,7 @@ static bool find_open(knvr_store *store, const char *camera, int64_t *id)
     return found;
 }
 
-static bool open_event(
+static bool event_open_locked(
     knvr_store *store, const char *camera, knvr_trigger trigger,
     int64_t at, int64_t *event_id, const knvr_camera *policy)
 {
@@ -336,9 +395,10 @@ static bool open_event(
     }
     if (sqlite3_prepare_v2(
             store->db,
-            "INSERT INTO event (camera, started, trigger, motion_frames, severity, "
+            "INSERT INTO event (id, camera, started, trigger, motion_frames, severity, "
             "alert_labels, alert_zones, detection_labels, review_visible) "
-            "VALUES (?1, ?2, ?3, 1, 'detection', ?4, ?5, ?6, ?6='');",
+            "SELECT value+1, ?1, ?2, ?3, 1, 'detection', ?4, ?5, ?6, ?6='' "
+            "FROM event_serial WHERE slot=1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot open an event");
     }
@@ -357,6 +417,24 @@ static bool open_event(
         *event_id = sqlite3_last_insert_rowid(store->db);
     }
     return true;
+}
+
+/* One event, opened in a transaction of its own so its number is reserved
+ * from the serial and the insert together. */
+static bool open_event(knvr_store *store, const char *camera, knvr_trigger trigger,
+                       int64_t at, int64_t *event_id, const knvr_camera *policy)
+{
+    int64_t id = 0;
+    if (!store || !camera || !*camera) return false;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot reserve event writer");
+    if (event_open_locked(store, camera, trigger, at, &id, policy) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        if (event_id) *event_id = id;
+        return true;
+    }
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
 }
 
 bool knvr_store_event_open(knvr_store *store, const char *camera, knvr_trigger trigger,
@@ -474,22 +552,7 @@ bool knvr_store_add_detection(
         return fail_sqlite(store, "cannot record a detection");
     }
 
-    /* Carried on the event so the common query - "what was probably a
-     * person" - reads one table.  Only ever raised. */
-    if (sqlite3_prepare_v2(
-            store->db,
-            "UPDATE event SET best_score = ?2, best_label = ?3 "
-            "WHERE id = ?1 AND best_score < ?2;",
-            -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot record a detection");
-    }
-    (void)sqlite3_bind_int64(statement, 1, detection->event);
-    (void)sqlite3_bind_double(statement, 2, detection->score);
-    (void)sqlite3_bind_text(statement, 3, detection->label, -1,
-                            SQLITE_TRANSIENT);
-    ok = sqlite3_step(statement) == SQLITE_DONE;
-    sqlite3_finalize(statement);
-    return ok;
+    return true;
 }
 
 bool knvr_store_add_media(
@@ -512,7 +575,8 @@ bool knvr_store_add_media(
     if (sqlite3_prepare_v2(
             store->db,
             "INSERT INTO media (event, kind, path, bytes) "
-            "VALUES (?1, ?2, ?3, ?4);",
+            "VALUES (?1, ?2, ?3, ?4) ON CONFLICT(event,kind,path) "
+            "DO UPDATE SET bytes=excluded.bytes;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot record media");
     }
@@ -522,7 +586,7 @@ bool knvr_store_add_media(
     (void)sqlite3_bind_int64(statement, 4, bytes);
     ok = sqlite3_step(statement) == SQLITE_DONE;
     sqlite3_finalize(statement);
-    return ok;
+    return ok || fail_sqlite(store, "cannot register media");
 }
 
 /* -------------------------------- objects ------------------------------- */
@@ -675,7 +739,8 @@ bool knvr_store_objects(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading objects");
     if (count != NULL) {
         *count = total;
     }
@@ -719,6 +784,65 @@ bool knvr_store_motion_sample(knvr_store *store, const char *camera, int64_t at,
 bool knvr_store_pulse(knvr_store *store, const char *camera, int64_t at, float motion, float audio)
 {
     return knvr_store_motion_sample(store, camera, at, motion, audio, motion > 0.0f);
+}
+
+bool knvr_store_pulses(
+    knvr_store *store, const knvr_pulse_row *rows, size_t count)
+{
+    sqlite3_stmt *statement = NULL;
+    bool ok = true;
+
+    if (store == NULL || (rows == NULL && count > 0u)) {
+        return false;
+    }
+    if (count == 0u) {
+        return true;
+    }
+    /* A savepoint rather than BEGIN, so a batch also nests inside a
+     * caller's transaction. */
+    if (sqlite3_exec(store->db, "SAVEPOINT pulses", NULL, NULL, NULL) !=
+        SQLITE_OK) {
+        return fail_sqlite(store, "cannot begin the pulse batch");
+    }
+    if (sqlite3_prepare_v2(
+            store->db,
+            "INSERT INTO pulse (camera, at, motion, audio, has_regions) "
+            "VALUES (?1, ?2, ?3, ?4, ?5) "
+            "ON CONFLICT(camera, at) DO UPDATE SET "
+            "motion = MAX(pulse.motion, excluded.motion), "
+            "has_regions = MAX(COALESCE(pulse.has_regions,pulse.motion>0), excluded.has_regions), "
+            "audio = MAX(pulse.audio, excluded.audio);",
+            -1, &statement, NULL) != SQLITE_OK) {
+        ok = fail_sqlite(store, "cannot record the pulses");
+    }
+    for (size_t i = 0u; ok && i < count; i++) {
+        if (rows[i].camera == NULL || rows[i].camera[0] == '\0') {
+            (void)snprintf(store->error, sizeof(store->error),
+                           "a pulse has no camera");
+            ok = false;
+            break;
+        }
+        (void)sqlite3_bind_text(statement, 1, rows[i].camera, -1,
+                                SQLITE_TRANSIENT);
+        (void)sqlite3_bind_int64(statement, 2, rows[i].pulse.at);
+        (void)sqlite3_bind_double(statement, 3, (double)rows[i].pulse.motion);
+        (void)sqlite3_bind_double(statement, 4, (double)rows[i].pulse.audio);
+        (void)sqlite3_bind_int(statement, 5, rows[i].has_regions);
+        if (sqlite3_step(statement) != SQLITE_DONE) {
+            ok = fail_sqlite(store, "cannot record the pulses");
+        }
+        (void)sqlite3_reset(statement);
+    }
+    sqlite3_finalize(statement);
+    if (ok && sqlite3_exec(store->db, "RELEASE pulses", NULL, NULL, NULL) !=
+                  SQLITE_OK) {
+        ok = fail_sqlite(store, "cannot commit the pulse batch");
+    }
+    if (!ok) {
+        (void)sqlite3_exec(store->db, "ROLLBACK TO pulses", NULL, NULL, NULL);
+        (void)sqlite3_exec(store->db, "RELEASE pulses", NULL, NULL, NULL);
+    }
+    return ok;
 }
 
 bool knvr_store_pulse_series(
@@ -765,7 +889,8 @@ bool knvr_store_pulse_series(
         if (motion > out[bucket].motion) { out[bucket].motion = motion; }
         if (audio > out[bucket].audio) { out[bucket].audio = audio; }
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading pulse series");
     return true;
 }
 
@@ -798,15 +923,30 @@ static void read_event(sqlite3_stmt *statement, knvr_event *out)
                    label != NULL ? (const char *)label : "");
 }
 
-bool knvr_store_events(
+bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out)
+{
+    sqlite3_stmt *statement = NULL;
+    if (store == NULL || out == NULL) return false;
+    if (sqlite3_prepare_v2(store->db,
+            "SELECT id,camera,started,ended,trigger,motion_frames,best_score,best_label "
+            "FROM event WHERE id=?1", -1, &statement, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_int64(statement, 1, id);
+    bool found = sqlite3_step(statement) == SQLITE_ROW;
+    if (found) read_event(statement, out);
+    sqlite3_finalize(statement);
+    return found;
+}
+
+bool knvr_store_events_counted(
     const knvr_store *store, const knvr_query *query, knvr_event *out,
-    size_t capacity, size_t *count)
+    size_t capacity, size_t *count, size_t *matches)
 {
     knvr_store *mutable_store = (knvr_store *)store;
     knvr_query defaults;
     sqlite3_stmt *statement = NULL;
     size_t total = 0u;
 
+    if (matches) *matches = 0u;
     if (count != NULL) {
         *count = 0u;
     }
@@ -824,12 +964,12 @@ bool knvr_store_events(
             "(?7='' OR severity=?7) AND (?8=0 OR review_visible) AND "
             "(?1 = 0 OR started >= ?1) AND (?2 = 0 OR started <= ?2) AND "
             "(?3 = '' OR camera = ?3) AND best_score >= ?4 AND "
-            /* An object's zone column is a list, so membership is a
-             * bounded LIKE rather than equality. */
+            /* Include both delimiters for literal list membership. */
             "(?6 = '' OR EXISTS (SELECT 1 FROM object WHERE "
             "object.event = event.id AND "
-            "(',' || object.zone || ',') LIKE ('%,' || ?6 || ',%'))) "
-            "ORDER BY started DESC LIMIT ?5;",
+            "instr(',' || object.zone || ',', ',' || ?6 || ',') > 0)) "
+            "AND (?10 = 0 OR (started,id) < (?9,?10)) "
+            "ORDER BY started DESC, id DESC LIMIT ?5;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot query events");
     }
@@ -843,21 +983,32 @@ bool knvr_store_events(
     (void)sqlite3_bind_text(statement, 6, query->zone, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(statement, 7, query->severity, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(statement, 8, query->review_only);
+    sqlite3_bind_int64(statement, 9, query->before_started);
+    sqlite3_bind_int64(statement, 10, query->before_id);
     while (sqlite3_step(statement) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_event(statement, &out[total]);
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading events");
     if (count != NULL) {
-        *count = total;
+        *count = out == NULL ? 0u : (total < capacity ? total : capacity);
     }
+    if (matches) *matches = total;
     return true;
 }
 
-bool knvr_store_recent_detections(
-    const knvr_store *store, const char *camera, int64_t since,
+bool knvr_store_events(
+    const knvr_store *store, const knvr_query *query, knvr_event *out,
+    size_t capacity, size_t *count)
+{
+    return knvr_store_events_counted(store, query, out, capacity, count, NULL);
+}
+
+bool knvr_store_detections_between(
+    const knvr_store *store, const char *camera, int64_t since, int64_t until,
     knvr_detection *out, size_t capacity, size_t *count)
 {
     knvr_store *mutable_store = (knvr_store *)store;
@@ -877,7 +1028,7 @@ bool knvr_store_recent_detections(
             store->db,
             "SELECT d.event, d.at, d.label, d.score, d.x, d.y, d.w, d.h, "
             "d.track, d.zone, d.active FROM detection d JOIN event e ON d.event = e.id "
-            "WHERE e.camera = ?1 AND d.at >= ?2 AND d.w > 0 "
+            "WHERE e.camera = ?1 AND d.at >= ?2 AND d.at <= ?4 AND d.w > 0 "
             "ORDER BY d.at DESC LIMIT ?3;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot query recent detections");
@@ -885,6 +1036,7 @@ bool knvr_store_recent_detections(
     (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_int64(statement, 2, since);
     (void)sqlite3_bind_int(statement, 3, (int)capacity);
+    (void)sqlite3_bind_int64(statement, 4, until);
     while (sqlite3_step(statement) == SQLITE_ROW && total < capacity) {
         const unsigned char *label = sqlite3_column_text(statement, 2);
         const unsigned char *zone = sqlite3_column_text(statement, 9);
@@ -905,11 +1057,20 @@ bool knvr_store_recent_detections(
                        zone != NULL ? (const char *)zone : "");
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading recent detections");
     if (count != NULL) {
         *count = total;
     }
     return true;
+}
+
+bool knvr_store_recent_detections(
+    const knvr_store *store, const char *camera, int64_t since,
+    knvr_detection *out, size_t capacity, size_t *count)
+{
+    return knvr_store_detections_between(store, camera, since, INT64_MAX,
+                                         out, capacity, count);
 }
 
 bool knvr_store_detections(
@@ -956,11 +1117,20 @@ bool knvr_store_detections(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading detections");
     if (count != NULL) {
         *count = total;
     }
     return true;
+}
+
+knvr_media_status knvr_media_open(const knvr_media *media, int *fd)
+{
+    if (!fd || !media) return KNVR_MEDIA_ERROR;
+    *fd = open(media->path, O_RDONLY | O_CLOEXEC);
+    if (*fd >= 0) return KNVR_MEDIA_READY;
+    return errno == ENOENT || errno == ENOTDIR ? KNVR_MEDIA_EXPIRED : KNVR_MEDIA_ERROR;
 }
 
 bool knvr_store_media(
@@ -998,7 +1168,8 @@ bool knvr_store_media(
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading media");
     if (count != NULL) {
         *count = total;
     }
@@ -1007,53 +1178,69 @@ bool knvr_store_media(
 
 /* ------------------------------- retention ------------------------------ */
 
-/*
- * Unlink one event's media and drop the row.  The files go first: a row
- * removed before its files leaves footage nothing points at, which no
- * later prune will ever find.
- */
-static bool remove_event(
-    knvr_store *store, int64_t event_id, bool dry_run,
-    knvr_prune_result *result)
+/* Keep an immutable list across the database deletion. A rejected DELETE
+ * must leave file contents intact. On an unlink error roll the deletion
+ * back so the original paths remain available for the next run. */
+static bool retire_statement(knvr_store *store, const char *sql, int64_t value,
+                             const char *camera)
 {
-    sqlite3_stmt *statement = NULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(store->db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_int64(st, 1, value);
+    if (camera) sqlite3_bind_text(st, 2, camera, -1, SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
 
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT path, bytes FROM media WHERE event = ?1;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot read media");
+static bool retire_files(knvr_store *store, const char *stage, const char *drop,
+                         int64_t value, const char *camera, bool dry_run,
+                         knvr_prune_result *result)
+{
+    sqlite3 *db = store->db;
+    sqlite3_stmt *files = NULL;
+    if (sqlite3_exec(db, "SAVEPOINT retire", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot reserve retention batch");
+    bool ok = sqlite3_exec(db,
+        "CREATE TEMP TABLE IF NOT EXISTS retire_file(path TEXT, bytes INTEGER);"
+        "DELETE FROM retire_file;", NULL, NULL, NULL) == SQLITE_OK &&
+        retire_statement(store, stage, value, camera) &&
+        (dry_run || retire_statement(store, drop, value, camera)) &&
+        sqlite3_prepare_v2(db, "SELECT path,bytes FROM retire_file", -1,
+                           &files, NULL) == SQLITE_OK;
+    if (!ok) fail_sqlite(store, "cannot retire media");
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(files)) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(files, 0);
+        struct stat st;
+        if (lstat(path, &st) < 0) {
+            if (errno == ENOENT) continue;
+        } else if (dry_run || unlink(path) == 0) {
+            if (result) {
+                result->media_removed++;
+                result->bytes_freed += (uint64_t)st.st_size;
+            }
+            continue;
+        } else if (errno == ENOENT) {
+            continue;
+        }
+        snprintf(store->error, sizeof(store->error), "cannot remove media: %s", strerror(errno));
+        ok = false;
     }
-    (void)sqlite3_bind_int64(statement, 1, event_id);
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const unsigned char *path = sqlite3_column_text(statement, 0);
-        const int64_t bytes = sqlite3_column_int64(statement, 1);
+    sqlite3_finalize(files);
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) ok = fail_sqlite(store, "cannot read retention batch");
+    if (ok && sqlite3_exec(db, "RELEASE retire", NULL, NULL, NULL) == SQLITE_OK) return true;
+    (void)sqlite3_exec(db, "ROLLBACK TO retire; RELEASE retire", NULL, NULL, NULL);
+    return false;
+}
 
-        if (path != NULL && !dry_run) {
-            (void)unlink((const char *)path);
-        }
-        if (result != NULL) {
-            result->media_removed++;
-            result->bytes_freed += (uint64_t)(bytes > 0 ? bytes : 0);
-        }
-    }
-    sqlite3_finalize(statement);
-
-    if (!dry_run) {
-        /* detection and media cascade from the foreign key. */
-        if (sqlite3_prepare_v2(store->db, "DELETE FROM event WHERE id = ?1;",
-                               -1, &statement, NULL) != SQLITE_OK) {
-            return fail_sqlite(store, "cannot remove an event");
-        }
-        (void)sqlite3_bind_int64(statement, 1, event_id);
-        if (sqlite3_step(statement) != SQLITE_DONE) {
-            sqlite3_finalize(statement);
-            return fail_sqlite(store, "cannot remove an event");
-        }
-        sqlite3_finalize(statement);
-    }
-    if (result != NULL) {
-        result->events_removed++;
-    }
+static bool remove_event(knvr_store *store, int64_t event_id, bool dry_run,
+                         knvr_prune_result *result)
+{
+    if (!retire_files(store, "INSERT INTO retire_file SELECT path,bytes FROM media WHERE event=?1",
+                      "DELETE FROM event WHERE id=?1", event_id, NULL, dry_run, result))
+        return false;
+    if (result) result->events_removed++;
     return true;
 }
 
@@ -1080,6 +1267,22 @@ bool knvr_store_segment_activity(knvr_store *store, const char *camera, int64_t 
     return ok;
 }
 
+static const char PREVIEW_TABLE[] =
+    "CREATE TEMP TABLE IF NOT EXISTS prune_excluded(id INTEGER PRIMARY KEY);";
+
+bool knvr_store_begin_prune_preview(knvr_store *store)
+{
+    if (!store || sqlite3_exec(store->db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    store->preview = sqlite3_exec(store->db, PREVIEW_TABLE, NULL, NULL, NULL) == SQLITE_OK;
+    return store->preview;
+}
+
+static bool exclude_event(knvr_store *store, int64_t id)
+{
+    return retire_statement(store, "INSERT OR IGNORE INTO prune_excluded VALUES(?1)", id, NULL);
+}
+
 bool knvr_store_prune_age(
     knvr_store *store, const knvr_retention *rule, int64_t now,
     bool dry_run, knvr_prune_result *result)
@@ -1100,96 +1303,228 @@ bool knvr_store_prune_age(
     }
     cutoff = now - (int64_t)rule->days * 86400;
 
-    /* Collected before deleting: stepping a SELECT while DELETEing rows it
-     * is walking is the kind of thing that works until it does not. */
-    if (sqlite3_prepare_v2(
-            store->db,
-            "SELECT id FROM event WHERE ended > 0 AND ended < ?1 AND "
-            "(?2 = '' OR camera = ?2) ORDER BY started LIMIT ?3;",
-            -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot select expired events");
-    }
-    (void)sqlite3_bind_int64(statement, 1, cutoff);
-    (void)sqlite3_bind_text(statement, 2, rule->camera, -1,
-                            SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int(statement, 3,
-                           (int)(sizeof(doomed) / sizeof(doomed[0])));
-    while (sqlite3_step(statement) == SQLITE_ROW &&
-           count < sizeof(doomed) / sizeof(doomed[0])) {
-        doomed[count++] = sqlite3_column_int64(statement, 0);
-    }
-    sqlite3_finalize(statement);
-
-    for (size_t i = 0u; i < count; i++) {
-        if (!remove_event(store, doomed[i], dry_run, result)) {
-            return false;
+    int64_t cursor = 0;
+    do {
+        if (sqlite3_prepare_v2(store->db,
+                "SELECT id FROM event WHERE ended > 0 AND ended < ?1 "
+                "AND (?2='' OR camera=?2) AND id>?3 ORDER BY id LIMIT 512",
+                -1, &statement, NULL) != SQLITE_OK)
+            return fail_sqlite(store, "cannot select expired events");
+        sqlite3_bind_int64(statement, 1, cutoff);
+        sqlite3_bind_text(statement, 2, rule->camera, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(statement, 3, cursor);
+        count = 0;
+        while (sqlite3_step(statement) == SQLITE_ROW)
+            doomed[count++] = sqlite3_column_int64(statement, 0);
+        if (sqlite3_finalize(statement) != SQLITE_OK)
+            return fail_sqlite(store, "cannot read expired events");
+        for (size_t i = 0; i < count; i++) {
+            cursor = doomed[i];
+            if (!remove_event(store, cursor, dry_run, result) ||
+                (store->preview && !exclude_event(store, cursor))) return false;
         }
-    }
+    } while (count == sizeof(doomed) / sizeof(doomed[0]));
     return true;
 }
 
-bool knvr_store_prune_size(
-    knvr_store *store, uint64_t limit_bytes, bool dry_run,
-    knvr_prune_result *result)
+/* Whether the store already counts this file as an event's media. */
+static bool registered_path(knvr_store *store, const char *path, bool *found)
+{
+    sqlite3_stmt *statement = NULL;
+    int rc;
+
+    if (sqlite3_prepare_v2(store->db, "SELECT 1 FROM media WHERE path=?1 LIMIT 1",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot match media paths");
+    }
+    sqlite3_bind_text(statement, 1, path, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(statement);
+    sqlite3_finalize(statement);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        return fail_sqlite(store, "cannot match media paths");
+    }
+    *found = rc == SQLITE_ROW;
+    return true;
+}
+
+static bool prune_size_locked(
+    knvr_store *store, uint64_t limit_bytes, const knvr_size_files *files,
+    bool dry_run, knvr_prune_result *result, knvr_prune_result *files_result)
 {
     sqlite3_stmt *statement = NULL;
     uint64_t total = 0u;
+    knvr_prune_result local, local_files;
+    knvr_size_file *outside = NULL;
+    size_t outside_count = 0u, next_file = 0u;
+    bool ok = false;
 
-    if (result != NULL) {
-        (void)memset(result, 0, sizeof(*result));
-    }
+    if (result == NULL) result = &local;
+    if (files_result == NULL) files_result = &local_files;
+    (void)memset(result, 0, sizeof(*result));
+    (void)memset(files_result, 0, sizeof(*files_result));
     if (store == NULL) {
         return false;
     }
-    if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes), 0) FROM media;",
+    if (sqlite3_exec(store->db, PREVIEW_TABLE, NULL, NULL, NULL) != SQLITE_OK ||
+        (!store->preview && sqlite3_exec(store->db, "DELETE FROM prune_excluded",
+                                        NULL, NULL, NULL) != SQLITE_OK)) return false;
+    if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes), 0) FROM media "
+                                      "WHERE event NOT IN (SELECT id FROM prune_excluded);",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot measure the store");
     }
-    if (sqlite3_step(statement) == SQLITE_ROW) {
-        total = (uint64_t)sqlite3_column_int64(statement, 0);
+    if (sqlite3_step(statement) != SQLITE_ROW) {
+        sqlite3_finalize(statement);
+        return fail_sqlite(store, "cannot read archive size");
     }
+    total = (uint64_t)sqlite3_column_int64(statement, 0);
     sqlite3_finalize(statement);
+
+    /* The files outside the store - segments - are listed only now, under
+     * the lock, so two prunes cannot both count a file one of them has
+     * already deleted.  A file an event already owns is counted once. */
+    if (files != NULL && files->list != NULL) {
+        size_t kept = 0u;
+
+        if (!files->list(files->context, &outside, &outside_count)) {
+            free(outside);
+            (void)snprintf(store->error, sizeof(store->error),
+                           "cannot list recorded segments");
+            return false;
+        }
+        for (size_t i = 0u; i < outside_count; i++) {
+            bool owned = false;
+
+            if (!registered_path(store, outside[i].path, &owned)) {
+                free(outside);
+                return false;
+            }
+            if (!owned) {
+                outside[kept++] = outside[i];
+                total += outside[i].bytes;
+            }
+        }
+        outside_count = kept;
+    }
     if (total <= limit_bytes) {
+        free(outside);
         return true;
     }
 
-    /* Oldest first, one event at a time, stopping the moment the store is
-     * under the cap.  Deleting a batch and re-measuring would overshoot,
-     * and the footage removed past the cap is not recoverable. */
+    /* Oldest first, events and outside files on one timeline, one at a
+     * time, stopping the moment the store is under the cap.  Deleting a
+     * batch and re-measuring would overshoot, and the footage removed past
+     * the cap is not recoverable. */
     while (total > limit_bytes) {
         int64_t oldest = 0;
-        uint64_t before;
+        int64_t oldest_started = 0;
+        bool have_event = false;
+        uint64_t logical_bytes;
 
         if (sqlite3_prepare_v2(
-                store->db, "SELECT id FROM event ORDER BY started LIMIT 1;",
+                store->db, "SELECT id FROM event WHERE ended > 0 AND id NOT IN "
+                           "(SELECT id FROM prune_excluded) ORDER BY started,id LIMIT 1;",
                 -1, &statement, NULL) != SQLITE_OK) {
-            return fail_sqlite(store, "cannot select the oldest event");
+            (void)fail_sqlite(store, "cannot select the oldest event");
+            goto done;
         }
-        if (sqlite3_step(statement) != SQLITE_ROW) {
+        int next = sqlite3_step(statement);
+        if (next == SQLITE_ROW) {
+            oldest = sqlite3_column_int64(statement, 0);
+            have_event = true;
+        }
+        sqlite3_finalize(statement);
+        if (next != SQLITE_ROW && next != SQLITE_DONE) {
+            (void)fail_sqlite(store, "cannot select oldest event");
+            goto done;
+        }
+        if (have_event && next_file < outside_count) {
+            if (sqlite3_prepare_v2(store->db, "SELECT started FROM event WHERE id=?1",
+                                   -1, &statement, NULL) != SQLITE_OK) {
+                (void)fail_sqlite(store, "cannot date the oldest event");
+                goto done;
+            }
+            sqlite3_bind_int64(statement, 1, oldest);
+            next = sqlite3_step(statement);
+            if (next == SQLITE_ROW) oldest_started = sqlite3_column_int64(statement, 0);
             sqlite3_finalize(statement);
+            if (next != SQLITE_ROW) {
+                (void)fail_sqlite(store, "cannot date the oldest event");
+                goto done;
+            }
+        }
+        if (next_file < outside_count &&
+            (!have_event || outside[next_file].at < oldest_started)) {
+            const knvr_size_file *file = &outside[next_file++];
+
+            if (!dry_run && !files->remove(files->context, file)) {
+                if (errno != ENOENT) {
+                    const char *name = strrchr(file->path, '/');
+
+                    (void)snprintf(store->error, sizeof(store->error),
+                                   "cannot remove segment %.96s: %.64s",
+                                   name != NULL ? name + 1 : file->path, strerror(errno));
+                    goto done;
+                }
+                /* Gone already: its bytes are off the disk all the same. */
+            } else {
+                files_result->media_removed++;
+                files_result->bytes_freed += file->bytes;
+            }
+            total = file->bytes >= total ? 0u : total - file->bytes;
+            continue;
+        }
+        if (!have_event) {
             break;   /* nothing left to remove */
         }
-        oldest = sqlite3_column_int64(statement, 0);
-        sqlite3_finalize(statement);
 
-        before = result != NULL ? result->bytes_freed : 0u;
+        if (sqlite3_prepare_v2(store->db, "SELECT COALESCE(SUM(bytes),0) FROM media WHERE event=?",
+                               -1, &statement, NULL) != SQLITE_OK) goto done;
+        sqlite3_bind_int64(statement, 1, oldest);
+        int rc = sqlite3_step(statement);
+        logical_bytes = rc == SQLITE_ROW ? (uint64_t)sqlite3_column_int64(statement, 0) : 0;
+        sqlite3_finalize(statement);
+        if (rc != SQLITE_ROW) goto done;
         if (!remove_event(store, oldest, dry_run, result)) {
-            return false;
+            goto done;
         }
-        if (result != NULL) {
-            const uint64_t freed = result->bytes_freed - before;
+        {
+            const uint64_t freed = logical_bytes;
 
             total = freed >= total ? 0u : total - freed;
         }
-        if (dry_run) {
-            /* A dry run cannot shrink anything, so without this it would
-             * walk the whole store reporting every event as doomed. */
-            if (result == NULL || result->bytes_freed == before) {
-                break;
-            }
-        }
+        if (dry_run && !exclude_event(store, oldest)) goto done;
     }
-    return true;
+    ok = true;
+done:
+    free(outside);
+    return ok;
+}
+
+bool knvr_store_prune_size_files(knvr_store *store, uint64_t limit_bytes,
+                                 const knvr_size_files *files, bool dry_run,
+                                 knvr_prune_result *result,
+                                 knvr_prune_result *files_result)
+{
+    if (store == NULL) return false;
+    if (files != NULL && (files->list == NULL || files->remove == NULL)) return false;
+    if (store->preview)
+        return dry_run && prune_size_locked(store, limit_bytes, files, true, result,
+                                            files_result);
+    if (sqlite3_exec(store->db, dry_run ? "BEGIN" : "BEGIN IMMEDIATE",
+                     NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot start size prune");
+    if (prune_size_locked(store, limit_bytes, files, dry_run, result, files_result) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
+bool knvr_store_prune_size(knvr_store *store, uint64_t limit_bytes, bool dry_run,
+                           knvr_prune_result *result)
+{
+    return knvr_store_prune_size_files(store, limit_bytes, NULL, dry_run, result, NULL);
 }
 
 /* ------------------------------- snapshots ------------------------------ */
@@ -1279,7 +1614,8 @@ bool knvr_store_snapshots(
     while (found < capacity && sqlite3_step(statement) == SQLITE_ROW) {
         read_snapshot(statement, &out[found++]);
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading snapshots");
     if (count != NULL) {
         *count = found;
     }
@@ -1290,54 +1626,13 @@ bool knvr_store_prune_snapshots(
     knvr_store *store, const char *camera, int days, int64_t now,
     bool dry_run, knvr_prune_result *result)
 {
-    sqlite3_stmt *statement = NULL;
-
-    if (result != NULL) {
-        (void)memset(result, 0, sizeof(*result));
-    }
-    if (store == NULL || camera == NULL) {
-        return false;
-    }
-    if (days <= 0) {
-        return true;
-    }
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT path, bytes FROM snapshot "
-                           "WHERE camera = ?1 AND at < ?2;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot select expired snapshots");
-    }
-    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
-    while (sqlite3_step(statement) == SQLITE_ROW) {
-        const unsigned char *path = sqlite3_column_text(statement, 0);
-        const int64_t bytes = sqlite3_column_int64(statement, 1);
-
-        if (path != NULL && !dry_run) {
-            (void)unlink((const char *)path);
-        }
-        if (result != NULL) {
-            result->media_removed++;
-            result->bytes_freed += (uint64_t)(bytes > 0 ? bytes : 0);
-        }
-    }
-    sqlite3_finalize(statement);
-    if (dry_run) {
-        return true;
-    }
-    if (sqlite3_prepare_v2(store->db,
-                           "DELETE FROM snapshot WHERE camera = ?1 AND at < ?2;",
-                           -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(store, "cannot remove expired snapshots");
-    }
-    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_int64(statement, 2, now - (int64_t)days * 86400);
-    if (sqlite3_step(statement) != SQLITE_DONE) {
-        sqlite3_finalize(statement);
-        return fail_sqlite(store, "cannot remove expired snapshots");
-    }
-    sqlite3_finalize(statement);
-    return true;
+    if (result) memset(result, 0, sizeof(*result));
+    if (!store || !camera) return false;
+    if (days <= 0) return true;
+    return retire_files(store,
+        "INSERT INTO retire_file SELECT path,bytes FROM snapshot WHERE camera=?2 AND at<?1",
+        "DELETE FROM snapshot WHERE camera=?2 AND at<?1",
+        now - (int64_t)days * 86400, camera, dry_run, result);
 }
 
 bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
@@ -1364,7 +1659,8 @@ bool knvr_store_snapshot_cameras(const knvr_store *store, char (*out)[64],
         (void)snprintf(out[found++], 64, "%s",
                        name != NULL ? (const char *)name : "");
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading snapshot cameras");
     if (count != NULL) {
         *count = found;
     }
@@ -1405,9 +1701,13 @@ bool knvr_store_finding_repeats(const knvr_store *store,
     /* Both directions: a sweep can land behind what live already saw. */
     (void)sqlite3_bind_int64(statement, 4, finding->at - repeat);
     (void)sqlite3_bind_int64(statement, 5, finding->at + repeat);
-    *repeats = sqlite3_step(statement) == SQLITE_ROW;
-    sqlite3_finalize(statement);
-    return true;
+    const int status = sqlite3_step(statement);
+    *repeats = status == SQLITE_ROW;
+    if (sqlite3_finalize(statement) != SQLITE_OK) {
+        return fail_sqlite(mutable_store, "cannot finish reading finding repeats");
+    }
+    return status == SQLITE_ROW || status == SQLITE_DONE ||
+           fail_sqlite(mutable_store, "cannot read findings");
 }
 
 bool knvr_store_add_finding(knvr_store *store, const knvr_finding *finding,
@@ -1524,7 +1824,8 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
         }
         total++;
     }
-    sqlite3_finalize(statement);
+    if (sqlite3_finalize(statement) != SQLITE_OK)
+        return fail_sqlite(mutable_store, "cannot finish reading findings");
     if (count != NULL) {
         *count = total;
     }
@@ -1652,70 +1953,130 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
     return true;
 }
 
+bool knvr_store_prune_pulse(knvr_store *store, const char *camera, int64_t before)
+{
+    sqlite3_stmt *st = NULL;
+    if (!store || !camera || sqlite3_prepare_v2(store->db,
+            "DELETE FROM pulse WHERE camera=?1 AND at<?2", -1, &st, NULL) != SQLITE_OK)
+        return false;
+    sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, before);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok || fail_sqlite(store, "cannot prune pulse history");
+}
+
+bool knvr_store_prune_swept_before(knvr_store *store, const char *camera, int64_t before)
+{
+    sqlite3_stmt *st = NULL;
+    char cutoff[32];
+    struct tm local;
+    time_t at = (time_t)before;
+    if (!store || !camera || !localtime_r(&at, &local) ||
+        !strftime(cutoff, sizeof(cutoff), "%Y-%m-%d_%H.%M.%S", &local) ||
+        sqlite3_prepare_v2(store->db, "DELETE FROM swept WHERE camera=?1 AND segment<?2",
+                           -1, &st, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, cutoff, -1, SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok || fail_sqlite(store, "cannot prune sweep markers");
+}
+
+bool knvr_store_prune_swept_missing(knvr_store *store, const char *camera,
+                                    const char *const *present, size_t count)
+{
+    sqlite3_stmt *st = NULL;
+    bool ok;
+
+    if (!store || !camera || (count > 0u && !present)) return false;
+    if (sqlite3_exec(store->db,
+                     "SAVEPOINT swept_missing;"
+                     "CREATE TEMP TABLE IF NOT EXISTS swept_present(name TEXT PRIMARY KEY);"
+                     "DELETE FROM swept_present;", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot prune sweep markers");
+    ok = sqlite3_prepare_v2(store->db, "INSERT OR IGNORE INTO swept_present VALUES(?1)",
+                            -1, &st, NULL) == SQLITE_OK;
+    for (size_t i = 0u; ok && i < count; i++) {
+        sqlite3_reset(st);
+        sqlite3_bind_text(st, 1, present[i], -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(st) == SQLITE_DONE;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    if (ok) {
+        ok = sqlite3_prepare_v2(store->db,
+                                "DELETE FROM swept WHERE camera=?1 AND segment GLOB "
+                                "'[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9]"
+                                "[0-9][0-9][0-9]Z-*' AND segment NOT IN "
+                                "(SELECT name FROM swept_present)", -1, &st, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+        }
+        sqlite3_finalize(st);
+    }
+    if (ok && sqlite3_exec(store->db, "DELETE FROM swept_present; RELEASE swept_missing;",
+                           NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    (void)sqlite3_exec(store->db, "ROLLBACK TO swept_missing; RELEASE swept_missing;",
+                       NULL, NULL, NULL);
+    return fail_sqlite(store, "cannot prune sweep markers");
+}
+
 bool knvr_store_prune_swept(knvr_store *store, const char *camera, int days,
                             int64_t now)
 {
-    sqlite3_stmt *statement = NULL;
-
-    if (store == NULL || camera == NULL) {
-        return false;
-    }
-    if (days <= 0) {
-        return true;
-    }
-    /* Sweep progress for segments retention has already taken.  Segment
-     * names are local start times, so they compare as strings. */
-    {
-        char cutoff[32];
-        const time_t limit = (time_t)(now - (int64_t)days * 86400);
-        struct tm local;
-
-        if (localtime_r(&limit, &local) != NULL &&
-            strftime(cutoff, sizeof(cutoff), "%Y-%m-%d_%H.%M.%S", &local) > 0u &&
-            sqlite3_prepare_v2(store->db,
-                               "DELETE FROM swept WHERE camera = ?1 AND "
-                               "segment < ?2;",
-                               -1, &statement, NULL) == SQLITE_OK) {
-            (void)sqlite3_bind_text(statement, 1, camera, -1,
-                                    SQLITE_TRANSIENT);
-            (void)sqlite3_bind_text(statement, 2, cutoff, -1,
-                                    SQLITE_TRANSIENT);
-            (void)sqlite3_step(statement);
-            sqlite3_finalize(statement);
-        }
-    }
-    return true;
+    return store && camera && (days <= 0 ||
+           knvr_store_prune_swept_before(store, camera, now - (int64_t)days * 86400));
 }
 
 bool knvr_store_swept(const knvr_store *store, const char *camera,
                       const char *detector, const char *segment, bool *done)
 {
-    knvr_store *mutable_store = (knvr_store *)store;
-    sqlite3_stmt *statement = NULL;
+    int64_t next, visited;
+    if (done == NULL) { return false; }
+    *done = false;
+    if (!knvr_store_sweep_cursor((knvr_store *)store, camera, detector, segment,
+                                 &next, &visited)) { return false; }
+    *done = next < 0;
+    return true;
+}
 
-    if (done != NULL) {
-        *done = false;
-    }
-    if (store == NULL || camera == NULL || detector == NULL ||
-        segment == NULL || done == NULL) {
+bool knvr_store_sweep_cursor(knvr_store *store, const char *camera,
+                             const char *detector, const char *segment,
+                             int64_t *next, int64_t *visited)
+{
+    sqlite3_stmt *statement = NULL;
+    if (!store || !camera || !detector || !segment || !next || !visited) {
         return false;
     }
-    if (sqlite3_prepare_v2(store->db,
-                           "SELECT 1 FROM swept WHERE camera = ?1 AND "
-                           "detector = ?2 AND segment = ?3;",
+    if (sqlite3_prepare_v2(store->db, "SELECT next_frame,visited FROM swept "
+                           "WHERE camera=?1 AND detector=?2 AND segment=?3;",
                            -1, &statement, NULL) != SQLITE_OK) {
-        return fail_sqlite(mutable_store, "cannot read sweep progress");
+        return fail_sqlite(store, "cannot read sweep cursor");
     }
-    (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
-    (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
-    *done = sqlite3_step(statement) == SQLITE_ROW;
-    sqlite3_finalize(statement);
-    return true;
+    sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(statement);
+    *next = rc == SQLITE_ROW ? sqlite3_column_int64(statement, 0) : 0;
+    *visited = rc == SQLITE_ROW ? sqlite3_column_int64(statement, 1) : 0;
+    if (sqlite3_finalize(statement) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot finish reading sweep cursor");
+    }
+    return rc == SQLITE_DONE || rc == SQLITE_ROW || fail_sqlite(store, "cannot read sweep cursor");
 }
 
 bool knvr_store_mark_swept(knvr_store *store, const char *camera,
                            const char *detector, const char *segment)
+{
+    return knvr_store_set_sweep_cursor(store, camera, detector, segment, -1);
+}
+
+bool knvr_store_set_sweep_cursor(knvr_store *store, const char *camera,
+                                 const char *detector, const char *segment,
+                                 int64_t next)
 {
     sqlite3_stmt *statement = NULL;
     int status;
@@ -1725,15 +2086,87 @@ bool knvr_store_mark_swept(knvr_store *store, const char *camera,
         return false;
     }
     if (sqlite3_prepare_v2(store->db,
-                           "INSERT OR IGNORE INTO swept (camera, detector, "
-                           "segment) VALUES (?1, ?2, ?3);",
+                           "INSERT INTO swept (camera,detector,segment,next_frame,visited) "
+                           "VALUES (?1,?2,?3,?4,strftime('%s','now')) "
+                           "ON CONFLICT(camera,detector,segment) DO UPDATE SET "
+                           "next_frame=excluded.next_frame,visited=excluded.visited;",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot record sweep progress");
     }
     (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 2, detector, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 3, segment, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(statement, 4, next);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     return status == SQLITE_DONE || fail_sqlite(store, "cannot record sweep progress");
+}
+
+bool knvr_store_add_sweep_frame(knvr_store *store, const char *camera,
+                                const char *detector, const char *segment,
+                                int64_t next, const knvr_finding *findings,
+                                size_t count, int repeat, size_t *stored)
+{
+    if (!store || !stored || (!findings && count)) { return false; }
+    *stored = 0;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        return fail_sqlite(store, "cannot start sweep frame");
+    }
+    size_t inserted = 0;
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; ++i) {
+        bool added = false;
+        ok = knvr_store_add_finding(store, &findings[i], repeat, &added);
+        if (added) { ++inserted; }
+    }
+    if (ok && knvr_store_set_sweep_cursor(store, camera, detector, segment, next) &&
+        sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) {
+        *stored = inserted;
+        return true;
+    }
+    (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
+bool knvr_store_sweep_origin(knvr_store *store, const char *camera,
+                             const char *detector, int64_t *origin)
+{
+    if (!store || !camera || !detector || !origin) { return false; }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(store->db, "INSERT OR IGNORE INTO sweep_clock VALUES (?1,?2,?3)",
+                           -1, &stmt, NULL) != SQLITE_OK) { return false; }
+    sqlite3_bind_text(stmt, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, detector, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, *origin);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE ||
+        sqlite3_prepare_v2(store->db, "SELECT origin FROM sweep_clock WHERE camera=?1 AND detector=?2",
+                           -1, &stmt, NULL) != SQLITE_OK) { return false; }
+    sqlite3_bind_text(stmt, 1, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, detector, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) { *origin = sqlite3_column_int64(stmt, 0); }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW;
+}
+
+bool knvr_store_add_manual_finding(knvr_store *store, const knvr_finding *finding,
+                                   int64_t *id)
+{
+    if (store == NULL || finding == NULL || id == NULL) return false;
+    *id = 0;
+    if (sqlite3_exec(store->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot begin manual finding");
+    bool ok = knvr_store_add_finding(store, finding, 0, NULL);
+    int64_t row = knvr_store_last_id(store);
+    if (ok) ok = knvr_store_set_verdict(store, row, "agree", "", finding->at);
+    if (ok && sqlite3_exec(store->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        ok = fail_sqlite(store, "cannot commit manual finding");
+    if (!ok) {
+        (void)sqlite3_exec(store->db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    *id = row;
+    return true;
 }

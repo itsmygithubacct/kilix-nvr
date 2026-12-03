@@ -18,6 +18,7 @@
 #include "knvr_clip.h"
 #include "knvr_custom.h"
 #include "knvr_detect.h"
+#include "knvr_listen.h"
 #include "knvr_paths.h"
 #include "knvr_relay.h"
 #include <errno.h>
@@ -31,8 +32,11 @@
 #include "kilix_rtsp.h"
 #include "kilix_sound_detect.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -115,6 +119,9 @@ typedef struct camera_run {
      */
     uint8_t *offered;
     int64_t offered_at;
+    int64_t offered_event;
+    bool offered_still_saved;
+    double offered_snapshot_score;
     /*
      * An exclusive lock on this camera, held for the run.
      *
@@ -134,6 +141,8 @@ typedef struct camera_run {
     krtsp_frame *ring;
 
     int64_t event_id;
+    int64_t event_started;
+    bool event_store_failed;
     /* Which tracks were alive at the last update, so the ones that are no
      * longer can be released from the zone table.  Its slots are finite,
      * and a recorder that never frees one runs for a week and then loses
@@ -149,6 +158,11 @@ typedef struct camera_run {
     float motion_peak;
     bool has_regions;
     float sound_peak;
+    /* A completed second, waiting for the pass's single commit. */
+    knvr_pulse staged;
+    bool pulse_staged;
+    bool staged_regions;
+    bool prepared;          /* claimed, with its URLs resolved */
     bool still_saved;
     bool rendered;
     /* Best kept score this event has a snapshot for; 0 before the first. */
@@ -167,14 +181,20 @@ typedef struct camera_run {
     pid_t clipper;
     int64_t clip_event;
     char clip_path[KNVR_PATH_MAX];
-    int64_t clip_queue[CLIP_QUEUE_MAX];
+    knvr_event clip_queue[CLIP_QUEUE_MAX];
     size_t clip_queued;
+    int64_t clip_check_ms;
     uint32_t clips_cut;
     uint32_t clips_dropped;
 
     /* Held for the lifetime of the watch: knvr_watch_options keeps the
      * pointers rather than copying them. */
     char url[KRTSP_URL_MAX];
+    int start_delay;
+    int64_t start_retry_ms;
+    bool archive_pending;
+    int archive_delay;
+    int64_t archive_retry_ms;
     char record_url[KRTSP_URL_MAX];
     char record_dir[KNVR_PATH_MAX];
     char mask_path[KNVR_PATH_MAX];
@@ -186,6 +206,7 @@ typedef struct camera_run {
     char sound_input[KNVR_PATH_MAX];
     char sound_log[KNVR_PATH_MAX];
     char classify_log[KNVR_PATH_MAX];
+    krtsp_tls_relay *sound_relay;
 } camera_run;
 
 void knvr_run_options_init(knvr_run_options *options)
@@ -199,12 +220,19 @@ void knvr_run_options_init(knvr_run_options *options)
 
 bool knvr_run_ring_name(const char *camera, char *out, size_t size)
 {
-    if (camera == NULL || out == NULL) {
+    char home[KNVR_PATH_MAX];
+    struct stat info;
+    int n;
+
+    if (camera == NULL || out == NULL || !knvr_paths_home(home, sizeof(home)) ||
+        stat(home, &info) != 0) {
         return false;
     }
     /* Composed in one place so a viewer and a recorder cannot disagree
      * about what a camera's ring is called. */
-    return snprintf(out, size, "kilix-nvr.%s", camera) > 0;
+    n = snprintf(out, size, "kilix-nvr.%jx.%jx.%jx.%s", (uintmax_t)geteuid(),
+                 (uintmax_t)info.st_dev, (uintmax_t)info.st_ino, camera);
+    return n > 0 && (size_t)n < size;
 }
 
 /* --------------------------- starting a camera --------------------------- */
@@ -212,6 +240,40 @@ bool knvr_run_ring_name(const char *camera, char *out, size_t size)
 static bool is_rtsp(const char *url)
 {
     return strncmp(url, "rtsp://", 7) == 0 || strncmp(url, "rtsps://", 8) == 0;
+}
+
+static bool resolve_url(const char *name, bool prefer_sub, char *out,
+                        size_t size)
+{
+    krtsp_config *config = NULL;
+    char error[256];
+    bool found = false;
+
+    if (!krtsp_config_load(&config, NULL, error, sizeof(error))) {
+        int line;
+        if (sscanf(error, "line %d:", &line) == 1)
+            (void)fprintf(stderr, "kilix-nvr: invalid cameras.conf at line %d\n", line);
+        else
+            (void)fprintf(stderr, "kilix-nvr: %s\n", error);
+        return false;
+    }
+    for (size_t i = 0u; i < krtsp_config_camera_count(config); i++) {
+        const krtsp_camera *camera = krtsp_config_camera_at(config, i);
+        const char *url;
+
+        if (camera == NULL || strcmp(camera->name, name) != 0) {
+            continue;
+        }
+        url = krtsp_camera_url(camera, prefer_sub ? KRTSP_TIER_SUB : KRTSP_TIER_MAIN);
+        if (url != NULL && strlen(url) < size) {
+            (void)snprintf(out, size, "%s", url);
+            found = true;
+        }
+        break;
+    }
+    krtsp_config_free(config);
+    if (!found) (void)fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n", name);
+    return found;
 }
 
 /*
@@ -224,7 +286,7 @@ static bool is_rtsp(const char *url)
 static bool start_listener(camera_run *run)
 {
     ksd_options sound_options;
-    const char *source = run->record_url;
+    char sound_url[KRTSP_URL_MAX];
 
     if (run->sound != NULL) {
         return true;
@@ -242,19 +304,59 @@ static bool start_listener(camera_run *run)
     }
     /* The main stream, which is where the audio is: substreams frequently
      * carry none at all. */
-    if (is_rtsp(source) && krtsp_url_has_userinfo(source)) {
-        krtsp_args_request request;
-        char leaf[KNVR_NAME_MAX + 24];
-        snprintf(leaf, sizeof(leaf), "%s-audio.ffconcat", run->name);
-        krtsp_args_request_init(&request);
-        request.url = source;
-        request.legacy_timeout_flag = krtsp_ffmpeg_needs_legacy_timeout("ffmpeg");
-        if (!knvr_paths_state_file(run->sound_input, sizeof(run->sound_input), leaf) ||
-            !krtsp_write_input_file(&request, run->sound_input)) return false;
-        source = run->sound_input;
-        sound_options.rtsp_manifest = true;
+    if (run->record_url[0] != '\0') {
+        /* The relay's copy when one runs, so the camera serves one stream. */
+        (void)snprintf(sound_url, sizeof(sound_url), "%s", run->record_url);
+    } else if (!resolve_url(run->name, false, sound_url, sizeof(sound_url))) {
+        return false;
     }
-    return ksd_open(&run->sound, source, &sound_options);
+    {
+        char error[320];
+
+        if (knvr_listener_open(&run->sound, &run->sound_relay, sound_url,
+                               &sound_options, error, sizeof(error))) {
+            return true;
+        }
+        if (error[0] != '\0' && run->sound_restarts == 0u) {
+            (void)fprintf(stderr, "kilix-nvr: %s: sound: %s\n", run->name,
+                          error);
+        }
+        return false;
+    }
+}
+
+bool knvr_listener_open(ksd_listener **listener, krtsp_tls_relay **relay,
+                        const char *url, const ksd_options *options,
+                        char *error, size_t capacity)
+{
+    krtsp_tls_policy tls;
+    char relayed[KRTSP_URL_MAX + 64];
+
+    *relay = NULL;
+    if (capacity > 0u) {
+        error[0] = '\0';
+    }
+    krtsp_tls_policy_for_url(url, &tls);
+    if (krtsp_tls_needs_relay(url, &tls)) {
+        if (!krtsp_tls_relay_start(relay, url, &tls, relayed,
+                                   sizeof(relayed), error, capacity)) {
+            return false;
+        }
+        url = relayed;
+    }
+    if (!ksd_open(listener, url, options)) {
+        krtsp_tls_relay_stop(*relay);
+        *relay = NULL;
+        return false;
+    }
+    return true;
+}
+
+void knvr_listener_close(ksd_listener *listener, krtsp_tls_relay *relay)
+{
+    /* The provider's FFmpeg first, then the relay it was reading. */
+    ksd_close(listener);
+    krtsp_tls_relay_stop(relay);
 }
 
 /*
@@ -272,11 +374,13 @@ static bool camera_claim(camera_run *run)
 
     if (snprintf(leaf, sizeof(leaf), "%s.lock", run->name) < 0 ||
         !knvr_paths_state_file(path, sizeof(path), leaf)) {
-        return true;   /* cannot lock: recording matters more than the guard */
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot resolve camera lock\n", run->name);
+        return false;
     }
     run->lock_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (run->lock_fd < 0) {
-        return true;
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot open camera lock: %s\n", run->name, strerror(errno));
+        return false;
     }
     if (flock(run->lock_fd, LOCK_EX | LOCK_NB) != 0) {
         char holder[64] = "";
@@ -315,20 +419,110 @@ static void camera_stop(camera_run *run)
 {
     knvr_watch_stop(run->watch);
     free(run->offered);
-    ksd_close(run->sound);
+    knvr_listener_close(run->sound, run->sound_relay);
     knvr_tracker_free(run->tracker);
     knvr_zones_free(run->zones);
     /* The producer owns the object, so it unlinks it: a ring left behind
      * by a dead recorder is a viewer attaching to frames that stopped. */
     krtsp_frame_free(run->ring);
-    if (run->sound_input[0]) unlink(run->sound_input);
     camera_release(run);
     (void)memset(run, 0, sizeof(*run));
 }
 
+static int64_t monotonic_ms(void);
+
+/* The camera's segment directory, made if it is missing. */
+static bool record_dir_ready(camera_run *run)
+{
+    char segments[KNVR_PATH_MAX];
+    int length;
+
+    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) {
+        return false;
+    }
+    length = snprintf(run->record_dir, sizeof(run->record_dir), "%s/%s",
+                      segments, run->name);
+    return length > 0 && (size_t)length < sizeof(run->record_dir) &&
+           knvr_paths_mkdirs(run->record_dir);
+}
+
+static void archive_step(camera_run *run)
+{
+    if (!run->archive_pending || monotonic_ms() < run->archive_retry_ms) {
+        return;
+    }
+    if (record_dir_ready(run)) {
+        run->options.record_dir = run->record_dir;
+        if (knvr_watch_start_archive(run->watch, run->record_url, &run->options)) {
+            run->archive_pending = false;
+            return;
+        }
+    }
+    if (run->archive_delay == 0) {
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot start archive; retrying\n", run->name);
+        run->archive_delay = 1;
+    } else if (run->archive_delay < 60) {
+        run->archive_delay *= 2;
+        if (run->archive_delay > 60) run->archive_delay = 60;
+    }
+    run->archive_retry_ms = monotonic_ms() + run->archive_delay * 1000;
+}
+
+/*
+ * Claim a camera and find its streams, before any of them is opened: the
+ * relay, if one runs, is built from every prepared camera and rewrites
+ * these URLs to its own.  A camera that fails here is prepared again on
+ * its retry, reading the camera directly.
+ */
+static bool camera_prepare(camera_run *run, knvr_store *store, const knvr_camera *policy)
+{
+    (void)memset(run, 0, sizeof(*run));
+    run->lock_fd = -1;
+    run->policy = *policy;
+    (void)snprintf(run->name, sizeof(run->name), "%.*s",
+                   (int)sizeof(run->name) - 1, policy->name);
+
+    if (!camera_claim(run)) {
+        return false;
+    }
+    if (!resolve_url(run->name, true, run->url, sizeof(run->url))) {
+        camera_release(run);
+        return false;
+    }
+    /* The main stream for the archive and the audio, the substream for
+     * motion: full-quality footage without decoding it. */
+    if (!resolve_url(run->name, false, run->record_url, sizeof(run->record_url))) {
+        (void)snprintf(run->record_url, sizeof(run->record_url), "%s", run->url);
+    }
+    /* Anything this camera left open belongs to a previous run: an event
+     * with no end time never appears in a query bounded by when it
+     * finished, so a crash must not leave one behind. */
+    if (!knvr_store_close_stale(store, run->name, (int64_t)time(NULL))) {
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot close stale events\n", run->name);
+        camera_release(run);
+        return false;
+    }
+    run->prepared = true;
+    return true;
+}
+
+/* Start a prepared camera.  A failure keeps the claim and the URLs, so the
+ * retry starts the same camera the same way. */
 static bool camera_start(camera_run *run, const knvr_run_options *options)
 {
     const knvr_camera *policy = &run->policy;
+    camera_run keep = *run;
+
+    (void)memset(run, 0, sizeof(*run));
+    run->lock_fd = keep.lock_fd;
+    run->policy = keep.policy;
+    run->relay = keep.relay;
+    run->prepared = keep.prepared;
+    run->start_delay = keep.start_delay;
+    run->start_retry_ms = keep.start_retry_ms;
+    (void)memcpy(run->name, keep.name, sizeof(run->name));
+    (void)memcpy(run->url, keep.url, sizeof(run->url));
+    (void)memcpy(run->record_url, keep.record_url, sizeof(run->record_url));
     knvr_watch_options_init(&run->options);
     /* A camera told not to watch is decoded and recorded and not
      * differenced, which is what makes `motion=off` cost something less
@@ -341,28 +535,6 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
                               "ffmpeg.log")) {
         run->options.log_path = run->log_path;
     }
-    /* `clips` captures continuously as well: pre-roll cannot be invented
-     * after the fact, so the ten seconds before an event exist only if
-     * something was already recording.  What differs is retention - the
-     * segments go early and the clips keep the camera's days. */
-    if (policy->record == KNVR_RECORD_CONTINUOUS || policy->record == KNVR_RECORD_MOTION ||
-        policy->record == KNVR_RECORD_CLIPS) {
-        char segments[KNVR_PATH_MAX];
-
-        /* The main stream for the archive, the substream for motion:
-         * full-quality footage without decoding it. */
-        run->options.record_url = run->record_url;
-        if (knvr_paths_subdir(segments, sizeof(segments), "segments") &&
-            snprintf(run->record_dir, sizeof(run->record_dir), "%s/%s",
-                     segments, run->name) > 0) {
-            (void)mkdir(run->record_dir, 0700);
-            run->options.record_dir = run->record_dir;
-            /* Matroska, measured: pcm_alaw survives -c copy untouched,
-             * which mp4 cannot promise. */
-            run->options.segment_seconds = 60;
-            run->options.record_audio = policy->audio;
-        }
-    }
     if (policy->mask[0] != '\0') {
         char masks[KNVR_PATH_MAX];
 
@@ -372,22 +544,40 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
             run->options.mask_path = run->mask_path;
         }
     }
-    if (!knvr_watch_start(&run->watch, run->url, &run->options)) {
-        (void)fprintf(stderr, "kilix-nvr: %s: %s\n", run->name,
-                      knvr_watch_error(run->watch) != NULL
-                          ? knvr_watch_error(run->watch)
-                          : "could not start the camera");
+    /* One stream for both: the decoder's FFmpeg writes the segments too,
+     * so the camera serves one session.  A separate main stream gets its
+     * own copying process, started and retried on its own. */
+    const bool records = policy->record == KNVR_RECORD_CONTINUOUS ||
+                         policy->record == KNVR_RECORD_MOTION ||
+                         policy->record == KNVR_RECORD_CLIPS;
+    const bool shared = records && strcmp(run->record_url, run->url) == 0 &&
+                        record_dir_ready(run);
+    if (records) {
+        run->options.segment_seconds = 60;
+        run->options.record_audio = policy->audio;
+    }
+    if (shared) {
+        run->options.record_dir = run->record_dir;
+    }
+    char startup_error[160];
+    if (!knvr_watch_start_with_error(&run->watch, run->url, &run->options,
+                                     startup_error, sizeof(startup_error))) {
+        (void)fprintf(stderr, "kilix-nvr: %s: %s\n", run->name, startup_error);
         knvr_watch_stop(run->watch);
         run->watch = NULL;
-        camera_release(run);
         return false;
+    }
+    if (records && !shared) {
+        /* record_url was resolved when the camera was prepared, and is the
+         * relay's copy when one runs. */
+        run->archive_pending = true;
+        archive_step(run);
     }
     run->offered = malloc((size_t)knvr_watch_width(run->watch) *
                           (size_t)knvr_watch_height(run->watch) * 4u);
     if (run->offered == NULL) {
         knvr_watch_stop(run->watch);
         run->watch = NULL;
-        camera_release(run);
         return false;
     }
     {
@@ -426,10 +616,10 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
      * camera's ring, which is the promise the name makes and the runner
      * could not keep until the ring could say who was reading it.
      */
-    run->detects = policy->detect == KNVR_DETECT_ALWAYS;
-    run->on_view = policy->detect == KNVR_DETECT_ON_VIEW;
+    run->detects = policy->motion && policy->detect == KNVR_DETECT_ALWAYS;
+    run->on_view = policy->motion && policy->detect == KNVR_DETECT_ON_VIEW;
     if (options->publish) {
-        char ring[KNVR_NAME_MAX + 32];
+        char ring[KRTSP_FRAME_NAME_MAX];
 
         if (knvr_run_ring_name(run->name, ring, sizeof(ring)) &&
             !krtsp_frame_init_shared(&run->ring, ring,
@@ -448,6 +638,27 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
 }
 
 /* ------------------------------- one frame ------------------------------- */
+
+bool knvr_run_publish_frame(krtsp_frame *ring, const uint8_t *frame)
+{
+    uint8_t *back;
+    size_t size;
+    bool dropped = false;
+
+    /* Attachment is counted in the ring's full reader table, and an
+     * attachment it cannot record is refused, so zero means unwatched. */
+    if (ring == NULL || frame == NULL || krtsp_frame_readers(ring) == 0u) {
+        return false;
+    }
+    back = krtsp_frame_back(ring);
+    size = krtsp_frame_size(ring);
+    if (back == NULL || size == 0u) {
+        return false;
+    }
+    (void)memcpy(back, frame, size);
+    krtsp_frame_publish(ring, &dropped);
+    return true;
+}
 
 /* BGRA to a binary PPM.  The one format both feh and the review browser
  * open without a decoder, which is what a still saved at three in the
@@ -469,43 +680,104 @@ static bool write_ppm(const char *path, const uint8_t *bgra, int width,
     return fclose(file) == 0;
 }
 
-static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
-                        float motion, bool has_regions)
+/*
+ * Close the second being accumulated and stage it for flush_pulses().
+ *
+ * Not committed here: this runs inside a camera's step, on the one thread
+ * that steps every camera, and a commit waits for a WAL sync - so each
+ * camera's motion, frame publication and detector submission would wait
+ * on storage for every camera before it.  A camera that completes another
+ * second before the pass commits (a pass longer than a second) writes the
+ * older one on its own rather than lose it.
+ */
+static void stage_pulse(camera_run *run, knvr_store *store)
 {
-    if (run->second && now != run->second) {
-        (void)knvr_store_motion_sample(store, run->name, run->second, run->motion_peak,
-                                       run->sound_peak, run->has_regions);
-        run->motion_peak = 0.0f;
-        run->sound_peak = 0.0f;
-        run->has_regions = false;
+    if (run->pulse_staged) {
+        (void)knvr_store_motion_sample(store, run->name, run->staged.at,
+                                       run->staged.motion, run->staged.audio,
+                                       run->staged_regions);
+    }
+    run->staged.at = run->second;
+    run->staged.motion = run->motion_peak;
+    run->staged.audio = run->sound_peak;
+    run->staged_regions = run->has_regions;
+    run->pulse_staged = true;
+    run->motion_peak = 0.0f;
+    run->sound_peak = 0.0f;
+    run->has_regions = false;
+}
+
+static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
+                        float motion, float audio, bool has_regions)
+{
+    if (run->second != 0 && run->second != now) {
+        stage_pulse(run, store);
     }
     run->second = now;
-    if (motion > run->motion_peak) { run->motion_peak = motion; }
+    if (motion > run->motion_peak) run->motion_peak = motion;
+    if (audio > run->sound_peak) run->sound_peak = audio;
     run->has_regions |= has_regions;
 }
 
+/*
+ * Commit every camera's staged second together, once per pass: one WAL
+ * sync for all of them rather than one each.  A failure is reported when
+ * it starts and when it clears, not once per second.
+ */
+static void flush_pulses(camera_run *runs, size_t count, knvr_store *store)
+{
+    static bool failing;
+    knvr_pulse_row rows[32];
+    size_t used = 0u;
+    bool ok = true;
+
+    for (size_t i = 0u; i <= count; i++) {
+        if (i < count && runs[i].pulse_staged) {
+            rows[used].camera = runs[i].name;
+            rows[used].pulse = runs[i].staged;
+            rows[used].has_regions = runs[i].staged_regions;
+            used++;
+            runs[i].pulse_staged = false;
+        }
+        if (used == sizeof(rows) / sizeof(rows[0]) ||
+            (i == count && used > 0u)) {
+            ok = knvr_store_pulses(store, rows, used) && ok;
+            used = 0u;
+        }
+    }
+    if (!ok && !failing) {
+        const char *error = knvr_store_error(store);
+
+        (void)fprintf(stderr, "kilix-nvr: cannot record activity: %s\n",
+                      error != NULL ? error : "unknown error");
+    } else if (ok && failing) {
+        (void)fprintf(stderr, "kilix-nvr: recording activity again\n");
+    }
+    failing = !ok;
+}
+
 static void save_still(knvr_store *store, camera_run *run,
-                       const uint8_t *frame)
+                       int64_t event, bool *saved, const uint8_t *frame)
 {
     char directory[KNVR_PATH_MAX];
     char path[KNVR_PATH_MAX];
 
     /* One per event, not one per detection: twenty stills of the same
      * person crossing the same yard is a directory nobody reads. */
-    if (run->still_saved || run->event_id == 0) {
+    if (*saved || event == 0) {
         return;
     }
     if (!knvr_paths_subdir(directory, sizeof(directory), "media")) {
         return;
     }
     if (snprintf(path, sizeof(path), "%s/%s-%lld.ppm", directory, run->name,
-                 (long long)run->event_id) < 0) {
+                 (long long)event) < 0) {
         return;
     }
     if (write_ppm(path, frame, knvr_watch_width(run->watch),
                   knvr_watch_height(run->watch))) {
-        (void)knvr_store_add_media(store, run->event_id, "still", path);
-        run->still_saved = true;
+        (void)knvr_store_add_media(store, event, "still", path);
+        *saved = true;
     }
 }
 
@@ -516,6 +788,7 @@ static void save_still(knvr_store *store, camera_run *run,
  * the event got.
  */
 static void save_snapshot(knvr_store *store, camera_run *run,
+                          int64_t event, double *best_score,
                           const kod_box *seen, size_t detections, int64_t at)
 {
     const int width = knvr_watch_width(run->watch);
@@ -525,7 +798,7 @@ static void save_snapshot(knvr_store *store, camera_run *run,
     size_t best = 0u;
     uint8_t *copy;
 
-    if (run->event_id == 0 || run->offered == NULL || detections == 0u) {
+    if (event == 0 || run->offered == NULL || detections == 0u) {
         return;
     }
     for (size_t i = 1u; i < detections; i++) {
@@ -533,7 +806,7 @@ static void save_snapshot(knvr_store *store, camera_run *run,
             best = i;
         }
     }
-    if ((double)seen[best].score <= run->snapshot_score) {
+    if ((double)seen[best].score <= *best_score) {
         return;
     }
     if (!knvr_paths_subdir(directory, sizeof(directory), "snapshots")) {
@@ -551,18 +824,18 @@ static void save_snapshot(knvr_store *store, camera_run *run,
                            2, i == best ? 0x30e070u : 0xe0c030u);
     }
     (void)memset(&shot, 0, sizeof(shot));
-    shot.event = run->event_id;
+    shot.event = event;
     shot.at = at;
     shot.score = (double)seen[best].score;
     (void)snprintf(shot.camera, sizeof(shot.camera), "%s", run->name);
     (void)snprintf(shot.label, sizeof(shot.label), "%s",
                    kod_label(seen[best].class_id));
     if (snprintf(shot.path, sizeof(shot.path), "%s/%s-%lld.png", directory,
-                 run->name, (long long)run->event_id) <
+                 run->name, (long long)event) <
             (int)sizeof(shot.path) &&
         knvr_png_write_bgra(shot.path, copy, width, height) &&
         knvr_store_put_snapshot(store, &shot)) {
-        run->snapshot_score = shot.score;
+        *best_score = shot.score;
     }
     free(copy);
 }
@@ -610,7 +883,33 @@ static bool camera_detects(const camera_run *run)
  * a second to under 5 - including the cameras nothing was moving in,
  * because they were all queued behind one model.
  */
-static bool offer_detections(camera_run *run, kod_detector *detector,
+/* At most one crop batch is owned by this worker. Its frame belongs to
+ * the submitting camera until the main thread collects or cancels it. */
+typedef struct detector_job {
+    pthread_t thread;
+    atomic_bool finished;
+    bool active;
+    bool ok;
+    kod_detector *detector;
+    const uint8_t *frame;
+    int width, height;
+    kod_rect crops[KOD_REGION_MAX];
+    size_t crop_count;
+    kod_box boxes[KOD_BOX_MAX];
+    size_t count;
+} detector_job;
+
+static void *detect_batch(void *context)
+{
+    detector_job *job = context;
+    job->ok = kod_detect_regions(job->detector, job->frame, job->width, job->height,
+                                 job->crops, job->crop_count, job->boxes,
+                                 KOD_BOX_MAX, &job->count);
+    atomic_store(&job->finished, true);
+    return NULL;
+}
+
+static bool offer_detections(camera_run *run, kod_detector *detector, detector_job *job,
                              const uint8_t *frame, const knvr_box *boxes,
                              size_t count)
 {
@@ -636,17 +935,23 @@ static bool offer_detections(camera_run *run, kod_detector *detector,
     if (crop_count == 0u) {
         return false;
     }
-    if (!kod_offer(detector, frame, knvr_watch_width(run->watch),
-                   knvr_watch_height(run->watch), crops, crop_count)) {
-        return false;
-    }
-    /* Kept because the still belongs to the frame the model was shown,
-     * not to whatever has arrived by the time it answers. */
     (void)memcpy(run->offered, frame,
                  (size_t)knvr_watch_width(run->watch) *
                      (size_t)knvr_watch_height(run->watch) * 4u);
+    run->offered_event = run->event_id;
+    run->offered_still_saved = run->still_saved;
+    run->offered_snapshot_score = run->snapshot_score;
     run->offered_at = (int64_t)time(NULL);
-    return true;
+    job->frame = run->offered;
+    job->width = knvr_watch_width(run->watch);
+    job->height = knvr_watch_height(run->watch);
+    job->detector = detector;
+    job->crop_count = crop_count;
+    memcpy(job->crops, crops, crop_count * sizeof(*crops));
+    atomic_store(&job->finished, false);
+    job->active = pthread_create(&job->thread, NULL, detect_batch, job) == 0;
+    if (!job->active) (void)fprintf(stderr, "kilix-nvr: cannot start inference worker\n");
+    return job->active;
 }
 
 /* Whether a track's best score has reached the camera's threshold. */
@@ -763,7 +1068,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
             continue;
         }
         (void)memset(&row, 0, sizeof(row));
-        row.event = run->event_id;
+        row.event = run->offered_event;
         row.track = object->id;
         (void)snprintf(row.camera, sizeof(row.camera), "%s", run->name);
         (void)snprintf(row.label, sizeof(row.label), "%s",
@@ -776,6 +1081,16 @@ static void apply_detections(camera_run *run, knvr_store *store,
         (void)snprintf(row.zone, sizeof(row.zone), "%.*s",
                        KNVR_STORE_LABEL_MAX - 1, zone_of[zone_count - 1u]);
         (void)knvr_store_put_object(store, &row);
+        if (hit.loitering && !hit.loiter_reported && object->misses == 0) {
+            knvr_detection dwell = {.event = row.event, .at = at, .track = row.track,
+                                    .score = row.score, .x = object->box.x, .y = object->box.y,
+                                    .w = object->box.w, .h = object->box.h};
+            (void)snprintf(dwell.label, sizeof(dwell.label), "loiter");
+            (void)snprintf(dwell.zone, sizeof(dwell.zone), "%.*s",
+                           (int)sizeof(dwell.zone) - 1, row.zone);
+            if (knvr_store_add_detection(store, &dwell))
+                knvr_zones_mark_loiter(run->zones, row.track);
+        }
     }
     for (size_t d = 0u; d < detections; d++) {
         knvr_detection record;
@@ -788,7 +1103,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
         }
         counted[counted_count++] = seen[d];
         (void)memset(&record, 0, sizeof(record));
-        record.event = run->event_id;
+        record.event = run->offered_event;
         record.at = at;
         (void)snprintf(record.label, sizeof(record.label), "%s",
                        knvr_detect_label(box.class_id));
@@ -816,19 +1131,35 @@ static void apply_detections(camera_run *run, knvr_store *store,
     }
     if (counted_count > 0u) run->bird_active_until = at + BIRDSEYE_ACTIVE_SECONDS;
     if (counted_count > 0u && run->policy.record != KNVR_RECORD_OFF) {
-        save_still(store, run, run->offered);
-        save_snapshot(store, run, counted, counted_count, at);
+        const bool current = run->event_id == run->offered_event;
+        bool *saved = current ? &run->still_saved : &run->offered_still_saved;
+        double *score = current ? &run->snapshot_score : &run->offered_snapshot_score;
+        save_still(store, run, run->offered_event, saved, run->offered);
+        save_snapshot(store, run, run->offered_event, score, counted, counted_count, at);
     }
 }
 
-static void listen(camera_run *run, knvr_store *store, bool verbose)
+static bool event_write(camera_run *run, knvr_store *store, bool ok)
+{
+    if (!ok && !run->event_store_failed) {
+        const char *error = knvr_store_error(store);
+        (void)fprintf(stderr, "kilix-nvr: %s: event storage failed: %s\n",
+                      run->name, error != NULL ? error : "write failed");
+    } else if (ok && run->event_store_failed) {
+        (void)fprintf(stderr, "kilix-nvr: %s: event storage recovered\n", run->name);
+    }
+    run->event_store_failed = !ok;
+    return ok;
+}
+
+static float listen(camera_run *run, knvr_store *store, bool verbose)
 {
     ksd_event heard[KSD_CLASS_COUNT];
     size_t count = 0u;
 
     if (run->sound == NULL) {
         if (!run->wants_sound || time(NULL) < run->sound_retry_at) {
-            return;
+            return 0.0f;
         }
         if (!start_listener(run)) {
             if (run->sound_restarts == 0u)
@@ -841,12 +1172,9 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
             }
             run->sound_retry_at = time(NULL) + run->sound_backoff;
             run->sound_restarts++;
-            return;
+            return 0.0f;
         }
-        if (run->sound_restarts > 0u && verbose) {
-            (void)printf("  %s: listening again\n", run->name);
-        }
-        return;
+        return 0.0f;
     }
     if (!ksd_step(run->sound, heard, KSD_CLASS_COUNT, &count)) {
         if (ksd_error(run->sound) != NULL) {
@@ -857,8 +1185,9 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
                 (void)fprintf(stderr, "kilix-nvr: %s: %s; retrying\n",
                               run->name, ksd_error(run->sound));
             }
-            ksd_close(run->sound);
+            knvr_listener_close(run->sound, run->sound_relay);
             run->sound = NULL;
+            run->sound_relay = NULL;
             run->sound_backoff = run->sound_backoff > 0
                                      ? run->sound_backoff * 2
                                      : SOUND_RETRY_MIN;
@@ -868,14 +1197,15 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
             run->sound_retry_at = time(NULL) + run->sound_backoff;
             run->sound_restarts++;
         }
-        return;
+        return 0.0f;
     }
     /* It answered, so whatever was wrong is over and the next outage
      * starts from the short delay again. */
     run->sound_backoff = 0;
-    if (ksd_level(run->sound) > run->sound_peak) {
-        run->sound_peak = ksd_level(run->sound);
+    if (run->sound_restarts > 0u && verbose) {
+        (void)printf("  %s: listening again\n", run->name);
     }
+    run->sound_restarts = 0u;
     for (size_t h = 0u; h < count; h++) {
         knvr_detection record;
         const int64_t at = (int64_t)time(NULL);
@@ -883,8 +1213,9 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
         /* A sound with nothing moving still deserves an event: a noise in
          * the dark is exactly what a motion gate cannot see. */
         if (run->event_id == 0 &&
-            knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_SOUND, at,
-                                  &run->event_id)) {
+            event_write(run, store, knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_SOUND, at,
+                                  &run->event_id))) {
+            run->event_started = at;
             run->last_motion = (time_t)at;
             run->still_saved = false;
             run->snapshot_score = 0.0;
@@ -904,6 +1235,7 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
                          record.score);
         }
     }
+    return ksd_level(run->sound);
 }
 
 /*
@@ -913,69 +1245,80 @@ static void listen(camera_run *run, knvr_store *store, bool verbose)
  * slot for the next one in the same pass, so a queue of two events does
  * not take two spare iterations to drain.
  */
-static void clips_step(camera_run *run, knvr_store *store, bool verbose)
+static void clip_failed(camera_run *run, int64_t id, const char *reason)
 {
-    knvr_query query;
-    knvr_event events[16];
-    size_t count = 0u;
+    run->clips_dropped++;
+    (void)fprintf(stderr, "kilix-nvr: %s: clip for event %lld failed: %s\n",
+                  run->name, (long long)id, reason);
+}
 
+static void enqueue_clip(camera_run *run, int64_t ended)
+{
+    if (run->policy.record != KNVR_RECORD_CLIPS) return;
+    if (run->clip_queued == CLIP_QUEUE_MAX) {
+        clip_failed(run, run->event_id, "queue full");
+        return;
+    }
+    knvr_event *event = &run->clip_queue[run->clip_queued++];
+    event->id = run->event_id;
+    event->started = run->event_started;
+    event->ended = ended;
+    _Static_assert(sizeof(event->camera) >= sizeof(run->name), "camera name fits clip queue");
+    memcpy(event->camera, run->name, sizeof(run->name));
+}
+
+static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool draining)
+{
     if (run->clipper > 0) {
         bool ok = false;
-
-        if (!knvr_clip_finish(store, run->clipper, run->clip_event,
-                              run->clip_path, &ok)) {
-            return;
-        }
+        if (!knvr_clip_finish(store, run->clipper, run->clip_event, run->clip_path, &ok)) return;
         run->clipper = 0;
         if (ok) {
             run->clips_cut++;
-            if (verbose) {
-                (void)printf("  %s: clip %s\n", run->name, run->clip_path);
-            }
+            if (verbose) (void)printf("  %s: clip %s\n", run->name, run->clip_path);
+        } else {
+            clip_failed(run, run->clip_event, "cut did not complete");
         }
     }
-    if (run->clip_queued == 0u) {
-        return;
-    }
-    /*
-     * The event is re-read rather than remembered, because its end time
-     * is written when it closes and the clip's length comes from that.
-     * Asking the store is one query per event, against the answer it
-     * already holds.
-     */
-    knvr_query_init(&query);
-    query.limit = 16;
-    (void)snprintf(query.camera, sizeof(query.camera), "%.*s",
-                   (int)sizeof(query.camera) - 1, run->name);
-    if (knvr_store_events(store, &query, events, 16u, &count)) {
-        for (size_t i = 0u; i < count && i < 16u; i++) {
-            if (events[i].id != run->clip_queue[0]) {
-                continue;
-            }
-            /* Held back until the segment holding it has rotated: cutting
-             * from a file ffmpeg still has open gives a clip whose last
-             * seconds - the ones anybody watches - are whatever happened
-             * to be flushed. */
-            if (!knvr_clip_ready(&events[i], (int64_t)time(NULL),
-                                 CLIP_PATIENCE_SECONDS)) {
-                return;
-            }
-            run->clipper = knvr_clip_start(&events[i], run->clip_path,
-                                           sizeof(run->clip_path));
-            run->clip_event = events[i].id;
-            break;
+    if (run->clip_queued == 0u) return;
+    const knvr_event *event = &run->clip_queue[0];
+    if (!draining) {
+        int64_t now_ms = monotonic_ms();
+        if (now_ms < run->clip_check_ms) return;
+        if (!knvr_clip_ready(event, (int64_t)time(NULL), CLIP_PATIENCE_SECONDS)) {
+            run->clip_check_ms = now_ms + 1000;
+            return;
         }
     }
-    /* Dropped from the queue either way: an event whose footage is gone
-     * is not going to acquire some, and retrying it every iteration would
-     * block everything behind it for ever. */
-    for (size_t i = 1u; i < run->clip_queued; i++) {
-        run->clip_queue[i - 1u] = run->clip_queue[i];
-    }
+    run->clip_check_ms = 0;
+    run->clipper = knvr_clip_start(event, run->clip_path, sizeof(run->clip_path));
+    run->clip_event = event->id;
+    if (run->clipper <= 0) clip_failed(run, event->id, "cannot start cut");
     run->clip_queued--;
+    memmove(run->clip_queue, run->clip_queue + 1, run->clip_queued * sizeof(*event));
 }
 
-static void camera_step(camera_run *run, kod_detector *detector,
+static void expire_event(camera_run *run, knvr_store *store, int64_t now, bool verbose)
+{
+    if (run->event_id != 0 &&
+               now - (int64_t)run->last_motion >= QUIET_SECONDS) {
+        /* Quiet for long enough to call it over.  Closing on the next
+         * still frame would split one person walking past into a dozen
+         * events. */
+        if (!event_write(run, store, knvr_store_event_close(store, run->event_id, now))) return;
+        if (verbose) {
+            (void)printf("  %s: event %lld closed\n", run->name,
+                         (long long)run->event_id);
+        }
+        /* Queued now, cut later: the segment holding it has to be on disk
+         * before there is anything to copy, and it is - the segmenter is
+         * a separate ffmpeg that has been writing all along. */
+        enqueue_clip(run, now);
+        run->event_id = 0;
+    }
+}
+
+static void camera_step(camera_run *run, kod_detector *detector, detector_job *job,
                         knvr_custom *custom, knvr_store *store,
                         const knvr_run_options *options, bool *offered)
 {
@@ -985,8 +1328,9 @@ static void camera_step(camera_run *run, kod_detector *detector,
     size_t count = 0u;
     const int64_t now = (int64_t)time(NULL);
 
-    listen(run, store, options->verbose);
-    clips_step(run, store, options->verbose);
+    archive_step(run);
+    float audio = listen(run, store, options->verbose);
+    clips_step(run, store, options->verbose, false);
     if (run->watch == NULL) {
         return;
     }
@@ -994,25 +1338,17 @@ static void camera_step(camera_run *run, kod_detector *detector,
                          &count)) {
         /* No new frame.  The second still has to turn over, or a quiet
          * camera's pulse stops rather than reading zero. */
-        write_pulse(run, store, now, 0.0f, false);
+        expire_event(run, store, now, options->verbose);
+        write_pulse(run, store, now, 0.0f, audio, false);
         return;
     }
     knvr_watch_get_stats(run->watch, &stats);
-    write_pulse(run, store, now, stats.motion_fraction, count > 0u);
+    write_pulse(run, store, now, stats.motion_fraction, audio, count > 0u);
 
-    if (run->ring != NULL) {
-        /* Published before anything is drawn on it: a viewer wants the
-         * camera's frame, and what a recorder thinks about it arrives
-         * through the store. */
-        uint8_t *back = krtsp_frame_back(run->ring);
-        const size_t size = krtsp_frame_size(run->ring);
-        bool dropped = false;
-
-        if (back != NULL && size > 0u) {
-            (void)memcpy(back, frame, size);
-            krtsp_frame_publish(run->ring, &dropped);
-        }
-    }
+    /* Published before anything is drawn on it: a viewer wants the
+     * camera's frame, and what a recorder thinks about it arrives through
+     * the store. */
+    (void)knvr_run_publish_frame(run->ring, frame);
 
     /*
      * Preclusive zones act at the gate, which is where ZoneMinder puts
@@ -1083,8 +1419,9 @@ static void camera_step(camera_run *run, kod_detector *detector,
     }
     if (count > 0u) {
         if (run->event_id == 0) {
-            if (knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_MOTION,
-                                      now, &run->event_id)) {
+            if (event_write(run, store, knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_MOTION,
+                                      now, &run->event_id))) {
+                run->event_started = now;
                 run->still_saved = false;
                 run->snapshot_score = 0.0;
                 if (options->verbose) {
@@ -1093,7 +1430,10 @@ static void camera_step(camera_run *run, kod_detector *detector,
                 }
             }
         } else {
-            (void)knvr_store_event_touch(store, run->event_id);
+            (void)event_write(run, store, knvr_store_event_touch(store, run->event_id));
+        }
+        if (run->policy.record == KNVR_RECORD_STILLS) {
+            save_still(store, run, run->event_id, &run->still_saved, frame);
         }
         run->last_motion = (time_t)now;
         if (options->verbose) {
@@ -1107,8 +1447,8 @@ static void camera_step(camera_run *run, kod_detector *detector,
          * stale pictures, and a detection reported thirty seconds after
          * the car left is worse than no detection.
          */
-        if (offered != NULL && !*offered) {
-            *offered = offer_detections(run, detector, frame, boxes, count);
+        if (run->event_id != 0 && offered != NULL && !*offered) {
+            *offered = offer_detections(run, detector, job, frame, boxes, count);
         }
         if (options->render != NULL && !run->rendered) {
             const int width = knvr_watch_width(run->watch);
@@ -1140,27 +1480,8 @@ static void camera_step(camera_run *run, kod_detector *detector,
                 free(copy);
             }
         }
-    } else if (run->event_id != 0 &&
-               now - (int64_t)run->last_motion >= QUIET_SECONDS) {
-        /* Quiet for long enough to call it over.  Closing on the next
-         * still frame would split one person walking past into a dozen
-         * events. */
-        (void)knvr_store_event_close(store, run->event_id, now);
-        if (options->verbose) {
-            (void)printf("  %s: event %lld closed\n", run->name,
-                         (long long)run->event_id);
-        }
-        /* Queued now, cut later: the segment holding it has to be on disk
-         * before there is anything to copy, and it is - the segmenter is
-         * a separate ffmpeg that has been writing all along. */
-        if (run->policy.record == KNVR_RECORD_CLIPS) {
-            if (run->clip_queued < CLIP_QUEUE_MAX) {
-                run->clip_queue[run->clip_queued++] = run->event_id;
-            } else {
-                run->clips_dropped++;
-            }
-        }
-        run->event_id = 0;
+    } else {
+        expire_event(run, store, now, options->verbose);
     }
 }
 
@@ -1188,11 +1509,12 @@ static void finding_event(void *context, knvr_finding *finding)
             continue;
         }
         if (run->event_id == 0) {
-            if (!knvr_store_event_open_policy(where->store, &run->policy,
+            if (!event_write(run, where->store, knvr_store_event_open_policy(where->store, &run->policy,
                                        KNVR_TRIGGER_DETECTOR, finding->at,
-                                       &run->event_id)) {
+                                       &run->event_id))) {
                 return;
             }
+            run->event_started = finding->at;
             run->still_saved = false;
             run->snapshot_score = 0.0;
             if (where->verbose) {
@@ -1200,7 +1522,7 @@ static void finding_event(void *context, knvr_finding *finding)
                              (long long)run->event_id, finding->detector);
             }
         } else {
-            (void)knvr_store_event_touch(where->store, run->event_id);
+            (void)event_write(run, where->store, knvr_store_event_touch(where->store, run->event_id));
         }
         run->last_motion = time(NULL);
         run->bird_active_until = finding->at + BIRDSEYE_ACTIVE_SECONDS;
@@ -1262,10 +1584,62 @@ static bool prepare_relay(knvr_relay *relay, camera_run *runs, size_t count)
     return true;
 }
 
-int knvr_run(knvr_config *config, const knvr_run_options *options)
+static bool open_shared_detector(kod_detector **detector)
+{
+    kod_options options;
+    char log[KNVR_PATH_MAX];
+
+    kod_options_init(&options);
+    options.size = CROP_SIZE;
+    if (knvr_paths_state_file(log, sizeof(log), "detect.log")) options.log_path = log;
+    return kod_open(detector, &options);
+}
+
+static int64_t detector_retry(int *delay)
+{
+    *delay = *delay == 0 ? 1 : (*delay < 30 ? *delay * 2 : 60);
+    return monotonic_ms() + *delay * 1000;
+}
+
+static knvr_camera *load_run_policies(knvr_config *config, const knvr_run_options *options,
+                                      size_t *count)
+{
+    knvr_camera *policies = NULL;
+    size_t capacity = 0;
+    if (options->cameras != NULL) {
+        policies = calloc(options->count, sizeof(*policies));
+        if (policies == NULL) return NULL;
+        for (size_t i = 0; i < options->count; i++) {
+            bool duplicate = false;
+            for (size_t j = 0; j < *count; j++)
+                if (strcmp(options->cameras[i], policies[j].name) == 0) duplicate = true;
+            if (duplicate) continue;
+            if (!knvr_config_get(config, options->cameras[i], &policies[*count])) {
+                (void)fprintf(stderr, "kilix-nvr: no policy for requested camera '%s'\n",
+                              options->cameras[i]);
+                free(policies);
+                return NULL;
+            }
+            (*count)++;
+        }
+        return policies;
+    }
+    for (;;) {
+        if (!knvr_config_list(config, policies, capacity, count)) break;
+        if (policies != NULL && *count <= capacity) return policies;
+        free(policies);
+        capacity = *count > 0 ? *count : 1;
+        policies = calloc(capacity, sizeof(*policies));
+        if (policies == NULL) return NULL;
+    }
+    free(policies);
+    return NULL;
+}
+
+static int run_cameras(knvr_config *config, const knvr_run_options *options)
 {
     knvr_run_options defaults;
-    knvr_camera cameras[KNVR_CAMERA_MAX];
+    knvr_camera *cameras;
     camera_run *runs;
     knvr_store *store = NULL;
     kod_detector *detector = NULL;
@@ -1273,16 +1647,15 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     /* The camera whose crops are with the model, and where the next
      * offer starts looking. */
     camera_run *waiting = NULL;
+    detector_job job = {0};
     size_t turn = 0u;
     knvr_relay relay = {.fd = -1};
-    krtsp_config *sources = NULL;
-    char error[256];
     int result = 0;
     size_t prepared = 0;
     size_t configured = 0u;
+    size_t started = 0u;
     size_t count = 0u;
     time_t deadline;
-    struct sigaction action;
 
     if (config == NULL) {
         return 1;
@@ -1291,70 +1664,54 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         knvr_run_options_init(&defaults);
         options = &defaults;
     }
-    if (!knvr_config_list(config, cameras, KNVR_CAMERA_MAX, &configured)) {
+    cameras = load_run_policies(config, options, &configured);
+    if (cameras == NULL) {
         (void)fprintf(stderr, "kilix-nvr: cannot list cameras\n");
         return 1;
     }
     if (configured == 0u) {
+        free(cameras);
         (void)fprintf(stderr,
                       "kilix-nvr: no cameras configured; add one with "
                       "`kilix-nvr add <name>`\n");
         return 1;
     }
     if (!knvr_store_open(&store, NULL)) {
+        free(cameras);
         (void)fprintf(stderr, "kilix-nvr: cannot open the event store\n");
         return 1;
     }
-    runs = calloc(KNVR_CAMERA_MAX, sizeof(*runs));
+    runs = calloc(configured, sizeof(*runs));
     if (runs == NULL) {
+        free(cameras);
         knvr_store_close(store);
         return 1;
     }
 
-    if (!krtsp_config_load(&sources, NULL, error, sizeof(error))) {
-        fprintf(stderr, "kilix-nvr: cannot read cameras.conf: %s\n", error);
-        free(runs);
-        knvr_store_close(store);
-        return 1;
-    }
-    for (size_t i = 0u; i < configured && i < KNVR_CAMERA_MAX; i++) {
-        bool wanted = options->cameras == NULL;
-
-        for (size_t w = 0u; w < options->count && !wanted; w++) {
-            wanted = strcmp(options->cameras[w], cameras[i].name) == 0;
+    for (size_t i = 0u; i < configured; i++) {
+        if (stop_requested) break;
+        if (camera_prepare(&runs[prepared], store, &cameras[i])) {
+            runs[prepared].relay = &relay;
+            prepared++;
+        } else {
+            /* Not claimed or not found: kept, unprepared, for a retry. */
+            runs[prepared].policy = cameras[i];
+            (void)snprintf(runs[prepared].name, sizeof(runs[prepared].name), "%.*s",
+                           (int)sizeof(runs[prepared].name) - 1, cameras[i].name);
+            runs[prepared].lock_fd = -1;
+            prepared++;
         }
-        if (!wanted) {
-            continue;
-        }
-        const krtsp_camera *source = krtsp_config_find(sources, cameras[i].name);
-        camera_run *r = &runs[prepared];
-        if (!source) {
-            fprintf(stderr, "kilix-nvr: %s: no stream URL in cameras.conf\n", cameras[i].name);
-            continue;
-        }
-        r->lock_fd = -1;
-        r->policy = cameras[i];
-        strcpy(r->name, cameras[i].name);
-        if (!camera_claim(r)) continue;
-        strcpy(r->url, krtsp_camera_url(source, KRTSP_TIER_SUB));
-        strcpy(r->record_url, krtsp_camera_url(source, KRTSP_TIER_MAIN));
-        r->relay = &relay;
-        prepared++;
     }
-    krtsp_config_free(sources);
-    if (prepared && !prepare_relay(&relay, runs, prepared)) {
-        fprintf(stderr, "kilix-nvr: cannot start the stream relay\n");
-        for (size_t i = 0; i < prepared; i++) camera_release(&runs[i]);
-        prepared = 0;
+    if (!stop_requested && !prepare_relay(&relay, runs, prepared)) {
+        /* Recording matters more than sharing: without the relay each
+         * camera is read directly, as it was before there was one. */
+        (void)fprintf(stderr, "kilix-nvr: cannot start the stream relay; reading cameras directly\n");
+        knvr_relay_close(&relay);
+        for (size_t i = 0u; i < prepared; i++) runs[i].relay = NULL;
     }
-    for (size_t i = 0; i < prepared; i++) {
-        if (count != i) runs[count] = runs[i];
-        /* Anything this camera left open belongs to a previous run: an
-         * event with no end time never appears in a query bounded by when
-         * it finished, so a crash must not leave one behind. */
-        (void)knvr_store_close_stale(store, runs[count].name,
-                                     (int64_t)time(NULL));
-        if (camera_start(&runs[count], options)) {
+    for (size_t i = 0u; i < prepared; i++) {
+        if (stop_requested) break;
+        if (runs[count].prepared && camera_start(&runs[count], options)) {
             (void)printf("%s at %dx%d%s%s%s%s\n", runs[count].name,
                          knvr_watch_width(runs[count].watch),
                          knvr_watch_height(runs[count].watch),
@@ -1365,15 +1722,20 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
                              : (runs[count].on_view ? " detecting on view"
                                                     : ""),
                          runs[count].ring != NULL ? " published" : "");
-            count++;
+            started++;
+        } else {
+            runs[count].start_delay = 1;
+            runs[count].start_retry_ms = monotonic_ms() + 1000;
         }
+        count++;
     }
-    if (count == 0u) {
-        (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
+    free(cameras);
+    if (started == 0u) {
+        if (!stop_requested) (void)fprintf(stderr, "kilix-nvr: no camera could be started\n");
         knvr_relay_close(&relay);
         free(runs);
         knvr_store_close(store);
-        return 1;
+        return stop_requested ? 0 : 1;
     }
     /*
      * One detector for every camera, opened only if some camera wants it.
@@ -1383,62 +1745,44 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
      * caller pretends, and queueing for one process is how that shows up
      * as latency instead of as six processes fighting over eight cores.
      */
-    for (size_t i = 0u; i < count; i++) {
-        kod_options detector_options;
-        char detect_log[KNVR_PATH_MAX];
-
-        /* Opened when any camera could ever want it, including an
-         * on-view one nobody is watching yet: loading the model takes
-         * ninety seconds, and doing that only when a viewer appears would
-         * mean the first minute and a half of watching sees nothing. */
-        if (!runs[i].detects && !runs[i].on_view) {
-            continue;
-        }
-        kod_options_init(&detector_options);
-        detector_options.size = CROP_SIZE;
-        if (knvr_paths_state_file(detect_log, sizeof(detect_log),
-                                  "detect.log")) {
-            detector_options.log_path = detect_log;
-        }
-        if (!kod_open(&detector, &detector_options)) {
-            /* A degradation, not a fault: motion-only still records. */
-            (void)fprintf(stderr, "kilix-nvr: no detector; motion only\n");
-            detector = NULL;
-        }
-        break;
+    bool wants_detector = false;
+    int detector_delay = 0;
+    int64_t detector_retry_ms = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (runs[i].policy.motion && runs[i].policy.detect != KNVR_DETECT_OFF) wants_detector = true;
     }
 
-    {
-        const char *names[KNVR_CAMERA_MAX];
+    if (!stop_requested) {
+        const char **names = calloc(count, sizeof(*names));
         char custom_log[KNVR_PATH_MAX];
         const bool logged = knvr_paths_state_file(custom_log,
                                                   sizeof(custom_log),
                                                   "detect-custom.log");
 
-        for (size_t i = 0u; i < count; i++) {
+        for (size_t i = 0u; names != NULL && i < count; i++) {
             names[i] = runs[i].name;
         }
-        if (!knvr_custom_open(&custom, config, names, count, CROP_SIZE,
+        if (names == NULL || !knvr_custom_open(&custom, config, names, count, CROP_SIZE,
                               logged ? custom_log : NULL)) {
             (void)fprintf(stderr, "kilix-nvr: cannot read custom detectors\n");
             custom = NULL;
         } else if (custom != NULL) {
             (void)printf("custom detectors: %zu\n", knvr_custom_count(custom));
         }
+        free(names);
     }
-
-    /* Signals rather than a keypress: this is meant to be a service, and
-     * a service is stopped by its supervisor. */
-    stop_requested = 0;
-    (void)memset(&action, 0, sizeof(action));
-    action.sa_handler = on_signal;
-    (void)sigaction(SIGINT, &action, NULL);
-    (void)sigaction(SIGTERM, &action, NULL);
 
     deadline = options->seconds > 0 ? time(NULL) + options->seconds : 0;
     while (!stop_requested) {
         struct timespec pause = {0, 20 * 1000 * 1000};
-        bool offered = detector == NULL || kod_busy(detector);
+        if (wants_detector && detector == NULL && monotonic_ms() >= detector_retry_ms) {
+            if (!open_shared_detector(&detector)) {
+                if (detector_delay == 0)
+                    (void)fprintf(stderr, "kilix-nvr: detector unavailable; retrying\n");
+                detector_retry_ms = detector_retry(&detector_delay);
+            }
+        }
+        bool offered = detector == NULL || job.active;
 
         if (!knvr_relay_alive(&relay)) {
             fprintf(stderr, "kilix-nvr: stream relay exited\n");
@@ -1454,29 +1798,23 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
          * early as possible, and always against the camera that asked -
          * `waiting` is why the detector may be shared at all.
          */
-        if (detector != NULL && kod_busy(detector) && waiting != NULL) {
-            kod_box seen[KOD_BOX_MAX];
-            size_t detections = 0u;
-            bool done = false;
-
-            if (!kod_take(detector, seen, KOD_BOX_MAX, &detections, &done)) {
-                /* The detector is shared, so losing it costs every camera.
-                 * Reported against the one that was using it at the time,
-                 * because that is the only camera whose crops are known. */
-                (void)fprintf(stderr,
-                              "kilix-nvr: %s: %s; motion only from here\n",
-                              waiting->name,
-                              kod_error(detector) != NULL
-                                  ? kod_error(detector)
-                                  : "the detector failed");
+        if (job.active && atomic_load(&job.finished)) {
+            (void)pthread_join(job.thread, NULL);
+            job.active = false;
+            if (!job.ok) {
+                const char *reason = kod_error(detector);
+                (void)fprintf(stderr, "kilix-nvr: %s: %s; retrying detector\n",
+                              waiting->name, reason != NULL ? reason : "inference failed");
                 kod_close(detector);
                 detector = NULL;
-                waiting = NULL;
-            } else if (done) {
-                apply_detections(waiting, store, seen, detections,
+                detector_retry_ms = detector_retry(&detector_delay);
+            } else {
+                detector_delay = 0;
+                apply_detections(waiting, store, job.boxes, job.count,
                                  waiting->offered_at, options->verbose);
-                waiting = NULL;
             }
+            waiting = NULL;
+            offered = detector == NULL;
         }
         {
             finding_context where = {runs, count, store, options->verbose};
@@ -1490,33 +1828,58 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
          * it has motion, and a busy driveway starves a quiet doorway of
          * the one thing that would say a person was at it.
          */
+        const size_t first = turn;
         for (size_t n = 0u; n < count; n++) {
-            const size_t i = (turn + n) % count;
+            const size_t i = (first + n) % count;
             bool took = offered;
 
-            camera_step(&runs[i], detector, custom, store, options, &took);
+            if (runs[i].watch == NULL) {
+                const knvr_camera policy = runs[i].policy;
+                const int delay = runs[i].start_delay < 30 ? runs[i].start_delay * 2 : 60;
+
+                if (monotonic_ms() < runs[i].start_retry_ms) {
+                    continue;
+                }
+                if ((!runs[i].prepared && !camera_prepare(&runs[i], store, &policy)) ||
+                    !camera_start(&runs[i], options)) {
+                    runs[i].start_delay = delay;
+                    runs[i].start_retry_ms = monotonic_ms() + delay * 1000;
+                    continue;
+                }
+                (void)fprintf(stderr, "kilix-nvr: %s: camera started on retry\n", runs[i].name);
+            }
+            camera_step(&runs[i], detector, &job, custom, store, options, &took);
             if (took && !offered) {
                 offered = true;
                 waiting = &runs[i];
                 turn = (i + 1u) % count;
             }
         }
+        flush_pulses(runs, count, store);
         (void)nanosleep(&pause, NULL);
     }
-    /* A batch still in flight at shutdown is abandoned: its camera is
-     * about to be torn down, and there is nothing left to attribute the
-     * answer to. */
+    if (job.active) {
+        /* Pipe reads and writes are cancellation points. Reclaim the worker
+         * before closing its provider or freeing the camera's frame. */
+        (void)pthread_cancel(job.thread);
+        (void)pthread_join(job.thread, NULL);
+    }
 
+    /* The seconds still open, with anything the last pass staged. */
+    for (size_t i = 0u; i < count; i++) {
+        if (runs[i].watch != NULL && runs[i].second != 0) {
+            stage_pulse(&runs[i], store);
+        }
+    }
+    flush_pulses(runs, count, store);
     for (size_t i = 0u; i < count; i++) {
         knvr_watch_stats stats;
 
-        if (runs[i].second) {
-            knvr_store_motion_sample(store, runs[i].name, runs[i].second, runs[i].motion_peak,
-                                     runs[i].sound_peak, runs[i].has_regions);
-        }
+        if (runs[i].watch == NULL) continue;
         if (runs[i].event_id != 0) {
-            (void)knvr_store_event_close(store, runs[i].event_id,
-                                         (int64_t)time(NULL));
+            const int64_t ended = (int64_t)time(NULL);
+            if (event_write(&runs[i], store, knvr_store_event_close(store, runs[i].event_id, ended)))
+                enqueue_clip(&runs[i], ended);
         }
         knvr_watch_get_stats(runs[i].watch, &stats);
         (void)printf("%s: %llu frames, %llu with motion, %lld object%s%s",
@@ -1528,6 +1891,14 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
         if (runs[i].suppressed > 0u) {
             (void)printf(", %llu suppressed by preclusive zones\n",
                          (unsigned long long)runs[i].suppressed);
+        }
+        /* Stop the segmenter before cutting the final, unrotated segment. */
+        knvr_watch_stop(runs[i].watch);
+        runs[i].watch = NULL;
+        while (runs[i].clipper > 0 || runs[i].clip_queued > 0) {
+            clips_step(&runs[i], store, options->verbose, true);
+            if (runs[i].clipper > 0)
+                (void)nanosleep(&(struct timespec){0, 20000000}, NULL);
         }
         camera_stop(&runs[i]);
     }
@@ -1544,5 +1915,22 @@ int knvr_run(knvr_config *config, const knvr_run_options *options)
     knvr_relay_close(&relay);
     free(runs);
     knvr_store_close(store);
+    return result;
+}
+
+int knvr_run(knvr_config *config, const knvr_run_options *options)
+{
+    struct sigaction action = {0}, old_int, old_term;
+    action.sa_handler = on_signal;
+    sigemptyset(&action.sa_mask);
+    stop_requested = 0;
+    if (sigaction(SIGINT, &action, &old_int) != 0) return 1;
+    if (sigaction(SIGTERM, &action, &old_term) != 0) {
+        (void)sigaction(SIGINT, &old_int, NULL);
+        return 1;
+    }
+    int result = run_cameras(config, options);
+    (void)sigaction(SIGTERM, &old_term, NULL);
+    (void)sigaction(SIGINT, &old_int, NULL);
     return result;
 }

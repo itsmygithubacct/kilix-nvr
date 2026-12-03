@@ -1,6 +1,8 @@
 #include "knvr_paths.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,4 +113,11 @@ bool knvr_paths_state_file(char *out, size_t size, const char *leaf)
     }
     written = snprintf(out, size, "%s/%s", directory, leaf);
     return written >= 0 && (size_t)written < size;
+}
+
+bool knvr_paths_state_db(char *out, size_t size, const char *leaf)
+{
+    if (!knvr_paths_state_file(out, size, leaf)) return false;
+    int fd = open(out, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    return fd >= 0 && close(fd) == 0;
 }

@@ -41,7 +41,7 @@
 extern "C" {
 #endif
 
-#define KNVR_ZONE_MAX 32
+#define KNVR_ZONE_MAX UINT8_MAX
 #define KNVR_ZONE_NAME_MAX 48
 
 typedef struct knvr_zone {
@@ -59,6 +59,7 @@ typedef struct knvr_zones knvr_zones;
 typedef struct knvr_zone_hit {
     uint8_t region;   /* 0 when the object is outside every zone */
     bool settled;     /* the region's inertia has been satisfied */
+    bool loiter_reported; /* this continuous stay already has a dwell detection */
     bool loitering;   /* it has been here longer than `loiter` */
     int64_t since;    /* ms when it entered this region */
 } knvr_zone_hit;
@@ -108,6 +109,7 @@ uint8_t knvr_zones_at_point(const knvr_zones *zones, int x, int y);
 bool knvr_zones_track(
     knvr_zones *zones, int64_t track_id, const knvr_detection_box *box,
     int64_t at_ms, knvr_zone_hit *hit);
+void knvr_zones_mark_loiter(knvr_zones *zones, int64_t track_id);
 void knvr_zones_forget(knvr_zones *zones, int64_t track_id);
 
 /*

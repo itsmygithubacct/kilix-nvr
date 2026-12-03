@@ -1,4 +1,5 @@
 #include "knvr_watch.h"
+#include "kilix_mask.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,6 +136,29 @@ test_rejections(void)
     return true;
 }
 
+static bool test_mask_startup_diagnostics(void)
+{
+    const char *path = "build/watch-mask.png";
+    knvr_watch_options options;
+    knvr_watch *watch = NULL;
+    kmask *mask = NULL;
+    char error[160];
+    knvr_watch_options_init(&options);
+    options.mask_path = path;
+    (void)remove(path);
+    CHECK(!knvr_watch_start_with_error(&watch, "rtsp://example.invalid/stream",
+                                       &options, error, sizeof(error)));
+    CHECK(watch == NULL && strstr(error, "mask") != NULL);
+    CHECK(kmask_create(&mask, 16, 16, 1));
+    CHECK(kmask_save(mask, path));
+    kmask_free(mask);
+    CHECK(!knvr_watch_start_with_error(&watch, "rtsp://example.invalid/stream",
+                                       &options, error, sizeof(error)));
+    CHECK(watch == NULL && strstr(error, "different frame size") != NULL);
+    (void)remove(path);
+    return true;
+}
+
 typedef bool (*test_function)(void);
 
 typedef struct test_case {
@@ -150,6 +174,7 @@ main(void)
          test_defaults_are_the_measured_ones},
         {"boxes draw their outline", test_boxes_draw_their_outline},
         {"edges and degenerate boxes", test_edges_and_degenerate_boxes},
+        {"mask startup diagnostics", test_mask_startup_diagnostics},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

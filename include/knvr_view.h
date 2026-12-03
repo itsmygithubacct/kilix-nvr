@@ -60,10 +60,18 @@ typedef struct knvr_view_options {
     bool detect;
 } knvr_view_options;
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 void knvr_view_options_init(knvr_view_options *options);
 
 int knvr_view(
     knvr_config *config, knvr_store *store,
     const knvr_view_options *options);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* KNVR_VIEW_H */

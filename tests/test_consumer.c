@@ -35,10 +35,11 @@ static time_t replay_time(time_t *out)
 static void pause_step(void) { const struct timespec t = {0, 10000000}; nanosleep(&t, NULL); }
 static bool open_sound(camera_run *run, const char *mode, float fallback)
 {
-    const char *args[] = {"python3", "tests/fixture_providers.py", mode, NULL};
+    char command[128];
+    snprintf(command, sizeof(command), "python3 tests/fixture_providers.py %s", mode);
+    CHECK(setenv("KILIX_SOUND_CLASSIFIER", command, 1) == 0);
     ksd_options opts;
     ksd_options_init(&opts);
-    opts.argv = args;
     opts.min_score = fallback;
     opts.timeout_seconds = 1;
     opts.log_path = "build/integration-audio.log";
@@ -68,35 +69,27 @@ static void init_run(camera_run *run)
     clock_value = 100;
     motion_count = 0;
 }
-static bool collect_boxes(kod_detector *detector, kod_box *boxes, size_t *count)
-{
-    bool done = false;
-    for (int i = 0; i < 300 && !done; ++i) {
-        CHECK(kod_take(detector, boxes, KOD_BOX_MAX, count, &done));
-        if (!done) pause_step();
-    }
-    return done;
-}
 static bool shared_consumers(void)
 {
     camera_run run;
     knvr_store *store = NULL;
     kod_detector *detector = NULL;
     kod_options opts;
+    detector_job job = {0};
     knvr_run_options runopts;
     knvr_detection rows[32];
     knvr_object objects[4];
     size_t count = 0;
     bool offered = false;
-    const char *args[] = {"python3", "tests/fixture_providers.py", "object", NULL};
+    CHECK(setenv("KILIX_OBJECT_DETECTOR", "python3 tests/fixture_providers.py object", 1) == 0);
     kmask *mask = NULL;
     init_run(&run);
     CHECK(knvr_store_open(&store, ":memory:"));
     CHECK(knvr_tracker_create(&run.tracker, NULL));
-    kod_options_init(&opts); opts.argv = args; opts.timeout_seconds = 2;
+    kod_options_init(&opts); opts.timeout_seconds = 2;
     CHECK(kod_open(&detector, &opts));
     knvr_run_options_init(&runopts);
-    camera_step(&run, detector, NULL, store, &runopts, &offered);
+    camera_step(&run, detector, &job, NULL, store, &runopts, &offered);
     CHECK(!offered && run.event_id == 0 && !kod_busy(detector));
     CHECK(kmask_create(&mask, 320, 320, 4));
     kmask_fill_rect(mask, 0, 0, 320, 320, 1);
@@ -105,15 +98,16 @@ static bool shared_consumers(void)
     kmask_free(mask);
     CHECK(knvr_zones_load(&run.zones, "build/integration-zones.png", 320, 320));
     motion_count = 1;
-    camera_step(&run, detector, NULL, store, &runopts, &offered);
+    camera_step(&run, detector, &job, NULL, store, &runopts, &offered);
     CHECK(!offered && run.event_id == 0 && run.suppressed == 1);
     knvr_zones_free(run.zones); run.zones = NULL;
     for (int pass = 0; pass < 2; ++pass) {
-        kod_box seen[KOD_BOX_MAX];
         offered = false;
-        camera_step(&run, detector, NULL, store, &runopts, &offered);
+        camera_step(&run, detector, &job, NULL, store, &runopts, &offered);
         CHECK(offered && run.event_id != 0);
-        CHECK(collect_boxes(detector, seen, &count));
+        CHECK(pthread_join(job.thread, NULL) == 0 && job.ok);
+        count = job.count;
+        const kod_box *seen = job.boxes;
         CHECK(count == 1 && seen[0].class_id == 16 && seen[0].score == .75f);
         apply_detections(&run, store, seen, count, clock_value, false);
     }
@@ -162,10 +156,10 @@ static bool quiet_interval(void)
     ksd_close(run.sound); run.sound = NULL;
     knvr_run_options_init(&opts);
     clock_value = 108;
-    camera_step(&run, NULL, NULL, store, &opts, &offered);
+    camera_step(&run, NULL, NULL, NULL, store, &opts, &offered);
     CHECK(run.event_id == event);
     clock_value = 109;
-    camera_step(&run, NULL, NULL, store, &opts, &offered);
+    camera_step(&run, NULL, NULL, NULL, store, &opts, &offered);
     CHECK(run.event_id == 0);
     knvr_store_close(store);
     return true;

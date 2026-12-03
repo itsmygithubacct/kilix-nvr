@@ -12,6 +12,7 @@
  */
 
 #include "knvr_config.h"
+#include "knvr_store.h"
 #include "knvr_paths.h"
 #include "knvr_sqlite.h"
 #include "kilix_object_detect.h"
@@ -80,6 +81,18 @@ static const char SCHEMA[] =
     "  threshold REAL NOT NULL DEFAULT 0.7,"
     "  video_days INTEGER NOT NULL DEFAULT 0"
     ");"
+    "CREATE TABLE IF NOT EXISTS retired_policy ("
+    " name TEXT PRIMARY KEY, record INTEGER, retain_days INTEGER,"
+    " snapshot_days INTEGER, video_days INTEGER);"
+    "CREATE TRIGGER IF NOT EXISTS retire_camera AFTER DELETE ON camera BEGIN "
+    "INSERT OR REPLACE INTO retired_policy VALUES "
+    "(OLD.name, OLD.record, OLD.retain_days, OLD.snapshot_days, OLD.video_days); END;"
+    "CREATE TRIGGER IF NOT EXISTS readd_camera AFTER INSERT ON camera BEGIN "
+    "DELETE FROM retired_policy WHERE name=NEW.name; END;"
+    "CREATE TABLE IF NOT EXISTS setting ("
+    "  key TEXT PRIMARY KEY NOT NULL,"
+    "  value INTEGER NOT NULL"
+    ");"
     "CREATE TABLE IF NOT EXISTS detector ("
     "  camera TEXT NOT NULL,"
     "  name TEXT NOT NULL,"
@@ -89,7 +102,12 @@ static const char SCHEMA[] =
     "  labels TEXT NOT NULL DEFAULT '',"
     "  repeat INTEGER NOT NULL DEFAULT 30,"
     "  PRIMARY KEY (camera, name)"
-    ");";
+    ");"
+    "CREATE TRIGGER IF NOT EXISTS detector_override_collision "
+    "BEFORE INSERT ON detector WHEN EXISTS (SELECT 1 FROM detector "
+    "WHERE name <> NEW.name AND replace(name,'-','_') = "
+    "replace(NEW.name,'-','_')) BEGIN "
+    "SELECT RAISE(ABORT,'ambiguous detector override name'); END;";
 
 /* Added after the first release, so it has to reach databases that
  * already describe five cameras. */
@@ -122,10 +140,17 @@ static bool migrate(sqlite3 *db)
 
 bool knvr_config_open(knvr_config **out, const char *path)
 {
+    return knvr_config_open_report(out, path, NULL, 0);
+}
+
+bool knvr_config_open_report(knvr_config **out, const char *path,
+                            char *error, size_t capacity)
+{
     knvr_config *config;
     char resolved[KNVR_PATH_MAX];
     char *message = NULL;
 
+    if (error && capacity) snprintf(error, capacity, "cannot open the policy store");
     if (out == NULL) {
         return false;
     }
@@ -135,8 +160,10 @@ bool knvr_config_open(knvr_config **out, const char *path)
         return false;
     }
     if (path == NULL) {
-        if (!knvr_paths_state_file(resolved, sizeof(resolved),
+        if (!knvr_paths_state_db(resolved, sizeof(resolved),
                                    "cameras.db")) {
+            if (error && capacity) snprintf(error, capacity,
+                "cannot open the policy store: %s", strerror(errno));
             free(config);
             return false;
         }
@@ -144,22 +171,25 @@ bool knvr_config_open(knvr_config **out, const char *path)
     }
     if (sqlite3_open(path, &config->db) != SQLITE_OK) {
         (void)fail_sqlite(config, "cannot open the policy store");
+        if (error && capacity) snprintf(error, capacity, "%s", config->error);
         sqlite3_close(config->db);
         free(config);
         return false;
     }
+    sqlite3_busy_timeout(config->db, 5000);
     if (sqlite3_exec(config->db, SCHEMA, NULL, NULL, &message) != SQLITE_OK) {
         (void)snprintf(config->error, sizeof(config->error),
                        "cannot prepare the policy store: %s",
                        message != NULL ? message : "unknown");
         sqlite3_free(message);
+        if (error && capacity) snprintf(error, capacity, "%s", config->error);
         sqlite3_close(config->db);
         free(config);
         return false;
     }
     if (!migrate(config->db)) {
-        (void)snprintf(config->error, sizeof(config->error),
-                       "cannot bring the policy store up to date");
+        (void)fail_sqlite(config, "cannot bring the policy store up to date");
+        if (error && capacity) snprintf(error, capacity, "%s", config->error);
         sqlite3_close(config->db);
         free(config);
         return false;
@@ -242,7 +272,21 @@ bool knvr_config_add(knvr_config *config, const char *name)
     return true;
 }
 
-bool knvr_config_remove(knvr_config *config, const char *name)
+bool knvr_config_begin_edit(knvr_config *config)
+{
+    return sqlite3_exec(config->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK ||
+           fail_sqlite(config, "cannot start policy edit");
+}
+
+bool knvr_config_finish_edit(knvr_config *config, bool ok)
+{
+    if (ok && sqlite3_exec(config->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) return true;
+    if (ok) (void)fail_sqlite(config, "cannot commit policy edit");
+    (void)sqlite3_exec(config->db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
+static bool remove_camera_rows(knvr_config *config, const char *name)
 {
     sqlite3_stmt *statement = NULL;
     int status;
@@ -273,7 +317,13 @@ bool knvr_config_remove(knvr_config *config, const char *name)
     (void)sqlite3_bind_text(statement, 1, name, -1, SQLITE_TRANSIENT);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
-    return status == SQLITE_DONE;
+    return status == SQLITE_DONE || fail_sqlite(config, "cannot remove detectors");
+}
+
+bool knvr_config_remove(knvr_config *config, const char *name)
+{
+    if (config == NULL || !knvr_config_begin_edit(config)) return false;
+    return knvr_config_finish_edit(config, remove_camera_rows(config, name));
 }
 
 static void read_row(sqlite3_stmt *statement, knvr_camera *out)
@@ -343,6 +393,59 @@ bool knvr_config_get(
     return found;
 }
 
+bool knvr_config_size_cap(const knvr_config *config, uint64_t *megabytes)
+{
+    knvr_config *mutable_config = (knvr_config *)config;
+    sqlite3_stmt *statement = NULL;
+    int step;
+
+    if (config == NULL || megabytes == NULL) {
+        return false;
+    }
+    *megabytes = 0u;
+    if (sqlite3_prepare_v2(config->db,
+                           "SELECT value FROM setting WHERE key = 'size_cap_mb';",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(mutable_config, "cannot read the size cap");
+    }
+    step = sqlite3_step(statement);
+    if (step == SQLITE_ROW) {
+        sqlite3_int64 value = sqlite3_column_int64(statement, 0);
+
+        *megabytes = value > 0 ? (uint64_t)value : 0u;
+    }
+    sqlite3_finalize(statement);
+    if (step != SQLITE_ROW && step != SQLITE_DONE) {
+        return fail_sqlite(mutable_config, "cannot read the size cap");
+    }
+    return true;
+}
+
+bool knvr_config_set_size_cap(knvr_config *config, uint64_t megabytes)
+{
+    sqlite3_stmt *statement = NULL;
+    bool ok;
+
+    if (config == NULL || megabytes > (uint64_t)INT64_MAX) {
+        return false;
+    }
+    if (sqlite3_prepare_v2(config->db,
+                           megabytes == 0u
+                               ? "DELETE FROM setting WHERE key = 'size_cap_mb';"
+                               : "INSERT INTO setting (key, value) "
+                                 "VALUES ('size_cap_mb', ?1) ON CONFLICT(key) "
+                                 "DO UPDATE SET value = excluded.value;",
+                           -1, &statement, NULL) != SQLITE_OK) {
+        return fail_sqlite(config, "cannot save the size cap");
+    }
+    if (megabytes != 0u) {
+        (void)sqlite3_bind_int64(statement, 1, (sqlite3_int64)megabytes);
+    }
+    ok = sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    return ok || fail_sqlite(config, "cannot save the size cap");
+}
+
 bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
 {
     sqlite3_stmt *statement = NULL;
@@ -351,6 +454,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
     if (config == NULL || camera == NULL || !name_is_safe(camera->name)) {
         return false;
     }
+    if (!camera->motion && camera->detect != KNVR_DETECT_OFF)
+        return fail(config, "object detection requires motion=on");
     if (sqlite3_prepare_v2(
             config->db,
             "UPDATE camera SET record = ?2, detect = ?3, motion = ?4, "
@@ -413,17 +518,61 @@ bool knvr_config_list(
         SQLITE_OK) {
         return fail_sqlite(mutable_config, "cannot list");
     }
-    while (sqlite3_step(statement) == SQLITE_ROW) {
+    int status;
+    while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_row(statement, &out[total]);
         }
         total++;
     }
     sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) return fail_sqlite(mutable_config, "cannot finish listing");
     if (count != NULL) {
         *count = total;
     }
     return true;
+}
+
+bool knvr_config_retention_cameras(const knvr_config *config, knvr_camera **out,
+                                   size_t *count)
+{
+    sqlite3_stmt *rows = NULL;
+    const char *sql =
+        "SELECT name,record,retain_days,snapshot_days,video_days,retain_mode FROM camera "
+        "UNION ALL SELECT name,record,retain_days,snapshot_days,video_days,'all' "
+        "FROM retired_policy";
+    *out = NULL;
+    *count = 0;
+    if (!config || sqlite3_prepare_v2(config->db, sql, -1, &rows, NULL) != SQLITE_OK)
+        return false;
+    size_t capacity = 0;
+    int rc;
+    while ((rc = sqlite3_step(rows)) == SQLITE_ROW) {
+        if (*count == capacity) {
+            capacity = capacity ? capacity * 2 : 16;
+            knvr_camera *grown = realloc(*out, capacity * sizeof(**out));
+            if (!grown) break;
+            *out = grown;
+        }
+        knvr_camera *camera = &(*out)[(*count)++];
+        memset(camera, 0, sizeof(*camera));
+        snprintf(camera->name, sizeof(camera->name), "%s", sqlite3_column_text(rows, 0));
+        camera->record = (knvr_record_mode)sqlite3_column_int(rows, 1);
+        camera->retain_days = sqlite3_column_int(rows, 2);
+        camera->snapshot_days = sqlite3_column_int(rows, 3);
+        camera->video_days = sqlite3_column_int(rows, 4);
+        /* A retired camera keeps its record mode's default: nothing
+         * remembers a stricter choice once the camera is gone. */
+        snprintf(camera->retain_mode, sizeof(camera->retain_mode), "%s",
+                 sqlite3_column_text(rows, 5) != NULL
+                     ? (const char *)sqlite3_column_text(rows, 5) : "all");
+    }
+    sqlite3_finalize(rows);
+    if (rc == SQLITE_DONE) return true;
+    free(*out);
+    *out = NULL;
+    *count = 0;
+    return false;
 }
 
 /* ------------------------------- settings ------------------------------- */
@@ -660,6 +809,12 @@ bool knvr_camera_set(
             }
             return false;
         }
+        size_t length = strlen(value);
+        if (length > 0 && (value[0] == ',' || value[length - 1] == ',' ||
+                           strstr(value, ",,") != NULL)) {
+            if (reason != NULL) *reason = "objects contains an empty label";
+            return false;
+        }
         (void)snprintf(copy, sizeof(copy), "%s", value);
         for (char *label = strtok_r(copy, ",", &save); label != NULL;
              label = strtok_r(NULL, ",", &save)) {
@@ -745,13 +900,13 @@ bool knvr_camera_is_blind(const knvr_camera *camera, bool viewer_attached)
 
 #define DEFAULT_DETECTOR_INTERVAL 2
 
-void knvr_detector_init(knvr_detector *detector, const char *camera,
+bool knvr_detector_init(knvr_detector *detector, const char *camera,
                         const char *name)
 {
-    if (detector == NULL) {
-        return;
-    }
+    if (detector == NULL) return false;
     (void)memset(detector, 0, sizeof(*detector));
+    if (camera == NULL || strlen(camera) >= sizeof(detector->camera) ||
+        name == NULL || strlen(name) >= sizeof(detector->name)) return false;
     (void)snprintf(detector->camera, sizeof(detector->camera), "%s",
                    camera != NULL ? camera : "");
     (void)snprintf(detector->name, sizeof(detector->name), "%s",
@@ -760,6 +915,7 @@ void knvr_detector_init(knvr_detector *detector, const char *camera,
     detector->min_score = KNVR_DEFAULT_MIN_SCORE;
     detector->interval = DEFAULT_DETECTOR_INTERVAL;
     detector->repeat = KNVR_DEFAULT_DETECTOR_REPEAT;
+    return true;
 }
 
 /* Lower case, digits, '-' and '_': the name becomes an environment
@@ -866,6 +1022,14 @@ bool knvr_detector_set(knvr_detector *detector, const char *assignment,
         if (strlen(value) >= sizeof(detector->labels)) {
             return refuse(reason, "that label list is too long");
         }
+        for (const char *label = value; *label;) {
+            size_t bytes = strcspn(label, ",");
+            if (bytes >= KNVR_CLASS_NAME_MAX) {
+                return refuse(reason, "that class name is too long");
+            }
+            label += bytes;
+            if (*label) label++;
+        }
         for (const char *c = value; *c != '\0'; c++) {
             /* Tabs and newlines would break the listing formats. */
             if ((unsigned char)*c < 0x20) {
@@ -949,6 +1113,10 @@ static bool detector_write(knvr_config *config, const knvr_detector *detector,
     (void)sqlite3_bind_int(statement, 7, detector->repeat);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
+    if (status == SQLITE_CONSTRAINT &&
+        sqlite3_extended_errcode(config->db) == SQLITE_CONSTRAINT_TRIGGER) {
+        return fail_sqlite(config, "cannot add detector");
+    }
     if (status == SQLITE_CONSTRAINT) {
         return fail(config, "that camera already has that detector; use "
                             "`detector set`");
@@ -1074,13 +1242,15 @@ bool knvr_config_detector_list(const knvr_config *config, const char *camera,
     if (camera != NULL) {
         (void)sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT);
     }
-    while (sqlite3_step(statement) == SQLITE_ROW) {
+    int status;
+    while ((status = sqlite3_step(statement)) == SQLITE_ROW) {
         if (out != NULL && total < capacity) {
             read_detector(statement, &out[total]);
         }
         total++;
     }
     sqlite3_finalize(statement);
+    if (status != SQLITE_DONE) return fail_sqlite(mutable_config, "cannot finish listing");
     if (count != NULL) {
         *count = total;
     }

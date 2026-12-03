@@ -35,6 +35,11 @@ import tempfile
 import urllib.request
 
 RELEASE = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
+# SHA-256 of the unmodified 0.1.1rc0 release assets at RELEASE.
+WEIGHT_DIGESTS = {
+    "s": "f55ded7181e1b0c13285c56e7790b8f0e8f8db590fe4edb37f0b7f345c913a30",
+    "tiny": "9de513de589ac98bb92d3bca53b5af7b9acfa9b0bacb831f7999d0f7afaee8f0",
+}
 # YOLOX sizes: depth and width multipliers.  tiny is about 5 MB at 8 bits,
 # small enough to stay in a USB Coral's 8 MiB parameter cache; s is not.
 ARCHES = {"s": (0.33, 0.50), "tiny": (0.33, 0.375)}
@@ -56,7 +61,8 @@ def sha256(path):
 def yolox_path():
     source = os.environ.get("KILIX_YOLOX_SRC")
     if source:
-        sys.path.insert(0, str(Path(source).expanduser()))
+        source = str(Path(source).expanduser().resolve())
+        sys.path.insert(0, source)
     return source
 
 
@@ -136,23 +142,30 @@ def weights(arch="s"):
     cache = Path("~/.cache/kilix-nvr-train").expanduser()
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / f"yolox_{arch}.pth"
-    if not path.exists():
-        say(0.0, f"downloading COCO-pretrained YOLOX-{arch} weights")
-        with urllib.request.urlopen(RELEASE + path.name, timeout=120) as response, \
-                tempfile.NamedTemporaryFile(dir=cache, delete=False) as out:
+    expected = WEIGHT_DIGESTS[arch]
+    if path.exists():
+        if sha256(path) != expected:
+            sys.exit(f"SHA-256 mismatch for cached {path.name}; remove it to download again")
+        return path
+    say(0.0, f"downloading COCO-pretrained YOLOX-{arch} weights")
+    with tempfile.TemporaryDirectory(dir=cache) as staging:
+        download = Path(staging) / path.name
+        with urllib.request.urlopen(RELEASE + path.name, timeout=120) as response, download.open("wb") as out:
             shutil.copyfileobj(response, out)
-        os.replace(out.name, path)
+        if sha256(download) != expected:
+            sys.exit(f"SHA-256 mismatch for downloaded {path.name}")
+        os.replace(download, path)
     return path
 
 
 def train(args):
-    dataset, model = Path(args.dataset), Path(args.model)
+    dataset, model = Path(args.dataset).resolve(), Path(args.model).resolve()
     classes = (dataset / "labels.txt").read_text().split()
     data = workspace(dataset, model)
     fine_tune = bool(args.base)
     arch = args.arch  # for a fine-tune, the caller passes the base's
     exp = write_exp(model, data, len(classes), args.size, args.epochs, fine_tune, arch)
-    start = Path(args.base) if args.base else weights(arch)
+    start = (Path(args.base).expanduser() if args.base else weights(arch)).resolve()
     source = yolox_path()
     tools = Path(source) / "tools" / "train.py" if source else None
     if tools is None or not tools.is_file():
@@ -234,33 +247,43 @@ def evaluate(args):
     from pycocotools.coco import COCO
     from pycocotools.cocoeval import COCOeval
     model, dataset = Path(args.model), Path(args.dataset)
-    classes = (dataset / "labels.txt").read_text().split()
+    model_classes = (model / "labels.txt").read_text().splitlines()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    net = load(model, classes, device)
+    net = load(model, model_classes, device)
     size = model_size(model)
     val_path = dataset / "annotations" / "instances_val.json"
     val = json.loads(val_path.read_text())
+    categories = sorted(val["categories"], key=lambda cat: cat["id"])
+    classes = [cat["name"] for cat in categories]
+    category_by_name = {cat["name"]: cat["id"] for cat in categories}
+    if len(category_by_name) != len(categories) or len(set(model_classes)) != len(model_classes):
+        sys.exit("ambiguous class names in model or validation data")
+    if not category_by_name.keys() & set(model_classes):
+        sys.exit("model and validation data have no classes in common")
     predictions, by_image = [], {}
     for index, entry in enumerate(val["images"]):
         image = np.asarray(Image.open(dataset / "images" / entry["file_name"]).convert("RGB"))[:, :, ::-1]
         data, ratio = preproc(image, size)
         with torch.inference_mode():
             raw = net(torch.from_numpy(data[None]).to(device))
-            out = postprocess(raw, len(classes), 0.001, 0.5, class_agnostic=False)[0]
+            out = postprocess(raw, len(model_classes), 0.001, 0.5, class_agnostic=False)[0]
         found = []
         if out is not None:
             for row in out.cpu().numpy():
                 x1, y1, x2, y2 = (row[:4] / ratio).tolist()
-                found.append({"class": int(row[6]), "score": float(row[4] * row[5]),
+                category = category_by_name.get(model_classes[int(row[6])])
+                if category is None:
+                    continue
+                found.append({"class": category, "score": float(row[4] * row[5]),
                               "box": [x1, y1, x2, y2]})
-                predictions.append({"image_id": entry["id"], "category_id": int(row[6]) + 1,
+                predictions.append({"image_id": entry["id"], "category_id": category,
                                     "bbox": [x1, y1, x2 - x1, y2 - y1], "score": float(row[4] * row[5])})
         by_image[entry["id"]] = found
         say((index + 1) / max(1, len(val["images"])), f"{index + 1}/{len(val['images'])} held-out images")
     report = {"checkpoint_sha256": sha256(model / "checkpoint.pth"),
               "validation_images": len(val["images"]), "size": list(size),
-              "boxes": {n: sum(a["category_id"] == i + 1 for a in val["annotations"])
-                        for i, n in enumerate(classes)},
+              "boxes": {n: sum(a["category_id"] == category_by_name[n] for a in val["annotations"])
+                        for n in classes},
               "per_class": {}, "operating_points": {}}
     if predictions:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -278,10 +301,11 @@ def evaluate(args):
     truths = {}
     for a in val["annotations"]:
         x, y, w, h = a["bbox"]
-        truths.setdefault(a["image_id"], []).append((a["category_id"] - 1, [x, y, x + w, y + h]))
+        truths.setdefault(a["image_id"], []).append((a["category_id"], [x, y, x + w, y + h]))
     for threshold in (0.1, 0.2, 0.3, 0.5, 0.7):
         point = {}
-        for c, name in enumerate(classes):
+        for name in classes:
+            c = category_by_name[name]
             tp = fp = fn = 0
             for image_id, found in by_image.items():
                 remaining = [b for k, b in truths.get(image_id, []) if k == c]
@@ -339,34 +363,43 @@ def export(args):
 
     heads = RawHeads(net).eval()
     names = [f"{kind}_s{stride}" for stride in (8, 16, 32) for kind in ("reg", "obj", "cls")]
-    path = model / "model.onnx"
-    say(0.1, "exporting ONNX")
-    with torch.inference_mode():
-        torch.onnx.export(heads, torch.full((1, 3, *size), 114.0), str(path), input_names=["images"],
-                          output_names=names, opset_version=13, do_constant_folding=True)
-    onnx.checker.check_model(onnx.load(str(path)))
-    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-    val = json.loads((dataset / "annotations" / "instances_val.json").read_text())
-    worst = 0.0
-    for index, entry in enumerate(val["images"]):
-        image = np.asarray(Image.open(dataset / "images" / entry["file_name"]).convert("RGB"))[:, :, ::-1]
-        data = preproc(image, size)[0][None]
+    with tempfile.TemporaryDirectory(dir=model, prefix=".export-") as folder:
+        stage = Path(folder)
+        path = stage / "model.onnx"
+        say(0.1, "exporting ONNX")
         with torch.inference_mode():
-            expected = heads(torch.from_numpy(data))
-        for reference, result in zip(expected, session.run(None, {"images": data})):
-            worst = max(worst, float(np.max(np.abs(result - reference.numpy()))))
-        say(0.2 + 0.8 * (index + 1) / max(1, len(val["images"])), "checking ONNX against PyTorch")
-    if worst > 1e-2:
-        sys.exit(f"ONNX output differs from PyTorch by {worst}; not exporting")
-    (model / "labels.txt").write_text("\n".join(classes) + "\n")
-    audit = json.loads((dataset / "audit.json").read_text())
-    manifest = {"classes": classes, "input_shape": [1, 3, *size],
-                "input": "raw float32 BGR 0..255, top-left letterbox filled with 114",
-                "output_names": names, "opset": 13,
-                "onnx_sha256": sha256(path), "checkpoint_sha256": sha256(model / "checkpoint.pth"),
-                "dataset": audit.get("version"), "dataset_sha256": audit.get("sha256"),
-                "parity_images": len(val["images"]), "parity_max_abs_error": worst}
-    (model / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            torch.onnx.export(heads, torch.full((1, 3, *size), 114.0), str(path), input_names=["images"],
+                              output_names=names, opset_version=13, do_constant_folding=True)
+        onnx.checker.check_model(onnx.load(str(path)))
+        session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        val = json.loads((dataset / "annotations" / "instances_val.json").read_text())
+        if not val.get("images"):
+            sys.exit("no validation images for ONNX verification")
+        worst = 0.0
+        for index, entry in enumerate(val["images"]):
+            image = np.asarray(Image.open(dataset / "images" / entry["file_name"]).convert("RGB"))[:, :, ::-1]
+            data = preproc(image, size)[0][None]
+            with torch.inference_mode():
+                expected = heads(torch.from_numpy(data))
+            for reference, result in zip(expected, session.run(None, {"images": data})):
+                error = float(np.max(np.abs(result - reference.numpy())))
+                if not np.isfinite(error):
+                    sys.exit("ONNX verification produced nonfinite output")
+                worst = max(worst, error)
+            say(0.2 + 0.8 * (index + 1) / max(1, len(val["images"])), "checking ONNX against PyTorch")
+        if worst > 1e-2:
+            sys.exit(f"ONNX output differs from PyTorch by {worst}; not exporting")
+        (stage / "labels.txt").write_text("\n".join(classes) + "\n")
+        audit = json.loads((dataset / "audit.json").read_text())
+        manifest = {"classes": classes, "input_shape": [1, 3, *size],
+                    "input": "raw float32 BGR 0..255, top-left letterbox filled with 114",
+                    "output_names": names, "opset": 13,
+                    "onnx_sha256": sha256(path), "checkpoint_sha256": sha256(model / "checkpoint.pth"),
+                    "dataset": audit.get("version"), "dataset_sha256": audit.get("sha256"),
+                    "parity_images": len(val["images"]), "parity_max_abs_error": worst}
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        for name in ("labels.txt", "model.onnx", "manifest.json"):
+            os.replace(stage / name, model / name)
 
 
 def main():

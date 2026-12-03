@@ -16,13 +16,14 @@ kilix-nvr web                       # serve the browser UI on loopback, port 897
 kilix-nvr web install-service       # enable the optional web user service
 kilix-nvr events    [--since ...]   # query what happened
 kilix-nvr review                    # review interface
-kilix-nvr play      <event|time>    # playback
+kilix-nvr play      <event-id>      # print the footage path; use view --replay to browse by time
 kilix-nvr reanalyze <event>         # re-run detection over stored footage
 kilix-nvr clip      <event>         # cut it out of the segments, -c copy
 kilix-nvr objects   <event>         # the things it was, not the frames
 kilix-nvr zones     <name>          # a camera's zones and what they do
 kilix-nvr zone      add|remove|paint <name> ...
 kilix-nvr prune                     # apply retention
+kilix-nvr prune --set-cap-mb 500000 # save a global size cap; off removes it
 kilix-nvr detector add porch plates mode=motion  # attach a custom detector
 kilix-nvr detector list [porch]     # custom detectors, per camera
 kilix-nvr findings [--detector plates]  # what custom detectors saw
@@ -44,7 +45,7 @@ Press `g` to toggle the grid, Tab to cycle cameras, and `q` to quit.
 `--no-detect` disables viewer object detection; it does not change an existing
 recorder's policy or disable the viewer's motion and sound processing.
 
-**Viewing does not record.** New camera policies have recording disabled.
+**Viewing does not record.** New camera policies enable continuous recording and motion, with 14 days of retention.
 Use `set` to select recording and retention, then `run` or the user service to
 execute those policies. The event list and replay read this NVR's own store;
 pointing a camera at another recorder's RTSP relay does not import that
@@ -55,6 +56,10 @@ recorder and hourly retention units, then enables retention before restarting
 the recorder. A retention setup failure returns an error and leaves an already
 running recorder alone. Check `systemctl --user status kilix-nvr.service` and
 `systemctl --user list-timers kilix-nvr-prune.timer` after installation.
+
+The hourly job runs `prune` with no arguments, so the cap it enforces is the
+one saved with `--set-cap-mb`; `--cap-mb N` applies N to one run only. Each
+run prints the cap it used.
 
 Service installation snapshots the resolved NVR and RTSP data roots, plus any
 explicit `KILIX_OBJECT_DETECTOR`, `KILIX_SOUND_CLASSIFIER`, and

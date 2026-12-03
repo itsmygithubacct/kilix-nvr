@@ -2,21 +2,30 @@
 
 import configparser
 import datetime
+from functools import lru_cache
+import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
-import shlex
-import shutil
+import select
+import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
+from collections import namedtuple
+import errno
+import fcntl
 
 ROOT = Path(
-    os.environ.get("KILIX_NVR_HOME", "~/.local/gpu_terminal/kilix-nvr")
+    os.environ.get("KILIX_NVR_HOME") or "~/.local/gpu_terminal/kilix-nvr"
 ).expanduser()
 
 
@@ -77,15 +86,19 @@ def detector_labels(name):
         try:
             for line in (ROOT / "state/service.env").read_text().splitlines():
                 if line.split("=", 1)[0].strip() == key:
-                    command = line.split("=", 1)[1].strip().strip('"')
+                    command = line.split("=", 1)[1].strip()
+                    if command.startswith('"') and command.endswith('"'):
+                        # Undo the outer EnvironmentFile quoting emitted by quote_value.
+                        command = re.sub(r'\\(["\\])', r'\1', command[1:-1])
         except OSError:
             pass
-    command = command or shutil.which("kilix-detect-" + name, path=os.pathsep.join(
-        [os.environ.get("PATH", ""), str(Path("~/.local/bin").expanduser())]))
-    if not command:
-        raise FileNotFoundError(f"no kilix-detect-{name}")
-    out = subprocess.run(shlex.split(command) + ["--labels"], capture_output=True, text=True,
-                         timeout=60, check=True).stdout
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([env.get("PATH", ""), str(Path("~/.local/bin").expanduser())])
+    if command:
+        env[key] = command
+    binary = env.get("KILIX_NVR_EXECUTABLE", "kilix-nvr")
+    out = subprocess.run([binary, "detector", "labels", name], env=env,
+                         capture_output=True, text=True, timeout=60, check=True).stdout
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -95,22 +108,162 @@ def drawn_frame(camera, at):
     return path if path.is_file() else None
 
 
+# -- recorded segments ---------------------------------------------------
+#
+# The recorder names each segment by its session and a number,
+# <session>-000000.mkv, and keeps the wall-clock times beside them in
+# .<session>.kseg: an append-only index that is also the session's lease,
+# locked while the recorder lives. A name is an identity, not a time, so
+# the time comes from the index. Files named by the old pattern,
+# %Y-%m-%d_%H.%M.%S.mkv, keep their time from the name in local time.
+# This mirrors krtsp_segments_list() in third_party/kilix-rtsp, and lives
+# here because this file is also run alone, piped to a remote python3.
+
+SEGMENT_NUMBERED = re.compile(r"^(\d{8}T\d{6}Z-[0-9a-f]{8})-(\d{6,9})\.mkv$")
+SEGMENT_INDEX = re.compile(r"^\.(\d{8}T\d{6}Z-[0-9a-f]{8})\.kseg$")
+SEGMENT_LEGACY = re.compile(r"^(\d{4}-\d\d-\d\d_\d\d\.\d\d\.\d\d)\.mkv$")
+SEGMENT_STAMP = "%Y-%m-%d_%H.%M.%S"
+SEGMENT_MAGIC = "kilix-segments 1"
+# Matches KRTSP_SEGMENT_QUIET_SECONDS: an unindexed file is closed once
+# nothing has written it for this long.
+SEGMENT_QUIET_SECONDS = 600
+
+# start and end are epoch seconds (floats); end is the last write so far
+# while a segment is still being recorded.
+Segment = namedtuple("Segment", "start end finalized legacy path")
+
+
+def _read_index(folder, session):
+    """(live, {number: (start_ns, end_ns or None)}) or None without an index."""
+    try:
+        fd = os.open(folder / f".{session}.kseg", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            live = False
+        except OSError as error:
+            if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise
+            live = True
+        with os.fdopen(os.dup(fd), "r", errors="replace") as stream:
+            text = stream.read()
+    finally:
+        os.close(fd)
+    lines = text.split("\n")
+    if not lines or lines[0] != f"{SEGMENT_MAGIC} {session}":
+        return None
+    records = {}
+    for line in lines[1:-1]:      # the last piece is empty or a torn line
+        parts = line.split(" ")
+        try:
+            if parts[0] == "done" and len(parts) == 4:
+                records[int(parts[1])] = (int(parts[2]), int(parts[3]))
+            elif parts[0] == "open" and len(parts) == 3:
+                number = int(parts[1])
+                if records.get(number, (0, None))[1] is None:
+                    records[number] = (int(parts[2]), None)
+        except ValueError:
+            continue
+    return live, records
+
+
+def scan_segments(folder, now=None):
+    """Every segment in `folder`, oldest start first."""
+    now = time.time() if now is None else now
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    numbered, legacy, sessions = [], [], {}
+    for name in names:
+        match = SEGMENT_NUMBERED.match(name)
+        if match:
+            numbered.append((name, match[1], int(match[2])))
+            continue
+        match = SEGMENT_LEGACY.match(name)
+        if match:
+            legacy.append((name, match[1]))
+            continue
+        match = SEGMENT_INDEX.match(name)
+        if match:
+            sessions[match[1]] = None
+    highest = {}
+    for _, session, number in numbered:
+        highest[session] = max(highest.get(session, -1), number)
+    for session in list(sessions):
+        sessions[session] = _read_index(folder, session)
+
+    def quiet(info):
+        return info.st_mtime <= now and now - info.st_mtime >= SEGMENT_QUIET_SECONDS
+
+    found = []
+    for name, session, number in numbered:
+        path = folder / name
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        index = sessions.get(session)
+        record = index[1].get(number) if index else None
+        if index is None:
+            finalized = quiet(info)
+        elif not index[0]:
+            finalized = True
+        else:
+            finalized = (record is not None and record[1] is not None) or number < highest[session]
+        start = record[0] / 1e9 if record else info.st_mtime
+        end = record[1] / 1e9 if record and record[1] is not None else info.st_mtime
+        found.append(Segment(start, max(start, end), finalized, False, path))
+    for name, stamp in legacy:
+        path = folder / name
+        try:
+            info = path.lstat()
+            start = time.mktime(datetime.datetime.strptime(stamp, SEGMENT_STAMP).timetuple())
+        except (OSError, ValueError, OverflowError):
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        found.append(Segment(start, max(start, info.st_mtime), quiet(info), True, path))
+    return sorted(found, key=lambda s: (s.start, s.path.name))
+
+
 CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
+
+
+def recordings(camera):
+    """(start, end, path) of a camera's finished full-video segments, oldest first.
+
+    Times come from the recorder's index; a numbered segment counts once its
+    writer has closed it, an old-style one a little after its named start."""
+    rows = []
+    if Path(camera).name != camera:
+        return rows
+    now = time.time()
+    try:
+        found = scan_segments(ROOT / "segments" / camera, now)
+    except OSError:
+        return rows
+    for segment in found:
+        try:
+            if not segment.path.stat().st_size:
+                continue
+        except OSError:
+            continue
+        if segment.legacy:
+            if segment.start < now - 65:
+                rows.append((segment.start, segment.start + 60, str(segment.path)))
+        elif segment.finalized:
+            rows.append((segment.start, segment.end, str(segment.path)))
+    return rows
 
 
 def segments(camera):
     """(start, path) of a camera's retained full-video segments, oldest first."""
-    rows = []
-    if Path(camera).name != camera:
-        return rows
-    for path in (ROOT / "segments" / camera).glob("*.mkv"):
-        try:
-            start = datetime.datetime.strptime(path.stem, "%Y-%m-%d_%H.%M.%S").timestamp()
-            if path.stat().st_size and start < time.time() - 65:
-                rows.append((start, str(path)))
-        except (ValueError, OSError):
-            continue
-    return sorted(rows)
+    return [(start, path) for start, _, path in recordings(camera)]
 
 
 def candidates(camera, spec):
@@ -142,7 +295,8 @@ def candidates(camera, spec):
                 break
         for clip_start, clip_end, path in clips:
             if clip_start <= at <= max(clip_end, clip_start + 1):
-                return path, at - clip_start
+                origin = clip_start_time(path)
+                return path, at - (clip_start if origin is None else origin)
         return None, 0.0
 
     db = ROOT / "state/events.db"
@@ -158,8 +312,10 @@ def candidates(camera, spec):
                 for started, ended, path in clips:
                     if start <= started <= end:
                         middle = min(2.0, max(0, (ended or started) - started) / 2)
+                        origin = clip_start_time(path)
+                        offset = middle if origin is None else started + middle - origin
                         rows.append({"kind": "motion", "at": started + middle, "path": path,
-                                     "offset": middle, "label": ""})
+                                     "offset": offset, "label": ""})
             queries = []
             if "detection" in kinds:
                 queries.append(("detection", """SELECT d.at, d.label FROM detection d
@@ -257,7 +413,37 @@ def verdicts(con, detector=""):
     return out
 
 
-def footage_at(camera, at):
+@lru_cache(maxsize=256)
+def clip_origin(path, modified, size):
+    """Match a timestamped source packet against its stream-copied packet."""
+    def probe(entries, *extra):
+        result = subprocess.run(["ffprobe", "-v", "error", *extra, "-show_entries", entries,
+                                 "-of", "json", path], capture_output=True, check=True, timeout=15)
+        return json.loads(result.stdout)
+    try:
+        info = probe("format=start_time:format_tags=kilix_anchor")["format"]
+        tags = {k.lower(): v for k, v in info.get("tags", {}).items()}
+        epoch, fingerprint = tags["kilix_anchor"].split("|")
+        packets = probe("packet=pts_time,data_hash", "-select_streams", "v:0",
+                        "-read_intervals", "%+#1024", "-show_data_hash", "sha256")
+        matches = [float(p["pts_time"]) for p in packets["packets"]
+                   if p.get("data_hash") == fingerprint and "pts_time" in p]
+        if len(matches) == 1:
+            return float(epoch) - matches[0] + float(info["start_time"])
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+        pass
+    return None
+
+
+def clip_start_time(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return clip_origin(path, info.st_mtime_ns, info.st_size)
+
+
+def footage_at(camera, at, exact=False):
     """(path, offset) of the retained video holding moment `at`: a full-video
     segment, else an event clip; (None, 0) when none is kept."""
     for seg_start, path in reversed(segments(camera)):
@@ -273,7 +459,11 @@ def footage_at(camera, at):
                     WHERE e.camera=? AND m.kind='clip' AND e.started <= ? AND e.started >= ?
                     ORDER BY e.started DESC""", (camera, at, at - 3600)):
                 if at <= max(ended, started + 1) and Path(path).is_file():
-                    return path, at - started
+                    origin = clip_start_time(path)
+                    if origin is not None:
+                        return path, at - origin
+                    if not exact:
+                        return path, at - started
     return None, 0.0
 
 
@@ -311,7 +501,21 @@ def frame(spec):
     sys.stdout.buffer.flush()
 
 
-def cameras():
+def camera_lines(stream):
+    # Native groups may append members with several cameras= lines.
+    # The archive needs only stream fields. Preserve line numbers and
+    # strict duplicate detection for the camera sections themselves.
+    group = False
+    for line in stream:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            group = re.fullmatch(r'\[\s*group\s+"[^"]+"\s*\]', stripped) is not None
+            yield line
+        else:
+            yield "\n" if group else line
+
+
+def camera_sections():
     root = Path(
         os.environ.get("KILIX_RTSP_HOME", "~/.local/gpu_terminal/kilix-rtsp")
     ).expanduser()
@@ -325,78 +529,325 @@ def cameras():
             raise PermissionError(
                 "camera definitions must be private and owned by the viewer"
             )
-        config.read_file(stream)
+        try:
+            config.read_file(camera_lines(stream), source=str(path))
+        except (configparser.Error, UnicodeError) as exc:
+            line = getattr(exc, "lineno", None)
+            where = f" at line {line}" if line else ""
+            raise ValueError("Invalid camera definitions" + where) from None
     return {
-        m[1]: config[s].get("sub") or config[s].get("main")
+        m[1]: config[s]
         for s in config.sections()
-        if (m := re.fullmatch(r'camera "([^"]+)"', s))
+        if (m := re.fullmatch(r'\s*camera\s+"([^"]+)"\s*', s))
     }
 
 
-def private_input(url):
-    """ffmpeg input arguments that keep a credentialed URL out of argv.
+def cameras():
+    return {
+        name: section.get("sub") or section.get("main")
+        for name, section in camera_sections().items()
+    }
 
-    The process list is readable by every local account, so the URL goes
-    in a 0600 ffconcat manifest in the user's runtime directory instead,
-    the same way the recorder hands URLs to ffmpeg.  Returns the arguments
-    and the manifest path to remove afterwards (None when no secret).
+
+# Camera TLS, as kilix-rtsp checks it (its README, "Secure streams").
+# FFmpeg's RTSPS ignores tls_verify, so a checked rtsps:// stream reaches
+# FFmpeg only as plain RTSP through a loopback relay to a connection this
+# code opened and checked.  The settings are tls = verify (default, with an
+# optional tls_ca bundle), tls_pin = sha256:... (implies pin) and
+# tls = insecure.
+
+
+def camera_tls(section):
+    """(mode, ca_file, pin) for a camera section; ValueError if malformed."""
+    mode = section.get("tls")
+    ca = section.get("tls_ca")
+    pin_text = section.get("tls_pin")
+    if mode not in (None, "verify", "pin", "insecure"):
+        raise ValueError("tls must be verify, pin or insecure")
+    pin = None
+    if pin_text is not None:
+        digits = pin_text[7:] if pin_text.lower().startswith("sha256:") else pin_text
+        digits = digits.replace(":", "")
+        if not re.fullmatch(r"[0-9A-Fa-f]{64}", digits):
+            raise ValueError("tls_pin must be a SHA-256 fingerprint")
+        pin = bytes.fromhex(digits)
+        if mode not in (None, "pin"):
+            raise ValueError("tls_pin needs tls = pin")
+        mode = "pin"
+    mode = mode or "verify"
+    if mode == "pin" and pin is None:
+        raise ValueError("tls = pin needs tls_pin")
+    if ca is not None and (mode != "verify" or not ca.startswith("/")):
+        raise ValueError("tls_ca must be an absolute path, with tls = verify")
+    return mode, ca, pin
+
+
+def needs_relay(url, tls):
+    return url.lower().startswith("rtsps://") and tls[0] != "insecure"
+
+
+class TlsRefused(ConnectionError):
+    """The camera's certificate failed the configured check."""
+
+
+class TlsRelay:
+    """A loopback relay to one checked rtsps:// endpoint.
+
+    The first connection is opened and checked here, so a refusal raises
+    TlsRefused before FFmpeg exists.  Each connection FFmpeg makes is
+    joined to its own checked TLS connection; one that fails is closed
+    before a byte reaches the camera.
     """
-    if not urlsplit(url).password:
-        return ["-rtsp_transport", "tcp", "-i", url], None
-    base = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/kilix-rtsp-{os.getuid()}")
-    folder = base / "kilix-rtsp" if os.environ.get("XDG_RUNTIME_DIR") else base
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = folder.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PermissionError(f"{folder} must be private")
-    scheme, rest = url.split("://", 1)
-    authority, slash, path = rest.partition("/")
-    # The last '@' ends the userinfo, so a password may contain '@'.
-    userinfo, _, hostport = authority.rpartition("@")
-    host = hostport + slash + path
-    user, _, password = userinfo.partition(":")
-    safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
-    fd, name = tempfile.mkstemp(dir=folder, suffix=".ffconcat")
-    with os.fdopen(fd, "w") as manifest:
+
+    def __init__(self, url, tls, timeout=10):
+        self.mode, ca, self.pin = tls
+        parts = urlsplit(url)
+        self.host = parts.hostname
+        self.port = parts.port or 322
+        if not self.host:
+            raise TlsRefused("cannot read the host of the rtsps:// URL")
+        try:
+            ipaddress.ip_address(self.host)
+            self.literal = True
+        except ValueError:
+            self.literal = False
+        self.timeout = timeout
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if self.mode == "verify":
+            if ca:
+                context.load_verify_locations(cafile=ca)
+            else:
+                context.load_default_certs()
+        else:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        self.context = context
+        self.spare = self.open_checked()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.wake_read, self.wake_write = os.pipe()
+        authority_end = len(parts.scheme) + 3 + len(parts.netloc)
+        userinfo = parts.netloc.rpartition("@")[0]
+        self.local_url = ("rtsp://" + (userinfo + "@" if "@" in parts.netloc else "")
+                          + "127.0.0.1:%d" % self.listener.getsockname()[1]
+                          + url[authority_end:])
+        self.error = None
+        self.threads = []
+        self.closed = False
+        thread = threading.Thread(target=self.accept_loop, daemon=True)
+        thread.start()
+        self.threads.append(thread)
+
+    def where(self):
+        host = "[%s]" % self.host if ":" in self.host else self.host
+        return "%s:%d" % (host, self.port)
+
+    def open_checked(self):
+        try:
+            raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        except OSError as exc:
+            raise TlsRefused("TLS to %s refused: cannot connect: %s"
+                             % (self.where(), exc.strerror or exc)) from None
+        try:
+            tls = self.context.wrap_socket(
+                raw, server_hostname=None if self.literal and self.mode != "verify"
+                else self.host)
+        except ssl.SSLCertVerificationError as exc:
+            raw.close()
+            raise TlsRefused("TLS to %s refused: certificate rejected: %s"
+                             % (self.where(), exc.verify_message)) from None
+        except (ssl.SSLError, OSError) as exc:
+            raw.close()
+            raise TlsRefused("TLS to %s refused: TLS handshake failed: %s"
+                             % (self.where(), getattr(exc, "reason", None) or exc)) from None
+        if self.mode == "pin":
+            seen = hashlib.sha256(tls.getpeercert(binary_form=True) or b"").digest()
+            if not hmac.compare_digest(seen, self.pin):
+                tls.close()
+                raise TlsRefused(
+                    "TLS to %s refused: certificate fingerprint sha256:%s does not "
+                    "match tls_pin" % (self.where(), ":".join("%02X" % b for b in seen)))
+        return tls
+
+    def accept_loop(self):
+        while True:
+            ready, _, _ = select.select([self.listener, self.wake_read], [], [])
+            if self.wake_read in ready:
+                return
+            try:
+                client, peer = self.listener.accept()
+            except OSError:
+                continue
+            if not peer[0].startswith("127."):
+                client.close()
+                continue
+            camera, self.spare = self.spare, None
+            if camera is None:
+                try:
+                    camera = self.open_checked()
+                except TlsRefused as exc:
+                    self.error = str(exc)
+                    client.close()
+                    continue
+            thread = threading.Thread(target=self.pump, args=(client, camera), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+
+    def pump(self, client, camera):
+        # One thread per connection owns both sockets; an SSL object is not
+        # shared between threads, and non-blocking I/O cannot deadlock on a
+        # record that needs the other direction.
+        client.setblocking(False)
+        camera.setblocking(False)
+        up = down = b""
+        camera_closed = False
+        try:
+            while True:
+                progressed = True
+                while progressed:
+                    progressed = False
+                    if not up:
+                        try:
+                            up = client.recv(65536)
+                        except BlockingIOError:
+                            up = b""
+                        else:
+                            if not up:
+                                return  # FFmpeg has gone
+                            progressed = True
+                    if up:
+                        try:
+                            up = up[camera.send(up):]
+                            progressed = True
+                        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            pass
+                    if not down and not camera_closed:
+                        try:
+                            down = camera.recv(65536)
+                        except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                            down = b""
+                        else:
+                            camera_closed = not down
+                            progressed = True
+                    if down:
+                        try:
+                            down = down[client.send(down):]
+                            progressed = True
+                        except BlockingIOError:
+                            pass
+                    if camera_closed and not down:
+                        return
+                readers = [self.wake_read]
+                writers = []
+                if not up:
+                    readers.append(client)
+                if not down:
+                    readers.append(camera)
+                if down:
+                    writers.append(client)
+                if up:
+                    writers.append(camera)
+                ready, _, _ = select.select(readers, writers, [], 1.0)
+                if self.wake_read in ready:
+                    return
+        except (OSError, ssl.SSLError):
+            return
+        finally:
+            client.close()
+            camera.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        os.write(self.wake_write, b"x")
+        for thread in self.threads:
+            thread.join(timeout=5)
+        self.listener.close()
+        if self.spare is not None:
+            self.spare.close()
+        os.close(self.wake_read)
+        os.close(self.wake_write)
+
+
+def private_input(url):
+    """Return ffmpeg arguments and an anonymous manifest to pass as stdin."""
+    # Every configured URL goes through the manifest: query tokens and
+    # user-only logins are as secret as passwords.
+    safe = url
+    if urlsplit(url).password is not None:
+        scheme, rest = url.split("://", 1)
+        authority, slash, path = rest.partition("/")
+        # The last '@' ends the userinfo, so a password may contain '@'.
+        userinfo, _, hostport = authority.rpartition("@")
+        host = hostport + slash + path
+        user, _, password = userinfo.partition(":")
+        safe = f"{scheme}://{user}:{quote(unquote(password), safe='')}@{host}"
+    manifest = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+    try:
         manifest.write("ffconcat version 1.0\nfile '" + safe.replace("'", "'\\''")
                        + "'\noption rtsp_transport tcp\noption timeout 8000000\n")
+        manifest.seek(0)
+    except BaseException:
+        manifest.close()
+        raise
+    # A plain rtsp:// input - a relay included - may not open TLS inside
+    # FFmpeg, which would check nothing; only the explicit opt-out may.
+    protocols = ("file,rtsp,rtsps,tcp,udp,rtp,tls,crypto"
+                 if url.lower().startswith("rtsps://") else "file,rtsp,tcp,udp,rtp")
     return ["-f", "concat", "-safe", "0", "-protocol_whitelist",
-            "file,rtsp,rtsps,tcp,udp,rtp,tls,crypto", "-i", name], name
+            protocols, "-i", "/dev/stdin"], manifest
+
+
+def snapshot(url, tls):
+    """One JPEG frame of a camera to stdout."""
+    relay = None
+    if needs_relay(url, tls):
+        relay = TlsRelay(url, tls)
+        url = relay.local_url
+    source, manifest = private_input(url)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                *source,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=480:-2",
+                "-c:v",
+                "mjpeg",
+                "-threads",
+                "1",
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ],
+            stdin=manifest, timeout=8,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+    except subprocess.CalledProcessError:
+        if relay is not None and relay.error:
+            raise TlsRefused(relay.error) from None
+        raise
+    finally:
+        manifest.close()
+        if relay is not None:
+            relay.close()
 
 
 def read_archive(action, camera="", stamp=""):
-    urls = cameras()
     if action == "cameras":
-        return list(urls)
+        return list(cameras())
     if action == "snapshot":
-        source, manifest = private_input(urls[camera])
-        try:
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    *source,
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "scale=480:-2",
-                    "-c:v",
-                    "mjpeg",
-                    "-threads",
-                    "1",
-                    "-f",
-                    "image2pipe",
-                    "pipe:1",
-                ],
-                timeout=8,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-        finally:
-            if manifest:
-                os.unlink(manifest)
+        section = camera_sections()[camera]
+        snapshot(section.get("sub") or section.get("main"), camera_tls(section))
         return
     if action == "policies":
         # What the camera menu needs to offer the right motion toggle.
@@ -415,10 +866,21 @@ def read_archive(action, camera="", stamp=""):
     if action == "detector_labels":
         return detector_labels(camera)
     if action == "finding_frame":
-        drawn = drawn_frame(camera, stamp)
+        finding, sep, moment = str(stamp).partition("|")
+        manual = True
+        if sep:
+            stamp = moment
+            db = ROOT / "state/events.db"
+            with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+                row = con.execute("SELECT mode FROM finding WHERE id=? AND camera=? AND at=?",
+                                  (int(finding), camera, float(stamp))).fetchone()
+            if not row:
+                raise FileNotFoundError("the selected finding has expired")
+            manual = row[0] == "manual"
+        drawn = drawn_frame(camera, stamp) if manual else None
         if drawn:
             return frame("0|%s" % drawn)
-        path, offset = footage_at(camera, float(stamp))
+        path, offset = footage_at(camera, float(stamp), exact=True)
         if not path:
             raise FileNotFoundError("no retained video at that moment")
         return frame("%.3f|%s" % (offset, path))
@@ -508,8 +970,10 @@ def read_archive(action, camera="", stamp=""):
                 # verdict was cleared on the wall (a pruned finding is gone
                 # altogether and is not listed).
                 try:
-                    return [row[0] for row in con.execute(
-                        """SELECT f.id FROM finding f LEFT JOIN verdict v
+                    keys = ("id", "camera", "detector", "at", "mode", "label", "x", "y", "w", "h")
+                    return [dict(zip(keys, row)) for row in con.execute(
+                        """SELECT f.id,f.camera,f.detector,f.at,f.mode,f.label,f.x,f.y,f.w,f.h
+                        FROM finding f LEFT JOIN verdict v
                         ON v.finding = f.id WHERE v.finding IS NULL
                         AND (? = '' OR f.detector = ?)""", (camera, camera))]
                 except sqlite3.OperationalError:
@@ -571,21 +1035,17 @@ def read_archive(action, camera="", stamp=""):
     if action in ("events", "subjects", "findings", "verdicts", "unjudged", "retrain",
                   "boxes", "detector_labels"):
         return []
-    if camera not in urls or Path(camera).name != camera:
+    if Path(camera).name != camera or camera not in cameras():
         return rows
-    for path in (ROOT / "segments" / camera).glob("*.mkv"):
-        try:
-            start = datetime.datetime.strptime(
-                path.stem, "%Y-%m-%d_%H.%M.%S"
-            ).timestamp()
-            if path.stat().st_size and start < time.time() - 65:
-                rows.append([start, start + 60, "Recording", str(path)])
-        except (ValueError, FileNotFoundError):
-            continue
+    for start, end, path in recordings(camera):
+        rows.append([start, end, "Recording", path])
     return rows
 
 
 if __name__ == "__main__":
-    result = read_archive(*sys.argv[1:])
+    try:
+        result = read_archive(*sys.argv[1:])
+    except TlsRefused as exc:
+        sys.exit(f"kilix archive: {exc}")
     if result is not None:
         print(json.dumps(result))

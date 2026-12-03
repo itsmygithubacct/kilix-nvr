@@ -72,6 +72,9 @@ void knvr_relay_close(knvr_relay *relay)
     if (relay->fd >= 0) close(relay->fd);
     if (relay->pid > 0)
         while (waitpid(relay->pid, NULL, 0) < 0 && errno == EINTR) {}
+    /* Closed is the same as never opened: alive, and safe to close again. */
+    relay->fd = -1;
+    relay->pid = 0;
 }
 
 void knvr_relay_frame(knvr_relay *relay, const char *name, const uint8_t *bgra,
