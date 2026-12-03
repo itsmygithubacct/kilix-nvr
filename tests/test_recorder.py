@@ -10,6 +10,9 @@ import tempfile
 import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
+# Waits are bounds on how long a condition may take, not durations: a
+# slower build (make sanitize sets this) gets proportionally longer.
+TIME_SCALE = float(os.environ.get("KILIX_TEST_TIME_SCALE") or 1)
 
 
 class RecorderTests(unittest.TestCase):
@@ -59,7 +62,7 @@ for i in range(200):
         with sqlite3.connect(self.nvr / "state/events.db") as db, subprocess.Popen(
                 [BINARY, "run", "--no-publish"], env=self.env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + 20 * TIME_SCALE
             reached = False
             try:
                 while run.poll() is None and time.monotonic() < deadline:
@@ -101,7 +104,7 @@ for i in range(200):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
             try:
                 db_path = self.nvr / "state/events.db"
-                deadline = time.monotonic() + 12
+                deadline = time.monotonic() + 12 * TIME_SCALE
                 while time.monotonic() < deadline:
                     if db_path.exists():
                         with sqlite3.connect(db_path) as db:
@@ -111,7 +114,7 @@ for i in range(200):
                 else:
                     self.fail("decoder did not produce a pulse")
                 destination.unlink()
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 5 * TIME_SCALE
                 while time.monotonic() < deadline:
                     for path in destination.glob("cam1/*.mkv"):
                         if subprocess.run(["ffprobe", "-v", "quiet", str(path)]).returncode == 0:
@@ -129,14 +132,14 @@ for i in range(200):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
             try:
                 first = self.nvr / "segments/cam1"
-                deadline = time.monotonic() + 8
+                deadline = time.monotonic() + 8 * TIME_SCALE
                 while not any(first.glob("*.mkv")) and time.monotonic() < deadline:
                     time.sleep(.1)
                 self.assertTrue(any(first.glob("*.mkv")))
                 with self.sources.open("a") as file:
                     file.write('[camera "cam2"]\nmain = rtsp://example.invalid/cam2\n')
                 second = self.nvr / "segments/cam2"
-                deadline = time.monotonic() + 6
+                deadline = time.monotonic() + 6 * TIME_SCALE
                 while not any(second.glob("*.mkv")) and time.monotonic() < deadline:
                     time.sleep(.1)
                 self.assertTrue(any(second.glob("*.mkv")))

@@ -281,7 +281,8 @@ sanitize:
 	cp -R tests "$$work/tests"; \
 	$(MAKE) --no-print-directory -C "$$work" BUILD_DIR=build \
 		CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" \
-		WALL_TEST_ENV="env LD_PRELOAD=$$($(CC) -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0" test
+		WALL_TEST_ENV="env LD_PRELOAD=$$($(CC) -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=0" \
+		KILIX_TEST_TIME_SCALE=3 test
 
 # The object helper enters the installed YOLOX runtime through Kilix's model
 # and runtime checks. It never invokes the legacy model-fetching backend.
