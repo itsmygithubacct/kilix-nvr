@@ -110,6 +110,22 @@ void __wrap_ksd_close(ksd_listener *listener);
 bool __wrap_ksd_step(ksd_listener *listener, ksd_event *events, size_t capacity, size_t *count);
 const char *__wrap_ksd_error(const ksd_listener *listener);
 float __wrap_ksd_level(const ksd_listener *listener);
+float __wrap_ksd_threshold(const ksd_listener *listener, int class_id);
+bool __wrap_ksd_set_thresholds(ksd_listener *listener, const float values[KSD_CLASS_COUNT]);
+
+float __wrap_ksd_threshold(const ksd_listener *listener, int class_id)
+{
+    (void)listener;
+    return class_id >= 0 && class_id < KSD_CLASS_COUNT ? 0.5f : -1.0f;
+}
+bool __wrap_ksd_set_thresholds(ksd_listener *listener, const float values[KSD_CLASS_COUNT])
+{
+    (void)listener;
+    for (int c = 0; c < KSD_CLASS_COUNT; c++) {
+        fprintf(stderr, "threshold %s %.2f\n", ksd_label(c), (double)values[c]);
+    }
+    return true;
+}
 
 bool __wrap_ksd_open(ksd_listener **listener, const char *source, const ksd_options *options)
 {
@@ -123,6 +139,15 @@ bool __wrap_ksd_step(ksd_listener *listener, ksd_event *events, size_t capacity,
 {
     (void)listener; (void)events; (void)capacity;
     *count = 0;
+    if (getenv("FIXTURE_SOUNDS") != NULL) {
+        /* Speech and a dog in the same window. */
+        if (tick == 1 && capacity > 1) {
+            events[0] = (ksd_event){.class_id = KSD_SPEECH, .score = 0.9f};
+            events[1] = (ksd_event){.class_id = KSD_DOG, .score = 0.7f};
+            *count = 2;
+        }
+        return true;
+    }
     if (getenv("FIXTURE_STALLED_VIDEO") != NULL) {
         if (tick == 1 && capacity > 0) {
             events[0] = (ksd_event){.class_id = 0, .score = 0.9f};

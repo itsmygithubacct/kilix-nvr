@@ -108,6 +108,14 @@ typedef struct knvr_camera {
     /* Days to keep the full video when recording clips (0 = only the
      * short pre-roll buffer).  The clips themselves keep retain_days. */
     int video_days;
+
+    /* Sound classes that raise and extend events, e.g. "dog,glass";
+     * empty hears all of them (Frigate's audio `listen`). */
+    char sound_labels[128];
+
+    /* Per-class score bars, "dog:0.65,glass:0.2"; a class not named keeps
+     * the classifier's default (KILIX_SOUND_THRESHOLDS, else 0.5). */
+    char sound_thresholds[192];
 } knvr_camera;
 
 /* What a camera gets when it is added and nobody has said otherwise. */
@@ -119,6 +127,14 @@ typedef struct knvr_camera {
 
 /* True when `label` passes the camera's object list. */
 bool knvr_camera_keeps(const knvr_camera *camera, const char *label);
+
+/* True when a sound `label` passes the camera's sound list. */
+bool knvr_camera_hears(const knvr_camera *camera, const char *label);
+
+/* Write the camera's own threshold over values[class id] (kilix-sound-detect
+ * ids, `count` of them) for each class it names; returns how many. */
+size_t knvr_camera_sound_thresholds(const knvr_camera *camera, float *values,
+                                    size_t count);
 
 typedef struct knvr_config knvr_config;
 

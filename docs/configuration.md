@@ -187,6 +187,29 @@ only from this host, and grants no read access.
 Run `make test-relay` with those dependencies installed to exercise the
 relay using local synthetic camera feeds.
 
+## Sound events per camera
+
+With `sound_events=on` a camera hears all nine sound classes (speech, shout,
+dog, glass, alarm, siren, gunshot, vehicle, knock) at the classifier's
+score bar: 0.5, or the per-class file named by `KILIX_SOUND_THRESHOLDS`
+(`class=score` lines). Each camera can narrow both:
+
+```sh
+kilix-nvr set yard sound_events=on sound_labels=dog,glass,alarm \
+    sound_thresholds=dog:0.65,glass:0.3
+kilix-nvr set yard sound_labels= sound_thresholds=   # back to all, at the defaults
+```
+
+`sound_labels` lists the classes that open and extend events on this
+camera; any other class is ignored there. `sound_thresholds` sets the score
+a class needs on this camera, from 0 to 1, over the defaults; classes it
+does not name keep theirs. A sound event's detections carry the class as
+their label, so `alert_labels=person,glass` makes breaking glass an alert
+and `detection_labels` can list sound classes too (see
+[review severity](zones-and-tracking.md#review-severity)). The camera
+manager offers both settings, and a running recorder picks them up when
+changes are applied.
+
 ## Recording retention
 
 To keep a week of activity on the front camera, run:

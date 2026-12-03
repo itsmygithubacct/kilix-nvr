@@ -5,8 +5,8 @@ A network video recorder that lives in a terminal.
 **Status: it works.** Cameras record, motion gates a detector, detections
 become tracked objects, zones say where they were, sound events are heard,
 events are stored and reviewable, and retention deletes. Built and verified
-against live cameras. What is not here yet: per-class sound thresholds, and a
-positive control for six of the nine sound classes. Sound-model coverage is
+against live cameras. What is not here yet: a positive control for six of the
+nine sound classes. Sound-model coverage is
 incomplete; do not treat the available classes as equally validated.
 
 **Delivery:** Kilix runs it as `kilix nvr` (aliases `record`, `recorder`),
@@ -103,6 +103,7 @@ when you add the camera, and you can change any of them afterwards:
 | object classes | any COCO labels | person + animals |
 | audio record | on / off | **on** |
 | audio detection | on / off | off |
+| sound labels and thresholds | which of the nine classes, and the score each needs | all, 0.5 |
 | zone map | a kilix-mask file | — |
 | retain days | days this camera keeps | 14 |
 
@@ -146,7 +147,7 @@ whether it raises an event or suppresses one. Events live on disk by camera and
 timestamp, and SQLite holds the event history and must be backed up with the media. The reasons are in
 [docs/design.md](docs/design.md) and [docs/zones-and-tracking.md](docs/zones-and-tracking.md).
 
-The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yolox run`. These commands verify existing runtimes without installing or changing selection. The recorder accepts all nine sound classes and continued sound refreshes its five-second event quiet interval. Sound can open an event without motion; preclusive motion zones still suppress object requests. Provider outages remain explicit, and the live view marks unavailable providers. Sound strips display PCM amplitude and therefore have no class-probability threshold line.
+The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yolox run`. These commands verify existing runtimes without installing or changing selection. The recorder accepts all nine sound classes unless a camera's `sound_labels` narrows them, applies per-camera `sound_thresholds` over the classifier's defaults ([configuration](docs/configuration.md#sound-events-per-camera)), and continued sound refreshes its five-second event quiet interval. Sound can open an event without motion; preclusive motion zones still suppress object requests. Provider outages remain explicit, and the live view marks unavailable providers. Sound strips display PCM amplitude and therefore have no class-probability threshold line.
 
 ## Documentation
 

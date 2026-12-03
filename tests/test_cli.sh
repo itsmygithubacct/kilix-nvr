@@ -236,7 +236,8 @@ subprocess.run([sys.argv[1],"add","cam1"],check=True)
 examples = {'motion detection':'motion=on','object detection':'detect=on-view',
             'object classes':'objects=person','audio record':'audio=on',
             'audio detection':'sound_events=on','zone map':'zones=/tmp/zones.png','retain days':'retain_days=7',
-            'retain mode':'retain_mode=motion'}
+            'retain mode':'retain_mode=motion',
+            'sound labels and thresholds':'sound_thresholds=dog:0.6'}
 assert set(rows[2:]) == set(examples) | {'record'}
 for label in examples:
     subprocess.run([sys.argv[1],'set','cam1',examples[label]], check=True)

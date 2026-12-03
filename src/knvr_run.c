@@ -284,6 +284,28 @@ static bool resolve_url(const char *name, bool prefer_sub, char *out,
  * started two different ways is two things to keep in step - and the
  * retry path is the one that runs for weeks.
  */
+/*
+ * The camera's own score bar for each sound class it names, over the
+ * classifier's defaults (KILIX_SOUND_THRESHOLDS, else 0.5).  Applied on
+ * every open, because a reopened listener starts from the defaults.
+ */
+static void apply_sound_thresholds(camera_run *run)
+{
+    float values[KSD_CLASS_COUNT];
+
+    if (run->policy.sound_thresholds[0] == '\0') {
+        return;
+    }
+    for (int c = 0; c < KSD_CLASS_COUNT; c++) {
+        values[c] = ksd_threshold(run->sound, c);
+    }
+    if (knvr_camera_sound_thresholds(&run->policy, values, KSD_CLASS_COUNT) > 0u &&
+        !ksd_set_thresholds(run->sound, values)) {
+        (void)fprintf(stderr, "kilix-nvr: %s: sound thresholds rejected; "
+                              "using the defaults\n", run->name);
+    }
+}
+
 static bool start_listener(camera_run *run)
 {
     ksd_options sound_options;
@@ -316,6 +338,7 @@ static bool start_listener(camera_run *run)
 
         if (knvr_listener_open(&run->sound, &run->sound_relay, sound_url,
                                &sound_options, error, sizeof(error))) {
+            apply_sound_thresholds(run);
             return true;
         }
         if (error[0] != '\0' && run->sound_restarts == 0u) {
@@ -1210,6 +1233,12 @@ static float listen(camera_run *run, knvr_store *store, bool verbose)
     for (size_t h = 0u; h < count; h++) {
         knvr_detection record;
         const int64_t at = (int64_t)time(NULL);
+        const char *label = ksd_label(heard[h].class_id);
+
+        /* A sound the camera does not listen for did not happen here. */
+        if (label == NULL || !knvr_camera_hears(&run->policy, label)) {
+            continue;
+        }
 
         /* A sound with nothing moving still deserves an event: a noise in
          * the dark is exactly what a motion gate cannot see. */

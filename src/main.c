@@ -166,7 +166,8 @@ static int usage(FILE *stream)
         "default 0 = pre-roll only), "
         "min_score=0..1 (default 0.5), threshold=0..1 (default\n"
         "0.7), objects=person,dog,...,\n"
-        "mask=PATH, zones=PATH, alert_labels=person,car, alert_zones=, detection_labels=\n"
+        "mask=PATH, zones=PATH, alert_labels=person,car, alert_zones=, detection_labels=,\n"
+        "sound_labels=dog,glass,... (default all), sound_thresholds=dog:0.65,glass:0.3,...\n"
         "\n"
         "Cameras and their URLs come from kilix-rtsp's cameras.conf; this\n"
         "stores only what to do with them.  Data lives under\n"
@@ -388,12 +389,13 @@ static int command_cameras(knvr_config *config, bool settings)
     if (settings) {
         for (size_t i = 0; i < count && i < KNVR_CAMERA_MAX; i++) {
             const knvr_camera *c = &cameras[i];
-            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%d\t%s\t%s\t%s\t%s\n", c->name,
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%.2f\t%.2f\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", c->name,
                    knvr_record_mode_name(c->record), knvr_detect_policy_name(c->detect),
                    c->motion ? "on" : "off", c->audio ? "on" : "off",
                    c->sound_events ? "on" : "off", c->retain_days,
                    c->snapshot_days, c->min_score, c->threshold, c->objects,
-                   c->video_days, c->retain_mode, c->alert_labels, c->alert_zones, c->detection_labels);
+                   c->video_days, c->retain_mode, c->alert_labels, c->alert_zones, c->detection_labels,
+                   c->sound_labels, c->sound_thresholds);
         }
         return count <= KNVR_CAMERA_MAX ? 0 : 1;
     }

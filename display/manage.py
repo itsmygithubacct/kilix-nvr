@@ -82,7 +82,7 @@ def main():
                 "settings",
                 nargs="+",
                 metavar="KEY=VALUE",
-                help="record, motion, detect, audio, sound_events, retain_days, retain_mode, alert_labels, alert_zones, detection_labels, snapshot_days, video_days, min_score, threshold, objects, mask or zones",
+                help="record, motion, detect, audio, sound_events, retain_days, retain_mode, alert_labels, alert_zones, detection_labels, sound_labels, sound_thresholds, snapshot_days, video_days, min_score, threshold, objects, mask or zones",
             )
         if action == "remove":
             sub.add_argument(

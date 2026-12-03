@@ -30,6 +30,8 @@ FIELDS = {
     "alert_labels": ("Alert labels", ()),
     "alert_zones": ("Required alert zones", ()),
     "detection_labels": ("Detection labels (empty = all)", ()),
+    "sound_labels": ("Sound labels heard (empty = all)", ()),
+    "sound_thresholds": ("Sound thresholds (label:score,...)", ()),
 }
 # Free-text fields that are whole numbers of days, for a spin box.
 DAY_FIELDS = ("retain_days", "snapshot_days", "video_days")

@@ -16,8 +16,10 @@
 #include "knvr_paths.h"
 #include "knvr_sqlite.h"
 #include "kilix_object_detect.h"
+#include "kilix_sound_detect.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -133,6 +135,10 @@ static bool migrate(sqlite3 *db)
            knvr_sqlite_add_column(db, "camera", "alert_zones",
                                   "TEXT NOT NULL DEFAULT ''") &&
            knvr_sqlite_add_column(db, "camera", "detection_labels",
+                                  "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "camera", "sound_labels",
+                                  "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "camera", "sound_thresholds",
                                   "TEXT NOT NULL DEFAULT ''") &&
            knvr_sqlite_add_column(db, "detector", "repeat",
                                   "INTEGER NOT NULL DEFAULT 30");
@@ -360,12 +366,17 @@ static void read_row(sqlite3_stmt *statement, knvr_camera *out)
     (void)snprintf(out->detection_labels, sizeof(out->detection_labels), "%s",
                    sqlite3_column_text(statement, 17));
     out->video_days = sqlite3_column_int(statement, 13);
+    (void)snprintf(out->sound_labels, sizeof(out->sound_labels), "%s",
+                   sqlite3_column_text(statement, 18));
+    (void)snprintf(out->sound_thresholds, sizeof(out->sound_thresholds), "%s",
+                   sqlite3_column_text(statement, 19));
 }
 
 static const char SELECT_COLUMNS[] =
     "SELECT name, record, detect, motion, audio, sound_events, retain_days, "
     "mask, zones, min_score, objects, snapshot_days, threshold, video_days, "
-    "retain_mode, alert_labels, alert_zones, detection_labels FROM camera";
+    "retain_mode, alert_labels, alert_zones, detection_labels, sound_labels, "
+    "sound_thresholds FROM camera";
 
 bool knvr_config_get(
     const knvr_config *config, const char *name, knvr_camera *out)
@@ -462,8 +473,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
             "audio = ?5, sound_events = ?6, retain_days = ?7, mask = ?8, "
             "zones = ?9, min_score = ?10, objects = ?11, "
             "snapshot_days = ?12, threshold = ?13, video_days = ?14, "
-            "retain_mode = ?15, alert_labels = ?16, alert_zones = ?17, detection_labels = ?18 "
-            "WHERE name = ?1;",
+            "retain_mode = ?15, alert_labels = ?16, alert_zones = ?17, detection_labels = ?18, "
+            "sound_labels = ?19, sound_thresholds = ?20 WHERE name = ?1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot write");
     }
@@ -487,6 +498,8 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
     (void)sqlite3_bind_text(statement, 16, camera->alert_labels, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 17, camera->alert_zones, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 18, camera->detection_labels, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 19, camera->sound_labels, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_text(statement, 20, camera->sound_thresholds, -1, SQLITE_TRANSIENT);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -799,6 +812,73 @@ bool knvr_camera_set(
         strcpy(list, value);
         return true;
     }
+    if (strcmp(key, "sound_labels") == 0) {
+        char copy[sizeof(camera->sound_labels)];
+        char *save = NULL;
+        const size_t length = strlen(value);
+
+        if (length >= sizeof(copy) ||
+            (length > 0 && (value[0] == ',' || value[length - 1] == ',' ||
+                            strstr(value, ",,") != NULL))) {
+            if (reason != NULL) *reason = "sound_labels is a comma list of sound classes";
+            return false;
+        }
+        (void)snprintf(copy, sizeof(copy), "%s", value);
+        for (char *label = strtok_r(copy, ",", &save); label != NULL;
+             label = strtok_r(NULL, ",", &save)) {
+            if (ksd_class_from_name(label) < 0) {
+                if (reason != NULL) {
+                    *reason = "sound labels are speech, shout, dog, glass, alarm, "
+                              "siren, gunshot, vehicle and knock";
+                }
+                return false;
+            }
+        }
+        (void)snprintf(camera->sound_labels, sizeof(camera->sound_labels), "%s", value);
+        return true;
+    }
+    if (strcmp(key, "sound_thresholds") == 0) {
+        char copy[sizeof(camera->sound_thresholds)];
+        char *save = NULL;
+        bool seen[KSD_CLASS_COUNT] = {false};
+        const size_t length = strlen(value);
+
+        if (length >= sizeof(copy) ||
+            (length > 0 && (value[0] == ',' || value[length - 1] == ',' ||
+                            strstr(value, ",,") != NULL))) {
+            if (reason != NULL) *reason = "sound_thresholds is label:score,...";
+            return false;
+        }
+        (void)snprintf(copy, sizeof(copy), "%s", value);
+        for (char *item = strtok_r(copy, ",", &save); item != NULL;
+             item = strtok_r(NULL, ",", &save)) {
+            char *colon = strchr(item, ':');
+            char *end = NULL;
+            int class_id;
+            double score;
+
+            if (colon == NULL) {
+                if (reason != NULL) *reason = "sound_thresholds is label:score,...";
+                return false;
+            }
+            *colon = '\0';
+            class_id = ksd_class_from_name(item);
+            score = strtod(colon + 1, &end);
+            if (class_id < 0 || class_id >= KSD_CLASS_COUNT || seen[class_id] ||
+                end == colon + 1 || *end != '\0' || !isfinite(score) ||
+                score < 0.0 || score > 1.0) {
+                if (reason != NULL) {
+                    *reason = "sound_thresholds names each sound class once, "
+                              "with a score from 0 to 1";
+                }
+                return false;
+            }
+            seen[class_id] = true;
+        }
+        (void)snprintf(camera->sound_thresholds, sizeof(camera->sound_thresholds), "%s",
+                       value);
+        return true;
+    }
     if (strcmp(key, "objects") == 0) {
         char copy[sizeof(camera->objects)];
         char *save = NULL;
@@ -886,6 +966,63 @@ bool knvr_camera_keeps(const knvr_camera *camera, const char *label)
         at = comma + 1;
     }
     return false;
+}
+
+bool knvr_camera_hears(const knvr_camera *camera, const char *label)
+{
+    if (camera == NULL || label == NULL) {
+        return false;
+    }
+    if (camera->sound_labels[0] == '\0') {
+        return true;
+    }
+    const size_t length = strlen(label);
+    for (const char *at = camera->sound_labels; *at != '\0';) {
+        const char *comma = strchr(at, ',');
+        const size_t span = comma != NULL ? (size_t)(comma - at) : strlen(at);
+
+        if (span == length && strncmp(at, label, length) == 0) {
+            return true;
+        }
+        if (comma == NULL) {
+            break;
+        }
+        at = comma + 1;
+    }
+    return false;
+}
+
+size_t knvr_camera_sound_thresholds(const knvr_camera *camera, float *values,
+                                    size_t count)
+{
+    char copy[sizeof(camera->sound_thresholds)];
+    char *save = NULL;
+    size_t applied = 0u;
+
+    if (camera == NULL || values == NULL) {
+        return 0u;
+    }
+    /* Validated when it was set; anything unreadable is skipped. */
+    (void)snprintf(copy, sizeof(copy), "%s", camera->sound_thresholds);
+    for (char *item = strtok_r(copy, ",", &save); item != NULL;
+         item = strtok_r(NULL, ",", &save)) {
+        char *colon = strchr(item, ':');
+        char *end = NULL;
+
+        if (colon == NULL) {
+            continue;
+        }
+        *colon = '\0';
+        const int class_id = ksd_class_from_name(item);
+        const double score = strtod(colon + 1, &end);
+        if (class_id < 0 || (size_t)class_id >= count || *end != '\0' ||
+            !isfinite(score) || score < 0.0 || score > 1.0) {
+            continue;
+        }
+        values[class_id] = (float)score;
+        applied++;
+    }
+    return applied;
 }
 
 bool knvr_camera_is_blind(const knvr_camera *camera, bool viewer_attached)

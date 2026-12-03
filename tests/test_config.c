@@ -1,4 +1,5 @@
 #include "knvr_config.h"
+#include "kilix_sound_detect.h"
 #include "knvr_paths.h"
 
 #include <sqlite3.h>
@@ -94,6 +95,39 @@ test_a_new_camera_records_continuously(void)
         CHECK(!knvr_camera_keeps(&camera, "dog"));
         CHECK(knvr_camera_set(&camera, "objects=", &reason));
         CHECK(knvr_camera_keeps(&camera, "dog"));
+    }
+    {
+        /* Which sounds count, and how sure each must be. */
+        const char *reason = NULL;
+        float values[KSD_CLASS_COUNT];
+
+        CHECK(knvr_config_get(config, "hallway", &camera));
+        CHECK(camera.sound_labels[0] == '\0' && camera.sound_thresholds[0] == '\0');
+        CHECK(knvr_camera_hears(&camera, "speech") && knvr_camera_hears(&camera, "knock"));
+        CHECK(knvr_camera_set(&camera, "sound_labels=dog,glass", &reason));
+        CHECK(knvr_camera_hears(&camera, "dog") && !knvr_camera_hears(&camera, "speech"));
+        CHECK(knvr_camera_set(&camera, "sound_thresholds=dog:0.65,glass:0.2", &reason));
+        for (int c = 0; c < KSD_CLASS_COUNT; c++) values[c] = 0.5f;
+        CHECK(knvr_camera_sound_thresholds(&camera, values, KSD_CLASS_COUNT) == 2u);
+        CHECK(values[KSD_DOG] > 0.649f && values[KSD_DOG] < 0.651f);
+        CHECK(values[KSD_GLASS] > 0.199f && values[KSD_GLASS] < 0.201f);
+        CHECK(values[KSD_SPEECH] == 0.5f);
+        CHECK(!knvr_camera_set(&camera, "sound_labels=dog,toaster", &reason));
+        CHECK(!knvr_camera_set(&camera, "sound_labels=dog,,glass", &reason));
+        CHECK(!knvr_camera_set(&camera, "sound_thresholds=dog:1.5", &reason));
+        CHECK(!knvr_camera_set(&camera, "sound_thresholds=dog:0.5,dog:0.6", &reason));
+        CHECK(!knvr_camera_set(&camera, "sound_thresholds=toaster:0.5", &reason));
+        CHECK(!knvr_camera_set(&camera, "sound_thresholds=dog", &reason));
+        CHECK(!knvr_camera_set(&camera, "sound_thresholds=dog:nan", &reason));
+        CHECK(strcmp(camera.sound_labels, "dog,glass") == 0);
+        CHECK(knvr_config_put(config, &camera));
+        CHECK(knvr_config_get(config, "hallway", &camera));
+        CHECK(strcmp(camera.sound_labels, "dog,glass") == 0);
+        CHECK(strcmp(camera.sound_thresholds, "dog:0.65,glass:0.2") == 0);
+        CHECK(knvr_camera_set(&camera, "sound_labels=", &reason));
+        CHECK(knvr_camera_hears(&camera, "speech"));
+        CHECK(knvr_camera_set(&camera, "sound_thresholds=", &reason));
+        CHECK(knvr_camera_sound_thresholds(&camera, values, KSD_CLASS_COUNT) == 0u);
     }
 
     knvr_config_close(config);

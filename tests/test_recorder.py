@@ -490,6 +490,28 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                              [(1700000001, 1700000006)])
             self.assertEqual(db.execute("SELECT count(*) FROM detection").fetchone()[0], 1)
 
+    def test_sound_labels_and_thresholds_per_camera(self):
+        self.command("set", "cam1", "record=off", "sound_events=on", "sound_labels=dog",
+                     "sound_thresholds=dog:0.65,glass:0.2")
+        run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
+                              "--seconds", "8"], env={**self.env, "FIXTURE_SOUNDS": "1"},
+                             text=True, capture_output=True, check=True, timeout=10)
+        self.assertIn("threshold dog 0.65", run.stderr)
+        self.assertIn("threshold glass 0.20", run.stderr)
+        self.assertIn("threshold speech 0.50", run.stderr)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            self.assertEqual(db.execute("SELECT label FROM detection").fetchall(), [("dog",)])
+        # Unrestricted, both are heard and the defaults are left alone.
+        self.command("set", "cam1", "sound_labels=", "sound_thresholds=")
+        (self.nvr / "state/events.db").unlink()
+        run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
+                              "--seconds", "8"], env={**self.env, "FIXTURE_SOUNDS": "1"},
+                             text=True, capture_output=True, check=True, timeout=10)
+        self.assertNotIn("threshold", run.stderr)
+        with sqlite3.connect(self.nvr / "state/events.db") as db:
+            self.assertEqual(sorted(db.execute("SELECT label FROM detection").fetchall()),
+                             [("dog",), ("speech",)])
+
     def test_shared_detector_visits_each_of_three_cameras_once_per_pass(self):
         for name in ("cam2", "cam3"):
             with self.sources.open("a") as stream:
