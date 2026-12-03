@@ -36,7 +36,8 @@ test_a_new_camera_records_continuously(void)
     CHECK(camera.record == KNVR_RECORD_CONTINUOUS);
     CHECK(camera.detect == KNVR_DETECT_OFF);
     CHECK(camera.motion);
-    CHECK(!camera.audio);
+    /* Audio is on so the segments keep the camera's audio track. */
+    CHECK(camera.audio);
     CHECK(!camera.sound_events);
     /* Continuous recording by default, kept for two weeks. */
     CHECK(camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);

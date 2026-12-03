@@ -97,7 +97,7 @@ when you add the camera, and you can change any of them afterwards:
 | motion detection | on / off (right-click a live tile to toggle) | **on** |
 | object detection | `off` / `always` / `on-view` | off |
 | object classes | any COCO labels | person + animals |
-| audio record | on / off | off |
+| audio record | on / off | **on** |
 | audio detection | on / off | off |
 | zone map | a kilix-mask file | — |
 | retain days | days this camera keeps | 14 |

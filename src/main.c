@@ -73,8 +73,8 @@ static int usage(FILE *stream)
         "  display                 open the live camera wall and recording history in a Kilix tab\n"
         "  train [project]         label frames and train, review and install custom\n"
         "                          detector models (docs/custom-detectors.md)\n"
-        "  add <name>              onboard a camera; records continuously,\n"
-        "                          kept 14 days, motion enabled\n"
+        "  add <name>              onboard a camera; records continuously with\n"
+        "                          audio, kept 14 days, motion enabled\n"
         "  set <name> <k=v>...     change what it does\n"
         "  cameras                 what exists and what each one is doing\n"
         "  check <name> [--seconds N]\n"
@@ -470,10 +470,10 @@ static int selftest(void)
          !knvr_config_add(config, "../escape"));
 
     TEST("it reads back", knvr_config_get(config, "selftest-cam", &camera));
-    TEST("recording continuously with motion, everything else off",
+    TEST("recording continuously with motion and audio, everything else off",
          camera.record == KNVR_RECORD_CONTINUOUS &&
              camera.detect == KNVR_DETECT_OFF && camera.motion &&
-             !camera.audio && !camera.sound_events &&
+             camera.audio && !camera.sound_events &&
              camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
 
     TEST("capabilities parse",

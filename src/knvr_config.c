@@ -69,7 +69,7 @@ static const char SCHEMA[] =
     "  record INTEGER NOT NULL DEFAULT 0,"
     "  detect INTEGER NOT NULL DEFAULT 0,"
     "  motion INTEGER NOT NULL DEFAULT 0,"
-    "  audio INTEGER NOT NULL DEFAULT 0,"
+    "  audio INTEGER NOT NULL DEFAULT 1,"
     "  sound_events INTEGER NOT NULL DEFAULT 0,"
     "  retain_days INTEGER NOT NULL DEFAULT 14,"
     "  mask TEXT NOT NULL DEFAULT '',"
@@ -248,8 +248,8 @@ bool knvr_config_add(knvr_config *config, const char *name)
                     "'-' or '_'");
     }
     if (sqlite3_prepare_v2(config->db,
-                           "INSERT INTO camera (name, retain_days, record, motion) "
-                           "VALUES (?1, ?2, ?3, 1);", -1,
+                           "INSERT INTO camera (name, retain_days, record, motion, audio) "
+                           "VALUES (?1, ?2, ?3, 1, 1);", -1,
                            &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot add");
     }
