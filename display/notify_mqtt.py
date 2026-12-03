@@ -66,6 +66,9 @@ def parse(raw, error, private_file):
         if value is not None and (not isinstance(value, str) or not value):
             error(f"mqtt.{key} must be a non-empty string")
         settings[key] = value
+    for key in ("ca_file", "cert_file", "key_file", "password_file"):
+        if settings[key]:
+            settings[key] = str(Path(settings[key]).expanduser())
     for key in ("topic_prefix", "discovery_prefix"):
         try:
             mqtt.check_topic(settings[key] + "/x")

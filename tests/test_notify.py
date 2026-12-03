@@ -459,6 +459,18 @@ class MqttConfigTests(unittest.TestCase):
                       shown)
         self.assertNotIn("hunter2", shown)
 
+    def test_home_relative_files(self):
+        secret = ROOT / ".config/kilix-nvr/mqtt-password"
+        secret.parent.mkdir(parents=True, exist_ok=True)
+        secret.write_text("from-home\n")
+        secret.chmod(0o600)
+        path = self.config({"host": "b", "username": "nvr",
+                            "password_file": "~/.config/kilix-nvr/mqtt-password"})
+        shown = subprocess.run([BINARY, "notify", "--config", str(path), "check"], env=ENV,
+                               capture_output=True, text=True)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn("with a password", shown.stdout)
+
     def test_refused(self):
         for mqtt, mode, words in [
             ({"host": "b", "username": "nvr", "password_file": "PASSWORD"}, 0o640, "mode 0600"),

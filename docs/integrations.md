@@ -154,6 +154,7 @@ so the two can share a broker:
 | `discovery_prefix` | `homeassistant` | Home Assistant's discovery prefix |
 | `node_id` | `kilix_nvr` | discovery node and unique ID prefix |
 
+The file settings accept `~` for the recorder account's home directory.
 The password file must belong to the recorder's account with mode 0600, and
 so must a client key. The password is read once at start, sent only in the
 MQTT CONNECT packet and never logged or shown by `kilix-nvr notify check`.
