@@ -233,7 +233,8 @@ while a recording, clip or single camera's live view is playing.
 
 Use an SSH alias with non-interactive login as the recording user. The recorder
 needs Python 3 and FFmpeg. The workstation needs Kilix, Python 3 with Pillow,
-DejaVu Sans, FFmpeg and OpenSSH for remote archives. Frigate support uses its
+DejaVu Sans, FFmpeg (with `ffplay` for playback sound) and OpenSSH for remote
+archives. Frigate support uses its
 existing API and was tested with 0.14. The wall reads camera previews,
 snapshots and event details from Frigate's unauthenticated API (port 5000),
 which is plain HTTP: across a network it sends all of them in cleartext to
@@ -301,7 +302,12 @@ additional controls on smaller displays.
 Motion clips and camera recordings share the same playback controls. Click
 **Pause** or **Resume**, jump back ten seconds, or select **¼×**, **½×**,
 **1×**, **2×** or **4×**. Click the timeline to seek, including while paused.
-At the end, **Replay** starts the same footage from the beginning.
+At the end, **Replay** starts the same footage from the beginning. A recording
+from this recorder that has sound plays it through `ffplay` on the
+workstation, from the displayed position, following pause, seeks and the
+speed (pitch-preserving); **♪ Sound** mutes it and **♪ Muted** brings it
+back. The picture and the sound are paced separately and resynchronise at
+every pause, seek or speed change. Without `ffplay` the picture plays alone.
 
 A motion clip or detection the recorder has not seen reviewed shows a dot
 before its time. Right-click it and choose **Mark reviewed** (or **Mark new**);

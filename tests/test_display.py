@@ -607,6 +607,86 @@ class DisplayTests(unittest.TestCase):
             finally:
                 player.stop()
 
+    def test_playback_plays_the_recordings_sound(self):
+        def wait_until(predicate):
+            deadline = time.monotonic() + 6
+            while not predicate():
+                if time.monotonic() > deadline:
+                    self.fail("Timed out waiting for playback")
+                time.sleep(0.01)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            log = tmp / "ffplay.log"
+            fake = tmp / "ffplay"
+            fake.write_text("#!/bin/sh\necho \"$*\" >> \"$FFPLAY_LOG\"\nexec sleep 30\n")
+            fake.chmod(0o700)
+            sound, silent = tmp / "sound.mkv", tmp / "silent.mkv"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=64x48:rate=8", "-f", "lavfi", "-i", "sine=r=8000",
+                            "-t", "14", "-c:v", "mpeg4", "-c:a", "pcm_s16le", sound], check=True)
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=64x48:rate=8", "-t", "14", "-c:v", "mpeg4", silent],
+                           check=True)
+            calls = lambda: log.read_text().splitlines() if log.exists() else []
+            playing = lambda: player.audio is not None and player.audio.poll() is None
+
+            def launched(count):
+                """The count'th ffplay's arguments, once it has written them."""
+                wait_until(lambda: len(calls()) >= count)
+                self.assertEqual(len(calls()), count)
+                return calls()[-1]
+
+            with patch.dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", FFPLAY_LOG=str(log)):
+                player = display.Player(Mock(host=None))
+                try:
+                    player.play((0, 14, "Motion clip", str(sound), "Kilix"), 3)
+                    wait_until(lambda: player.frame is not None and playing())
+                    self.assertTrue(player.has_audio)
+                    first = launched(1)
+                    self.assertIn("-nodisp", first)
+                    self.assertIn("-ss 3.000", first)
+                    self.assertTrue(first.endswith(str(sound)))
+                    self.assertNotIn("atempo", first)
+                    # Paused is silent; resuming starts where the picture is.
+                    player.toggle_pause()
+                    self.assertFalse(playing())
+                    position = player.position
+                    player.toggle_pause()
+                    self.assertTrue(playing())
+                    self.assertIn(f"-ss {position:.3f}", launched(2))
+                    # Speed changes the tempo, in factors ffmpeg accepts.
+                    player.set_speed(2)
+                    self.assertIn("-af atempo=2 ", launched(3))
+                    player.set_speed(0.25)
+                    self.assertIn("-af atempo=0.5,atempo=0.5 ", launched(4))
+                    player.set_speed(1)
+                    launched(5)
+                    # Muted until unmuted; a seek brings the sound back with
+                    # the first new picture.
+                    player.toggle_mute()
+                    self.assertFalse(playing())
+                    player.seek(8)
+                    wait_until(lambda: player.frame is not None and player.position >= 8)
+                    time.sleep(0.2)
+                    self.assertEqual(len(calls()), 5)
+                    player.toggle_mute()
+                    self.assertTrue(playing())
+                    launched(6)
+                    player.seek(5)
+                    self.assertIn("-ss 5.000", launched(7))
+                    audio = player.audio
+                    player.stop()
+                    self.assertIsNotNone(audio.poll())
+                    # A recording without sound starts no player.
+                    player.play((0, 14, "Motion clip", str(silent), "Kilix"))
+                    wait_until(lambda: player.frame is not None)
+                    time.sleep(0.2)
+                    self.assertFalse(player.has_audio)
+                    self.assertEqual(len(calls()), 7)
+                finally:
+                    player.stop()
+
     def test_export_preserves_original_and_destination_on_failure(self):
         from export_media import copy_media
         with tempfile.TemporaryDirectory() as tmp:
@@ -693,6 +773,28 @@ class DisplayTests(unittest.TestCase):
         rat = under(when, "rat", custom)
         camera = next(xy for xy, t in custom if t == "front" and xy[1] > rat[1])
         self.assertEqual(camera[0], rat[0])
+
+    def test_sound_button_only_for_recordings_with_sound(self):
+        src = Mock(api="")
+        wall = display.Wall(src)
+        try:
+            wall.results.update({"Kilix cameras": ["front"], "Kilix events": [],
+                                 "Kilix object labels": [], "Kilix findings": []})
+            src.archive.side_effect = lambda *a, **k: []
+            src.snapshot.side_effect = OSError("offline")
+            wall.tick()
+            row = (100, 160, "Recording", "sample.mkv", "Kilix")
+            wall.camera, wall.selected, wall.live = "front", row, False
+            wall.player.row, wall.player.frame = row, Image.new("RGB", (20, 20))
+            font = ImageFont.truetype("DejaVuSans.ttf", 16)
+            for has_audio, muted, offered in ((False, False, 0), (True, False, 1), (True, True, 1)):
+                wall.player.has_audio, wall.player.muted = has_audio, muted
+                wall.draw(1200, 800, font)
+                self.assertEqual(len([t for t in wall.targets
+                                      if t[1] == wall.player.toggle_mute]), offered)
+        finally:
+            wall.player.row = wall.player.frame = None
+            wall.pool.shutdown()
 
     def test_review_marks_on_cards(self):
         """New recorder events carry a dot; the card menu marks them

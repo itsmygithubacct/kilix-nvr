@@ -512,6 +512,15 @@ class Player:
         # not the start of its recording segment).
         self.loop = False
         self.loop_from = 0.0
+        # The recording's sound, as its own ffplay on the same file from the
+        # displayed position: the picture is paced here and the sound by
+        # ffplay, which is close enough to reviewing a doorbell, and
+        # restarted at every pause, seek and speed change so it never
+        # drifts far.
+        self.has_audio = False
+        self.muted = False
+        self.audio = None
+        self.audio_path = None
 
     def stop(self, keep_download=None):
         with self.lock:
@@ -522,7 +531,53 @@ class Player:
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
             self.proc = self.frame = self.row = None
+            self.has_audio = False
+            self.audio_path = None
+            self.stop_audio()
             self.lock.notify_all()
+
+    def stop_audio(self):
+        audio, self.audio = self.audio, None
+        if audio is not None and audio.poll() is None:
+            audio.terminate()
+            try:
+                audio.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                audio.kill()
+                audio.wait()
+
+    def start_audio(self, position):
+        """Play the sound from `position`, when there is sound to play and
+        nothing says not to. Called with the lock held."""
+        self.stop_audio()
+        if (not self.has_audio or self.muted or self.paused or self.ended
+                or self.audio_path is None or self.row is None):
+            return
+        tempo, factors = self.speed, []
+        while tempo > 2:
+            factors.append(2.0)
+            tempo /= 2
+        while tempo < 0.5:
+            factors.append(0.5)
+            tempo /= 0.5
+        if tempo != 1:
+            factors.append(tempo)
+        try:
+            self.audio = subprocess.Popen(
+                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-vn",
+                 "-ss", f"{max(0.0, position):.3f}",
+                 *(["-af", ",".join(f"atempo={f:g}" for f in factors)] if factors else []),
+                 *tls_input(self.audio_path), self.audio_path],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        except OSError:
+            # No ffplay: the picture still plays.
+            self.audio = None
+
+    def toggle_mute(self):
+        with self.lock:
+            self.muted = not self.muted
+            self.start_audio(self.position)
 
     def toggle_pause(self):
         with self.lock:
@@ -531,6 +586,7 @@ class Player:
                 self.seek(0)
             else:
                 self.paused = not self.paused
+                self.start_audio(self.position)
             self.lock.notify_all()
 
     def toggle_loop(self):
@@ -541,6 +597,7 @@ class Player:
     def set_speed(self, speed):
         with self.lock:
             self.speed = speed
+            self.start_audio(self.position)
             self.lock.notify_all()
 
     def rewind(self):
@@ -593,9 +650,9 @@ class Player:
                         "-v",
                         "error",
                         "-show_entries",
-                        "format=duration",
+                        "format=duration:stream=codec_type",
                         "-of",
-                        "csv=p=0",
+                        "json",
                         path,
                     ],
                     capture_output=True,
@@ -605,10 +662,16 @@ class Player:
                 )
                 if generation == self.generation and duration.returncode == 0:
                     try:
-                        seconds = float(duration.stdout)
+                        info = json.loads(duration.stdout)
+                        seconds = float(info.get("format", {}).get("duration", "nan"))
                         if math.isfinite(seconds) and seconds > 0:
                             self.duration = seconds
-                    except ValueError:
+                        with self.lock:
+                            if generation == self.generation:
+                                self.has_audio = any(stream.get("codec_type") == "audio"
+                                                     for stream in info.get("streams", ()))
+                                self.audio_path = path
+                    except (ValueError, AttributeError):
                         pass
             with self.lock:
                 if generation != self.generation:
@@ -660,6 +723,9 @@ class Player:
                             self.lock.wait(remaining)
                         if generation != self.generation:
                             break
+                        if self.frame is None and self.audio is None:
+                            # The first picture: start the sound with it.
+                            self.start_audio(next_position)
                         self.frame, self.status = frame, ""
                         self.position = next_position
                         next_position += 1 / 8
@@ -1836,6 +1902,9 @@ class Wall:
                     *((f"{speed:g}×", self.player.set_speed, (speed,))
                       for speed in (0.25, 0.5, 1, 2, 4)),
                 ]
+                if self.player.has_audio:
+                    controls.append(("♪ Muted" if self.player.muted else "♪ Sound",
+                                     self.player.toggle_mute, ()))
                 if row[4] != "Timelapse":
                     controls.append(("Save as…", self.request_save_as, (self.camera, ("row", row))))
                 seeks = [(f"{'‹' if s < 0 else '›'} {abs(s)}s", self.player.skip, (s,))
@@ -1846,7 +1915,8 @@ class Wall:
                     left = pad + i * (split - 2 * pad) // count
                     right = pad + (i + 1) * (split - 2 * pad) // count
                     active = (bool(action == self.player.set_speed and args[0] == self.player.speed)
-                              or (action == self.player.toggle_loop and self.player.loop))
+                              or (action == self.player.toggle_loop and self.player.loop)
+                              or (action == self.player.toggle_mute and not self.player.muted))
                     d.rectangle((left, top, right - 2, top + line - 2),
                                 fill="#345b57" if active else "#253239")
                     text((left + right - d.textlength(label, font=font)) / 2,
