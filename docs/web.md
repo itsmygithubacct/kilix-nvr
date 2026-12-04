@@ -129,9 +129,13 @@ A browser session also works, so the routes can be opened while signed in.
 | `/api/v1/findings/ID/snapshot.jpg` | the finding's labelled frame or footage |
 
 Events have the fields of the MQTT `kilix/events` messages
-([integrations](integrations.md#topics)) plus `snapshot_url` and
-`clip_url`. Filter `/api/v1/events` with `camera`, `label`, `zone`,
-`severity`, `after` and `before` (Unix seconds, start time), and
+([integrations](integrations.md#topics)) plus `snapshot_url`, `clip_url`
+and their review state: `reviewed` (true once someone marked the event
+reviewed in the browser, the terminal review, the camera wall or with
+`kilix-nvr reviewed`) and `reviewed_at` (Unix seconds of that mark, else
+null). Filter `/api/v1/events` with `camera`, `label`, `zone`, `severity`,
+`reviewed` (`true` or `false`), `after` and `before` (Unix seconds, start
+time), and
 `/api/v1/findings` with `camera`, `detector`, `label`, `after` and
 `before`. Page with `limit` (1 to 1000, default 100) and `offset`; `more`
 is true when another page exists. Clip exports share the two-export limit

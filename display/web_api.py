@@ -31,6 +31,28 @@ def window(q):
     return float(q.get("after", 0)), float(q.get("before", 1e14))
 
 
+REVIEWED = {"true": True, "1": True, "false": False, "0": False}
+
+
+def reviewed_filter(q):
+    """reviewed=true|false (or 1|0); absent means either."""
+    if "reviewed" not in q:
+        return None
+    try:
+        return REVIEWED[q["reviewed"].lower()]
+    except KeyError:
+        raise ValueError("reviewed must be true or false") from None
+
+
+def review_state(item, row):
+    """The store's review mark: when a person marked the event reviewed,
+    0 (or a store from before review state) meaning nobody has."""
+    marked = row["reviewed"] if "reviewed" in row.keys() else 0
+    item["reviewed"] = bool(marked)
+    item["reviewed_at"] = marked or None
+    return item
+
+
 @contextmanager
 def index():
     """The read-only event index with named columns."""
@@ -61,11 +83,16 @@ def events(q):
         if q.get(key):
             clauses.append(sql)
             args.extend([q[key]] * sql.count("?"))
+    reviewed = reviewed_filter(q)
     with index() as db:
+        if reviewed is not None:
+            have = {c[1] for c in db.execute("PRAGMA table_info(event)")}
+            clauses.append("(reviewed<>0)=?" if "reviewed" in have else "0=?")
+            args.append(int(reviewed))
         rows = db.execute(f"SELECT * FROM event WHERE {' AND '.join(clauses)} "
                           "ORDER BY started DESC, id DESC LIMIT ? OFFSET ?",
                           (*args, limit + 1, offset)).fetchall()
-        items = [urls(summarize(db, row), row["id"]) for row in rows[:limit]]
+        items = [review_state(urls(summarize(db, row), row["id"]), row) for row in rows[:limit]]
     return dict(items=items, more=len(rows) > limit)
 
 
@@ -74,7 +101,7 @@ def event(ident):
         row = db.execute("SELECT * FROM event WHERE id=?", (ident,)).fetchone()
         if row is None:
             raise FileNotFoundError("No such event")
-        item = urls(summarize(db, row), ident)
+        item = review_state(urls(summarize(db, row), ident), row)
         item["objects"] = [dict(track=o["track"], label=o["label"], score=o["score"],
                                 first_seen=o["first_seen"], last_seen=o["last_seen"],
                                 zone=o["zone"] or None)

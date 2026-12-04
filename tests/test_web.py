@@ -285,6 +285,27 @@ class WebTests(unittest.TestCase):
             self.assertEqual(len(items), count, query)
         for query in ("limit=0", "limit=1001", "offset=-1", "after=x"):
             self.assertEqual(self.api("/api/v1/events?"+query, token)[0].status, 400, query)
+        # Review state, as the CLI, terminal review and browser set it.
+        self.assertEqual((event["reviewed"], event["reviewed_at"]), (False, None))
+        for query, count in [("reviewed=false", 1), ("reviewed=true", 0)]:
+            items = json.loads(self.api(f"/api/v1/events?{query}&{only}", token)[1])["items"]
+            self.assertEqual(len(items), count, query)
+        def mark(when):
+            with sqlite3.connect(self.store/"state/events.db") as db:
+                db.execute("UPDATE event SET reviewed=? WHERE id=1", (when,))
+        mark(self.at + 60)
+        self.addCleanup(mark, 0)
+        for query, count in [("reviewed=true", 1), ("reviewed=1", 1), ("reviewed=FALSE", 0),
+                             ("reviewed=0", 0)]:
+            items = json.loads(self.api(f"/api/v1/events?{query}&{only}", token)[1])["items"]
+            self.assertEqual(len(items), count, query)
+            if items:
+                self.assertEqual((items[0]["reviewed"], items[0]["reviewed_at"]),
+                                 (True, self.at + 60))
+        detail = json.loads(self.api("/api/v1/events/1", token)[1])
+        self.assertEqual((detail["reviewed"], detail["reviewed_at"]), (True, self.at + 60))
+        self.assertEqual(self.api("/api/v1/events?reviewed=maybe", token)[0].status, 400)
+        mark(0)
         self.assertEqual(json.loads(self.api("/api/v1/events?"+only, cookie=True)[1])["items"][0]["id"], "1")
         self.assertEqual(len(json.loads(self.api("/api/v1/events", token)[1])["items"]), 6)
 
