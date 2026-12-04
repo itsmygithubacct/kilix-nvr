@@ -16,12 +16,14 @@ def media_item(sources, camera, selection, local_events):
     if selection[0] == "event":
         event = selection[1]
         stamp = event[1]
-        if event not in local_events:
+        # Without a configured Frigate every event is this recorder's.
+        frigate = bool(sources.api) and event not in local_events
+        if frigate:
             eid = sources.object_ids[False].get(event) or sources.object_ids[True].get(event)
             if eid:
                 url = sources.api + "/api/events/" + urllib.parse.quote(eid, safe="") + "/clip.mp4"
                 return "Frigate", url, ".mp4"
-        origin = "Kilix" if event in local_events else "Frigate"
+        origin = "Frigate" if frigate else "Kilix"
         rows = sources.history(camera, origin, max(0, stamp - 60))
         matching = [r for r in rows if r[0] <= stamp < r[1]]
         if not matching:
@@ -48,6 +50,8 @@ def copy_media(item, destination, sources):
             if origin == "snapshot":
                 source.save(out, format="JPEG", quality=95)
             elif origin == "Frigate":
+                if not sources.api:
+                    raise FileNotFoundError("No Frigate is configured")
                 with urllib.request.urlopen(source, timeout=30) as stream:
                     size = stream.headers.get("Content-Length")
                     shutil.copyfileobj(stream, out)

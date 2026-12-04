@@ -475,6 +475,8 @@ void knvr_custom_announce(const knvr_finding *finding)
             }
         }
     }
+    /* Frigate is optional: unset, empty or blank means none is contacted. */
+    if (frigate != NULL) frigate += strspn(frigate, " \t\r\n");
     if (frigate != NULL && frigate[0] != '\0') {
         char label[KNVR_CLASS_NAME_MAX * 3];
         char detector[KNVR_STORE_LABEL_MAX * 6];

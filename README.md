@@ -214,14 +214,13 @@ events. Scroll the list to browse, click a recording to play, scroll over
 the picture to step between recordings, or click the progress bar to seek.
 Click **Camera wall** or press Escape to return. Press Q on the wall to exit.
 
-The display defaults to the local Kilix camera definitions and archive.
-For a remote recorder or a mixed installation, create
+The display defaults to the local Kilix camera definitions and archive,
+and to no Frigate. For a remote recorder, create
 `~/.config/kilix-nvr/display.json`. Every field is optional:
 
 ```json
 {
   "recorder_ssh": "recorder.example",
-  "frigate_url": "https://frigate.example",
   "screensaver": {"idle_minutes": 5, "thumbnails": 5, "wake_on_motion": false}
 }
 ```
@@ -236,7 +235,16 @@ while a recording, clip or single camera's live view is playing.
 Use an SSH alias with non-interactive login as the recording user. The recorder
 needs Python 3 and FFmpeg. The workstation needs Kilix, Python 3 with Pillow,
 DejaVu Sans, FFmpeg (with `ffplay` for playback sound) and OpenSSH for remote
-archives. Frigate support uses its
+archives.
+
+Frigate is optional and off unless configured. Without a `frigate_url` (absent,
+empty or blank), the wall, the browser interface and exports make no
+connection to any Frigate: no requests, no retries and no Frigate tiles,
+events or errors; the wall shows only this recorder's cameras and events. The
+recorder announces custom findings to Frigate only when
+`KILIX_NVR_FRIGATE_URL` is set ([custom detectors](docs/custom-detectors.md)).
+To show a Frigate's cameras beside this recorder's on the wall, add
+`"frigate_url": "https://frigate.example"` to `display.json`. Frigate support uses its
 existing API and was tested with 0.14. The wall reads camera previews,
 snapshots and event details from Frigate's unauthenticated API (port 5000),
 which is plain HTTP: across a network it sends all of them in cleartext to

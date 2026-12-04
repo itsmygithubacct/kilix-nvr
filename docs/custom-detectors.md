@@ -97,7 +97,8 @@ A live or motion finding also:
   `KNVR_MODE` in its environment. It is not waited for. For every event
   kind, with filters and cooldowns, see `kilix-nvr notify`
   ([integrations](integrations.md)).
-- **creates a Frigate event**, if `KILIX_NVR_FRIGATE_URL` is set, with
+- **creates a Frigate event**, only if `KILIX_NVR_FRIGATE_URL` is set to a
+  non-empty URL (unset, the default, contacts no Frigate), with
   `POST /api/events/<camera>/<label>/create` (sub label: the detector),
   on the Frigate camera of the same name. Use an `https://` URL (curl checks
   the certificate) unless Frigate runs on this machine: over `http://` the

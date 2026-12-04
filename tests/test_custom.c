@@ -660,6 +660,40 @@ static bool test_sweep_segments(void)
     return true;
 }
 
+/* Without a Frigate URL - unset, empty or blank - nothing is sent. */
+static bool test_no_frigate_no_announcement(void)
+{
+    char directory[] = "/tmp/knvr-no-frigate-XXXXXX";
+    char program[128], result[160];
+    char *saved = strdup(getenv("PATH"));
+    knvr_finding finding = {.camera = "cam1", .label = "parcel",
+                            .detector = "fixture", .score = 0.75f};
+    const char *values[] = {NULL, "", "  \t"};
+    FILE *file;
+
+    CHECK(saved != NULL && mkdtemp(directory) != NULL);
+    snprintf(program, sizeof(program), "%s/curl", directory);
+    snprintf(result, sizeof(result), "%s.out", program);
+    file = fopen(program, "w");
+    CHECK(file != NULL);
+    fputs("#!/bin/sh\necho \"$*\" > \"$0.out\"\n", file);
+    CHECK(fclose(file) == 0 && chmod(program, 0700) == 0);
+    CHECK(setenv("PATH", directory, 1) == 0);
+    for (size_t i = 0u; i < sizeof(values) / sizeof(values[0]); i++) {
+        CHECK(values[i] == NULL ? unsetenv("KILIX_NVR_FRIGATE_URL") == 0
+                                : setenv("KILIX_NVR_FRIGATE_URL", values[i], 1) == 0);
+        knvr_custom_announce(&finding);
+    }
+    CHECK(setenv("PATH", saved, 1) == 0 && unsetenv("KILIX_NVR_FRIGATE_URL") == 0);
+    free(saved);
+    struct timespec delay = {0, 300000000};
+    nanosleep(&delay, NULL);
+    CHECK(access(result, F_OK) != 0);
+    unlink(program);
+    rmdir(directory);
+    return true;
+}
+
 static bool test_private_announcement(void)
 {
     char directory[] = "/tmp/knvr-announce-XXXXXX";
@@ -709,6 +743,7 @@ int main(void)
 {
     static const test_case tests[] = {
         {"private Frigate announcement", test_private_announcement},
+        {"no Frigate, no announcement", test_no_frigate_no_announcement},
         {"attachments round trip", test_attachments_round_trip},
         {"detector override collision", test_detector_name_collision},
         {"settings refuse", test_settings_refuse},

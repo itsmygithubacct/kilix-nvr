@@ -240,9 +240,17 @@ class LocalFrames:
         return image.convert("RGB").resize((480, 270), Image.BILINEAR)
 
 
+def frigate_base(settings):
+    """The Frigate API base from display.json, or "" for none: Frigate is
+    optional, and an absent, empty or blank frigate_url means this wall
+    makes no request to any Frigate at all."""
+    url = settings.get("frigate_url")
+    return url.strip().rstrip("/") if isinstance(url, str) else ""
+
+
 class Sources:
     def __init__(self, settings):
-        self.api = settings.get("frigate_url", "").rstrip("/")
+        self.api = frigate_base(settings)
         self.host = settings.get("recorder_ssh")
         self.ssh = (
             ["ssh", "-oBatchMode=yes", "-oConnectTimeout=4", "--", self.host]
@@ -307,11 +315,22 @@ class Sources:
             return data if binary else json.loads(data)
         return read_archive(*args)
 
+    def frigate(self, path, params=None, raw=False):
+        """One Frigate API request. Every Frigate request goes through here,
+        and none leaves without a configured frigate_url."""
+        if not self.api:
+            raise FileNotFoundError("No Frigate is configured")
+        return request(self.api + path, params, raw)
+
     def frigate_cameras(self):
-        stats = request(self.api + "/api/stats")
+        if not self.api:
+            return {}
+        stats = self.frigate("/api/stats")
         return {k: v.get("camera_fps", 0) for k, v in stats["cameras"].items()}
 
     def objects(self, archived=False):
+        if not self.api:
+            return []
         rows = []
         ids = {}
         clips = {}
@@ -320,8 +339,8 @@ class Sources:
         if archived:
             before, cutoff = cutoff + 3600, 0
         while before > cutoff:
-            batch = request(
-                self.api + "/api/events",
+            batch = self.frigate(
+                "/api/events",
                 {
                     "after": cutoff,
                     "before": before,
@@ -348,8 +367,10 @@ class Sources:
         return rows
 
     def recordings(self, cam, after, before=None):
-        return request(
-            f"{self.api}/api/{urllib.parse.quote(cam, safe='')}/recordings",
+        if not self.api:
+            return []
+        return self.frigate(
+            f"/api/{urllib.parse.quote(cam, safe='')}/recordings",
             {"after": after, "before": before if before is not None else time.time()},
         )
 
@@ -370,6 +391,8 @@ class Sources:
     def history(self, cam, origin, after=0):
         if origin == "Kilix":
             rows = self.archive("history", cam)
+        elif not self.api:
+            rows = []
         else:
             name = urllib.parse.quote(cam, safe="")
             rows = [
@@ -387,16 +410,17 @@ class Sources:
         from PIL import Image
 
         cam, stamp, _ = event
-        if local:
+        # Without Frigate every event is this recorder's.
+        if local or not self.api:
             # The stored snapshot has its box burned in: without boxes, the
             # clip's own first frame.
             data = self.archive("thumbnail", cam, stamp if boxes else f"{stamp}|plain")
         elif event in self.object_ids[False] or event in self.object_ids[True]:
             event_id = urllib.parse.quote(self.object_ids[False].get(event) or self.object_ids[True][event], safe="")
-            data = request(f"{self.api}/api/events/{event_id}/thumbnail.jpg", raw=True)
+            data = self.frigate(f"/api/events/{event_id}/thumbnail.jpg", raw=True)
         else:
             path = f"/api/{urllib.parse.quote(cam, safe='')}/recordings/{stamp + 0.1}/snapshot.png"
-            data = request(self.api + path, raw=True)
+            data = self.frigate(path, raw=True)
         with Image.open(io.BytesIO(data)) as image:
             image.thumbnail((160, 100))
             return image.convert("RGB")
@@ -443,6 +467,7 @@ class Sources:
     def snapshot(self, cam, frigate, boxes=False):
         from PIL import Image
 
+        frigate = frigate and bool(self.api)
         if not frigate and not self.host:
             with self.local_frames_lock:
                 if self.local_frames is None:
@@ -452,8 +477,8 @@ class Sources:
                 frame.info["received_at"] = time.time()
                 return frame
         data = (
-            request(
-                f"{self.api}/api/{urllib.parse.quote(cam, safe='')}/latest.jpg",
+            self.frigate(
+                f"/api/{urllib.parse.quote(cam, safe='')}/latest.jpg",
                 {"h": 320, **({"bbox": 1} if boxes else {})},
                 True,
             )

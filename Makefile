@@ -247,6 +247,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	python3 tests/test_training.py "$(COMMAND)"; \
 	python3 tests/test_retention.py "$(COMMAND)"; \
 	python3 tests/test_timelapse.py "$(COMMAND)"; \
+	python3 tests/test_no_frigate.py "$(COMMAND)"; \
 	python3 tests/test_backup.py "$(COMMAND)"; \
 	python3 tests/test_fast_export.py "$(COMMAND)"; \
 	$(MAKE) --no-print-directory test-install; \
