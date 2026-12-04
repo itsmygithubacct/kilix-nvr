@@ -23,6 +23,35 @@ def segment(root, camera, start):
     return path
 
 
+def session(root, camera, name, spans):
+    """Numbered segments of one recorder run, timed by its index the way
+    the recorder writes it: (wall-clock start, wall-clock seconds) each."""
+    folder = root / "segments" / camera
+    folder.mkdir(parents=True, exist_ok=True)
+    ns = lambda when: round(when.timestamp() * 10**9)
+    lines = [f"kilix-segments 1 {name}"]
+    paths = []
+    for n, (start, seconds) in enumerate(spans):
+        path = folder / f"{name}-{n:06d}.mkv"
+        path.write_bytes(b"x")
+        lines.append(f"done {n} {ns(start)} {ns(start + dt.timedelta(seconds=seconds))}")
+        paths.append(path)
+    (folder / f".{name}.kseg").write_text("\n".join(lines) + "\n")
+    return paths
+
+
+def uneven(end, count=32):
+    """`count` back-to-back segments of uneven length ending at `end`, as a
+    camera's clock gives them: never exactly the nominal 60 s."""
+    lengths = [(61.0, 60.5, 58.6, 59.9)[(count - 1 - n) % 4] for n in range(count)]
+    start = end - dt.timedelta(seconds=sum(lengths))
+    spans = []
+    for seconds in lengths:
+        spans.append((start, seconds))
+        start += dt.timedelta(seconds=seconds)
+    return spans
+
+
 class Schedule(unittest.TestCase):
     def test_export_invalid_options(self):
         pictures = self.root / "timelapse/cam1"
@@ -163,6 +192,66 @@ class Schedule(unittest.TestCase):
         self.assertEqual(str(raised.exception).count("\n"), 1)
         self.assertTrue((self.root / "timelapse" / "b" / "2026-12-01_15.00.jpg").exists())
 
+    def test_a_slot_between_sessions_takes_the_footage_nearest_it(self):
+        """Seen live: a session's segment 31 ran 14:58:57-14:59:58, the
+        recorder restarted later, and the 15:00 picture was sought 63 s
+        into that 61 s segment, failing every run. The picture must come
+        from footage that contains the instant, else the nearest frame a
+        few seconds away, else be skipped as no footage, not failed."""
+        slot = dt.datetime(2026, 12, 1, 15, 0)
+        old, new = "20261201T222757Z-0000000a", "20261201T230000Z-0000000b"
+        cases = (
+            # old session's end, new session's start -> (segment, offset)
+            ((14, 59, 58), (15, 0, 40), (f"{old}-000031.mkv", 61.0)),   # the live case
+            ((14, 59, 50), (15, 0, 2), (f"{new}-000000.mkv", 0.0)),
+            ((14, 59, 59.5), (15, 0, 1), (f"{old}-000031.mkv", 61.0)),  # the nearer one
+            ((15, 0, 30), (15, 1, 0), (f"{old}-000031.mkv", 31.0)),     # inside one
+            ((14, 59, 0), (15, 0, 0), (f"{new}-000000.mkv", 0.0)),       # [start, end)
+            ((14, 59, 50), (15, 0, 40), None),
+        )
+        for ended, began, expected in cases:
+            with self.subTest(ended=ended, began=began):
+                shutil.rmtree(self.root / "segments", ignore_errors=True)
+                shutil.rmtree(self.root / "timelapse", ignore_errors=True)
+                at = lambda h, m, s: slot.replace(hour=h, minute=m) + dt.timedelta(seconds=s)
+                spans = uneven(at(*ended))
+                session(self.root, "cam1", old, spans)
+                if ended == (14, 59, 58):
+                    self.assertEqual(spans[31][0], dt.datetime(2026, 12, 1, 14, 58, 57))
+                session(self.root, "cam1", new, [(at(*began), 60.5), (at(*began) + dt.timedelta(seconds=60.5), 58.6)])
+                calls = []
+
+                def extract(seg, offset, out):
+                    calls.append((seg.name, round(offset, 1)))
+                    out.write_bytes(b"jpg")
+                    return True
+
+                errors, skipped = [], []
+                taken = self.tl.capture(now=slot + dt.timedelta(minutes=5), extract=extract,
+                                        errors=errors, skipped=skipped)
+                self.assertEqual(errors, [])
+                if expected:
+                    self.assertEqual(calls, [expected])
+                    self.assertEqual([w for _, w, _ in taken], [slot])
+                    self.assertEqual(skipped, [])
+                else:
+                    self.assertEqual(calls, [])
+                    self.assertEqual(taken, [])
+                    self.assertEqual(skipped, [("cam1", slot, "no footage")])
+
+    def test_no_footage_is_not_a_failure_however_often_it_runs(self):
+        session(self.root, "cam1", "20261201T222757Z-0000000a",
+                uneven(dt.datetime(2026, 12, 1, 14, 59, 30), 3))
+        session(self.root, "cam1", "20261201T231000Z-0000000b",
+                uneven(dt.datetime(2026, 12, 1, 15, 12), 2))
+        for minutes in (15, 25, 35):
+            skipped = []
+            self.assertEqual(self.tl.capture(now=dt.datetime(2026, 12, 1, 15, minutes),
+                                             extract=lambda *a: self.fail("no footage at 15:00"),
+                                             skipped=skipped), [])
+            self.assertEqual(skipped, [("cam1", dt.datetime(2026, 12, 1, 15), "no footage")])
+
+
     def test_no_picture_without_video_for_the_slot(self):
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 0, 0))
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 1, 0))
@@ -189,6 +278,36 @@ class RealVideo(unittest.TestCase):
             video, n = tl.render("cam", root / "out.mp4", fps=4, width=320)
             self.assertEqual(n, 3)
             self.assertGreater(Path(video).stat().st_size, 0)
+
+    def test_footage_shorter_than_its_index_gives_its_last_frame_or_none(self):
+        """The index's times are wall-clock; the media inside runs on the
+        camera's clock and can end before the index says (a 60.5 s
+        segment holding 58.6 s of video). A slot past the video's end by
+        a few seconds takes the last frame; further, there is no footage."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = timelapse.Timelapse(root)
+            slot = dt.datetime(2026, 12, 1, 15, 0)
+            for name, media, expected in (("20261201T225900Z-0000000a", 58.6, "taken"),
+                                          ("20261201T225900Z-0000000b", 20, "no footage")):
+                for folder in ("segments", "timelapse"):
+                    shutil.rmtree(root / folder, ignore_errors=True)
+                first, _ = session(root, "cam1", name, [(slot - dt.timedelta(seconds=60), 61.0),
+                                                        (slot + dt.timedelta(seconds=1), 60.5)])
+                subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                                "-i", "testsrc=size=160x120:rate=15", "-t", str(media),
+                                "-c:v", "libx264", "-preset", "ultrafast", "-g", "40",
+                                str(first)], check=True)
+                errors, skipped = [], []
+                taken = tl.capture(now=slot + dt.timedelta(minutes=5), errors=errors,
+                                   skipped=skipped)
+                self.assertEqual(errors, [], name)
+                if expected == "taken":
+                    self.assertEqual([w for _, w, _ in taken], [slot])
+                    self.assertGreater(tl.picture("cam1", slot).stat().st_size, 0)
+                else:
+                    self.assertEqual(taken, [])
+                    self.assertEqual(skipped, [("cam1", slot, "no footage")])
 
     def test_limited_range_camera_gives_a_full_range_jpeg(self):
         """Most cameras send limited-range (tv) H.264. FFmpeg builds that
@@ -301,6 +420,24 @@ class Command(unittest.TestCase):
             self.assertEqual(len(reports), 1, run.stderr)
             self.assertIn("kilix-nvr timelapse: cam1 ", run.stderr)
             self.assertTrue((root / "timelapse" / "cam3" / f"{start:%Y-%m-%d_%H.%M}.jpg").is_file())
+
+    def test_capture_skips_an_instant_without_footage_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            slot = dt.datetime.now().replace(second=0, microsecond=0) - dt.timedelta(minutes=2)
+            session(root, "cam1", "20261201T000000Z-0000000a",
+                    [(slot - dt.timedelta(seconds=70), 60.5)])
+            session(root, "cam1", "20261201T000000Z-0000000b",
+                    [(slot + dt.timedelta(seconds=40), 30)])
+            env = {**os.environ, "KILIX_NVR_HOME": tmp}
+            subprocess.run([COMMAND, "timelapse", "set", "default", "--at", f"{slot:%H:%M}"],
+                           env=env, capture_output=True, check=True)
+            for _ in range(2):
+                run = subprocess.run([COMMAND, "timelapse", "capture"], env=env,
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stderr, "")
+                self.assertEqual(run.stdout, f"cam1 {slot:%Y-%m-%d %H:%M} skipped: no footage\n")
 
     def test_the_command_reaches_the_timelapse_module(self):
         with tempfile.TemporaryDirectory() as tmp:

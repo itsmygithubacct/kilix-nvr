@@ -406,7 +406,7 @@ class Retention(unittest.TestCase):
                 return super().__getitem__(key)
 
         start = dt.datetime(2020, 1, 1)
-        segments = Segments((start + dt.timedelta(minutes=i), Path(f"{i}.mkv"))
+        segments = Segments(timelapse.Span(start + dt.timedelta(minutes=i), None, Path(f"{i}.mkv"))
                             for i in range(8192))
         tl = timelapse.Timelapse(self.home)
         for i in range(8000, 8100):

@@ -10,6 +10,7 @@ under <home>/timelapse/<camera>/ and no retention sweep touches them.
 
 import argparse
 from bisect import bisect_right
+from collections import namedtuple
 from functools import lru_cache
 from operator import itemgetter
 import datetime as dt
@@ -32,6 +33,17 @@ STAMP = "%Y-%m-%d_%H.%M.%S"
 PICTURE = "%Y-%m-%d_%H.%M"
 # A segment is trusted to cover at most this long after its start.
 MAX_SEGMENT_SECONDS = 15 * 60
+# With no footage at a picture's instant (a restart's gap, or a segment's
+# video ending a moment before its index says), the nearest frame up to
+# this far away stands in for it.
+NEAREST_SECONDS = 5.0
+# What covering() says once the recorder has moved past an instant
+# without recording anything near it.
+NO_FOOTAGE = "no footage"
+
+# Local datetimes; end is None where the index does not say (old-style
+# segments, and one still being written).
+Span = namedtuple("Span", "start end path")
 
 
 def home():
@@ -43,6 +55,10 @@ def home():
 
 class Problem(Exception):
     pass
+
+
+class NoFootage(Problem):
+    """The segment has no video at or near the instant: skip the picture."""
 
 
 def camera_name(name):
@@ -145,17 +161,19 @@ class Timelapse:
         return folder
 
     def segments(self, camera):
-        """(local start, path), oldest first: numbered segments from the
-        recorder's index, old-style ones from their names."""
+        """Spans, oldest first: numbered segments timed by the recorder's
+        index, old-style ones by their names."""
         folder = self.camera_dir(self.root / "segments", camera)
         if not folder.is_dir():
             return []
-        found = [(dt.datetime.fromtimestamp(s.start), s.path) for s in scan_segments(folder)]
+        found = [Span(dt.datetime.fromtimestamp(s.start),
+                      dt.datetime.fromtimestamp(s.end) if s.finalized and not s.legacy else None,
+                      s.path) for s in scan_segments(folder)]
         for p in folder.iterdir():
             m = SEGMENT.match(p.name)
             if m and m[2] != "mkv":    # .mkv ones were listed above
-                found.append((dt.datetime.strptime(m[1], STAMP), p))
-        return sorted(found)
+                found.append(Span(dt.datetime.strptime(m[1], STAMP), None, p))
+        return sorted(found, key=lambda s: (s.start, s.path.name))
 
     @staticmethod
     def final_duration(path):
@@ -175,19 +193,35 @@ class Timelapse:
         return 0.0
 
     def covering(self, segments, when, final_duration=None):
-        """Locate a slot in the sorted segment starts; inspect a final file on demand."""
+        """Where the picture for `when` is: (path, offset) in the segment
+        that contains the instant, else the nearest frame within
+        NEAREST_SECONDS; NO_FOOTAGE once later footage shows the recorder
+        moved past the instant without any; None while it may still come
+        or the instant precedes all footage kept."""
         index = bisect_right(segments, when, key=itemgetter(0)) - 1
+        later = segments[index + 1] if index + 1 < len(segments) else None
+        after = (later.start - when).total_seconds() if later else float("inf")
         if index < 0:
-            return None
-        start, path = segments[index]
-        offset = (when - start).total_seconds()
-        if offset >= MAX_SEGMENT_SECONDS:
-            return None
-        if index + 1 == len(segments):
-            duration = final_duration or self.final_duration
-            if not offset < duration(path):
+            return (later.path, 0.0) if after <= NEAREST_SECONDS else None
+        start, end, path = segments[index]
+        limit = start + dt.timedelta(seconds=MAX_SEGMENT_SECONDS)
+        if later:
+            limit = min(limit, later.start)
+        if end is None and later is None:
+            # The newest segment: its file says how long it is once final.
+            duration = (final_duration or self.final_duration)(path)
+            if not duration:
                 return None
-        return path, offset
+            end = start + dt.timedelta(seconds=duration)
+        end = limit if end is None else min(end, limit)
+        if when < end:
+            return path, (when - start).total_seconds()
+        before = (when - end).total_seconds()
+        if min(before, after) > NEAREST_SECONDS:
+            return NO_FOOTAGE if later else None
+        if after <= before:
+            return later.path, 0.0
+        return path, (end - start).total_seconds()
 
     def due(self, camera, now):
         slots = []
@@ -203,11 +237,13 @@ class Timelapse:
     def picture(self, camera, when):
         return self.camera_dir(self.pictures, camera) / f"{when.strftime(PICTURE)}.jpg"
 
-    def capture(self, now=None, extract=None, errors=None):
+    def capture(self, now=None, extract=None, errors=None, skipped=None):
         """Take every due picture. A camera that fails is reported and
         the rest still get theirs: with an errors list, failures are
         appended to it; without one, they are raised together at the end
-        (after every camera was tried)."""
+        (after every camera was tried). A picture whose instant has no
+        footage is not a failure: (camera, when, "no footage") goes to the
+        skipped list, if given, and it is looked for again next run."""
         now = now or dt.datetime.now()
         extract = extract or extract_frame
         taken = []
@@ -222,6 +258,10 @@ class Timelapse:
                 continue
             for when in slots:
                 hit = self.covering(segments, when, final_duration)
+                if hit == NO_FOOTAGE:
+                    if skipped is not None:
+                        skipped.append((camera, when, NO_FOOTAGE))
+                    continue
                 if not hit:
                     continue
                 out = self.picture(camera, when)
@@ -230,6 +270,9 @@ class Timelapse:
                     if not extract(hit[0], hit[1], out):
                         raise Problem("no frame produced")
                     taken.append((camera, when, out))
+                except NoFootage:
+                    if skipped is not None:
+                        skipped.append((camera, when, NO_FOOTAGE))
                 except (Problem, OSError, subprocess.SubprocessError) as error:
                     failed.append(f"{camera} {when:%Y-%m-%d %H:%M}: {error}")
         if errors is None and failed:
@@ -269,14 +312,30 @@ class Timelapse:
 
 
 def extract_frame(segment, offset, out):
+    """The frame at `offset` seconds into `segment`. The offset is wall-clock
+    time from the index, and a segment's video may end a moment sooner:
+    past its end by up to NEAREST_SECONDS, the last frame is taken;
+    further, NoFootage is raised."""
     with tempfile.NamedTemporaryFile(dir=out.parent, prefix=".capture-", suffix=".jpg",
                                      delete=False) as handle:
         tmp = Path(handle.name)
+
+    def grab(seek, *output):
+        return subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                               "-ss", f"{seek:.2f}", "-i", str(segment), *output,
+                               "-vf", jpeg_filter(), "-q:v", "3", str(tmp)],
+                              capture_output=True, text=True, timeout=120)
+
     try:
-        result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
-                                 "-ss", f"{offset:.2f}", "-i", str(segment),
-                                 "-frames:v", "1", "-vf", jpeg_filter(), "-q:v", "3", str(tmp)],
-                                capture_output=True, text=True, timeout=120)
+        result = grab(offset, "-frames:v", "1")
+        if result.returncode or not tmp.stat().st_size:
+            duration = Timelapse.final_duration(segment)
+            if duration and offset >= duration:
+                if offset - duration > NEAREST_SECONDS:
+                    raise NoFootage(f"{segment.name} has {duration:.1f} s of video, "
+                                    f"not {offset:.1f} s")
+                # Decode the last second; -update leaves its last frame.
+                result = grab(max(0.0, duration - 1), "-update", "1")
         if result.returncode or not tmp.stat().st_size:
             # One report per picture: FFmpeg's lines follow, indented.
             detail = "".join("\n    " + line.strip() for line in result.stderr.splitlines()
@@ -385,9 +444,11 @@ def main(argv=None):
                 pics = tl.list(cam)
                 print(f"{cam:<16} {times[:40]:<40} {len(pics):>8}  {pics[-1].stem if pics else '-'}")
         elif args.command == "capture":
-            failed = []
-            for cam, when, out in tl.capture(errors=failed):
+            failed, skipped = [], []
+            for cam, when, out in tl.capture(errors=failed, skipped=skipped):
                 print(f"{cam} {when:%Y-%m-%d %H:%M} -> {out}")
+            for cam, when, reason in skipped:
+                print(f"{cam} {when:%Y-%m-%d %H:%M} skipped: {reason}")
             for error in failed:
                 print(f"kilix-nvr timelapse: {error}", file=sys.stderr)
             if failed:

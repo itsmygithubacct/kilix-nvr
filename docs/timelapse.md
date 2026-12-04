@@ -16,6 +16,15 @@ session is opened. `kilix-nvr timelapse capture` takes every due still of
 the last two days whose video still exists; `kilix-nvr timelapse
 install-timer` runs it every 10 minutes from a systemd user timer, which
 is well inside the two hours of video even a motion-clips camera keeps.
+A still is taken from the segment that contains its instant, by the
+wall-clock times in the segment index (see [segments.md](segments.md)),
+not by assuming segments are a nominal length. Where no segment contains
+it, for example a recorder restart at 15:00, the nearest frame up to 5
+seconds away is used: the last frame before the gap or the first after
+it. With nothing that close, once later footage shows the recorder moved
+past the instant, the run prints `<camera> <date> <time> skipped: no
+footage`. That is not a failure, and the slot is looked at again on each
+run while it is in the two-day catch-up window.
 A camera whose still cannot be taken is reported on standard error (with
 FFmpeg's message, indented) and retried on the next run; every other
 camera still gets its pictures, and the run exits 1 once all are tried.
