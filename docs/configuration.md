@@ -159,17 +159,40 @@ keep the camera visible for ten seconds. Active tiles share a 640×360
 H.264 stream at five frames per second. The layout updates as cameras
 enter or leave, including when shared-memory publishing is disabled.
 
-Install the `mediamtx` binary on the recorder service's PATH for the relay
-(tested with MediaMTX v1.12.3). Birdseye also requires Python Pillow and
+The relay requires MediaMTX v1.12.3 or newer. The tested releases are
+v1.12.3 and v1.22.1. To install v1.22.1 on Linux, run the following in
+an empty directory. Select `amd64` for x86-64 or `arm64` for AArch64.
+
+```sh
+(
+  set -eu
+  arch=amd64
+  version=v1.22.1
+  archive="mediamtx_${version}_linux_${arch}.tar.gz"
+  url="https://github.com/bluenviron/mediamtx/releases/download/$version"
+  curl -fLO "$url/$archive"
+  curl -fLO "$url/checksums.sha256"
+  sha256sum --check --ignore-missing checksums.sha256
+  tar -xzf "$archive" mediamtx
+  sudo install -m 0755 mediamtx /usr/local/bin/mediamtx
+  /usr/local/bin/mediamtx --version
+)
+```
+
+Include the installation directory on the recorder service's PATH.
+The generated configuration disables Media-over-QUIC on releases that
+include it, so only the configured RTSP listener opens.
+Birdseye also requires Python Pillow and
 an FFmpeg build with the libx264 encoder. The recorder starts and stops
 its own MediaMTX process. With client access disabled, RTSP sound detection
 and URLs shared across camera definitions use a private, authenticated
 loopback listener on an ephemeral port and also require MediaMTX. A single
 camera with video recording and motion detection can use FFmpeg directly.
 
-MediaMTX refuses some camera streams that FFmpeg reads, for example AAC
-Main audio (`invalid AAC config: unsupported object type: 1`; v1.22.1
-still refuses it). The relay checks each camera when it starts. For a
+MediaMTX refuses some camera streams that FFmpeg reads. For a synthetic
+H.264 and AAC Main camera, v1.22.1 reports
+`invalid SDP: media 2 is invalid: invalid AAC config: 0A08`.
+The relay checks each camera when it starts. For a
 refused camera, it runs one FFmpeg that reads the camera, copies the
 video unchanged, converts the audio to AAC-LC and publishes the result
 on the camera's paths. The recorder log names such cameras with

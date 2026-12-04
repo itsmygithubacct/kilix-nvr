@@ -17,7 +17,7 @@ import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "display"))
-from relay import composite, configuration, stop
+from relay import composite, configuration, mediamtx_version, stop
 
 
 def port():
@@ -130,6 +130,15 @@ class BirdseyeTest(unittest.TestCase):
 
 
 class ConfigurationTest(unittest.TestCase):
+    def test_disable_moq_only_when_supported(self):
+        for version in ((1, 12, 3), (1, 19, 0), (1, 22, 1)):
+            with self.subTest(version=version):
+                conf, _, _ = configuration({}, [], False, version=version)
+                if version >= (1, 19, 0):
+                    self.assertIs(conf["moq"], False)
+                else:
+                    self.assertNotIn("moq", conf)
+
     def test_source_drops_client_fragment(self):
         conf, _, _ = configuration({}, [["front", "rtsp://cam.example/live#backchannel=0"]], False)
         self.assertEqual(conf["paths"]["front"]["source"], "rtsp://cam.example/live")
@@ -164,12 +173,14 @@ class RelayFixture(unittest.TestCase):
                         KILIX_SOUND_CLASSIFIER=f"{sys.executable} tests/fake_listen.py")
         self.log = self.root / "origin.log"
         origin = self.root / "origin.yml"
-        origin.write_text(json.dumps({"rtspAddress": self.origin, "rtspTransports": ["tcp"],
+        extra = {"moq": False} if mediamtx_version() >= (1, 19, 0) else {}
+        origin.write_text(json.dumps({**extra, "rtspAddress": self.origin, "rtspTransports": ["tcp"],
                                       "webrtc": False, "srt": False, "hls": False, "rtmp": False,
                                       "paths": {"test": {}, "low": {}, "odd": {}, "long": {}}}))
         with self.log.open("wb") as log:
             self.spawn(["mediamtx", str(origin)], stdout=log, stderr=subprocess.STDOUT)
-        wait_for(lambda: "listener opened" in self.log.read_text())
+        wait_for(lambda: re.search(r"\[RTSP\] (listener opened|started with listeners on)",
+                                   self.log.read_text()))
         self.port = port()
         streams = [("test", "320x180", ("-c:a", "aac")), ("low", "160x90", self.low_audio)]
         for path, size, audio_args in streams:

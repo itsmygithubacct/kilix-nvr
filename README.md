@@ -139,7 +139,8 @@ camera audio --ffmpeg -vn--> sound classifier, same 480-byte contract (YAMNet)
 The recorder pulls each distinct RTSP stream once. It copies main-stream
 packets to disk and uses the substream, when available, for motion, detection
 and the wall. An optional RTSP relay shares both tiers with other clients and
-can serve a Birdseye mosaic of recently active cameras. See
+can serve a Birdseye mosaic of recently active cameras. For MediaMTX v1.22.1
+installation and older version support, see
 [relay configuration](docs/configuration.md#rtsp-relay-and-birdseye). Inference never links into the recorder: object and
 sound detection are supervised subprocesses on a fixed-size pipe, so the
 command can run locally or on another machine. Detections become tracks, a

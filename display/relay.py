@@ -51,7 +51,24 @@ def endpoint(ip, port):
     return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
 
 
-def configuration(cfg, streams, public, secret=None, publish=frozenset()):
+def mediamtx_version():
+    try:
+        result = subprocess.run(["mediamtx", "--version"], capture_output=True,
+                                text=True, timeout=5)
+    except FileNotFoundError:
+        raise Problem("Install mediamtx on the recorder's PATH.") from None
+    except subprocess.TimeoutExpired:
+        raise Problem("MediaMTX version check timed out.") from None
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", result.stdout.strip())
+    if result.returncode or not match:
+        raise Problem("Could not identify the MediaMTX release.")
+    version = tuple(map(int, match.groups()))
+    if version < (1, 12, 3):
+        raise Problem("The relay requires MediaMTX v1.12.3 or newer.")
+    return version
+
+
+def configuration(cfg, streams, public, secret=None, publish=frozenset(), *, version=(1, 12, 3)):
     """MediaMTX settings, the private reader base URL and the Birdseye URL.
 
     `secret` keeps the private reader and publisher logins across restarts.
@@ -113,6 +130,8 @@ def configuration(cfg, streams, public, secret=None, publish=frozenset()):
             "rtmp": False, "hls": False, "webrtc": False, "srt": False,
             "api": False, "metrics": False, "pprof": False, "playback": False,
             "authInternalUsers": readers, "paths": paths}
+    if version >= (1, 19, 0):
+        conf["moq"] = False
     return conf, base, f"rtsp://{server}/birdseye" if bird else None
 
 
@@ -148,7 +167,7 @@ def serve(conf):
         nonlocal listening
         # Source diagnostics can include private URLs. Keep only readiness.
         for line in child.stdout:
-            if b"[RTSP] listener opened" in line:
+            if b"[RTSP] listener opened" in line or b"[RTSP] started with listeners on" in line:
                 listening = True
                 ready.set()
         ready.set()
@@ -376,7 +395,8 @@ def main(path):
                 break
             streams.append(packet.decode().split("\n", 1))
         cfg, public, secret = settings(path), path != "-", credentials()
-        conf, base, bird = configuration(cfg, streams, public, secret)
+        version = mediamtx_version()
+        conf, base, bird = configuration(cfg, streams, public, secret, version=version)
         with serve(conf) as child:
             channel.sendall((("1" if bird else "0") + base).encode())
             ready = asyncio.run(source_readiness(base, streams))
@@ -389,7 +409,7 @@ def main(path):
         # timeout. Its exit closes those connections and every other
         # upstream session, so each publisher becomes its camera's only
         # client. The new instance reuses the port and logins already sent.
-        converted = configuration(cfg, streams, public, secret, refused)[0]
+        converted = configuration(cfg, streams, public, secret, refused, version=version)[0]
         target = base.replace(f"{secret[0]}:{secret[1]}@", f"{secret[2]}:{secret[3]}@", 1)
         option = ffmpeg_timeout_option()
         owners = sources(streams)
