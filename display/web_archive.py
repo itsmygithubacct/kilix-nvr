@@ -184,8 +184,8 @@ def ffmpeg(*args, timeout=300, **kwargs):
 
 
 def picture(path, offset, width=320):
-    scale = ["-vf", f"scale={width}:-2"] if width else []
-    data = ffmpeg("-ss", str(offset), "-i", path, "-frames:v", "1", *scale,
+    data = ffmpeg("-ss", str(offset), "-i", path, "-frames:v", "1",
+                  "-vf", archive.jpeg_filter(width),
                   "-threads", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-",
                   stdout=subprocess.PIPE).stdout
     if not data:

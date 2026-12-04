@@ -195,38 +195,66 @@ class RealVideo(unittest.TestCase):
         hand the mjpeg encoder the source's range refuse it ("Non
         full-range YUV is non-standard"); the shim reproduces that by
         pinning the encoder's range to tv, as such a build does."""
-        real = shutil.which("ffmpeg")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            source = root / "tv.mkv"
-            subprocess.run([real, "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
-                            "-i", "color=black:size=320x240:rate=15", "-t", "2",
-                            "-pix_fmt", "yuv420p", "-color_range", "tv",
-                            "-c:v", "libx264", "-preset", "ultrafast", str(source)], check=True)
-            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=color_range",
-                                    "-of", "csv=p=0", str(source)],
-                                   capture_output=True, text=True, check=True).stdout.strip()
-            self.assertEqual(probe, "tv")
-            shim = root / "bin" / "ffmpeg"
-            shim.parent.mkdir()
-            shim.write_text("#!/bin/sh\n# insert -color_range tv before the output file\n"
-                            "n=$#; i=0\nfor a; do i=$((i+1)); "
-                            "if [ $i -eq $n ]; then set -- \"$@\" -color_range tv; fi; "
-                            "set -- \"$@\" \"$a\"; done\nshift $n\n"
-                            f"exec {real} \"$@\"\n")
-            shim.chmod(0o755)
+        with limited_range() as (source, root):
             out = root / "still.jpg"
-            path = os.environ["PATH"]
-            os.environ["PATH"] = f"{shim.parent}{os.pathsep}{path}"
-            try:
-                self.assertTrue(timelapse.extract_frame(source, 1.0, out))
-            finally:
-                os.environ["PATH"] = path
-            # Limited-range black (Y=16) must become JPEG black (Y=0).
-            luma = subprocess.run([real, "-nostdin", "-loglevel", "error", "-i", str(out),
-                                   "-f", "rawvideo", "-pix_fmt", "gray", "-"],
-                                  capture_output=True, check=True).stdout
-            self.assertLess(max(luma), 4)
+            self.assertTrue(timelapse.extract_frame(source, 1.0, out))
+            self.assertLess(max(luma(out.read_bytes())), 4)
+
+    def test_every_jpeg_picture_is_full_range(self):
+        """Thumbnails and browser pictures use the same encoder and the same
+        filter, so a limited-range camera does not break them either."""
+        import web_archive
+        with limited_range() as (source, root):
+            for width in (320, None):
+                data = web_archive.picture(str(source), 1.0, width)
+                self.assertLess(max(luma(data)), 4, width)
+        display = Path(__file__).resolve().parent.parent / "display"
+        for module in display.glob("*.py"):
+            text = module.read_text()
+            self.assertLessEqual(text.count('"mjpeg"'), text.count("jpeg_filter("), module.name)
+
+
+REAL_FFMPEG = shutil.which("ffmpeg")
+
+
+def luma(jpeg):
+    """Limited-range black (Y=16) must come out as JPEG black (Y=0)."""
+    return subprocess.run([REAL_FFMPEG, "-nostdin", "-loglevel", "error", "-i", "pipe:0",
+                           "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                          input=jpeg, capture_output=True, check=True).stdout
+
+
+class limited_range:
+    """A tv-range black H.264 file, and an ffmpeg on PATH that pins the
+    output's range to tv the way the failing builds do."""
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        source = root / "tv.mkv"
+        subprocess.run([REAL_FFMPEG, "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                        "-i", "color=black:size=320x240:rate=15", "-t", "2",
+                        "-pix_fmt", "yuv420p", "-color_range", "tv",
+                        "-c:v", "libx264", "-preset", "ultrafast", str(source)], check=True)
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=color_range",
+                                "-of", "csv=p=0", str(source)],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        assert probe == "tv", probe
+        shim = root / "bin" / "ffmpeg"
+        shim.parent.mkdir()
+        shim.write_text("#!/bin/sh\n# insert -color_range tv before the output file\n"
+                        "n=$#; i=0\nfor a; do i=$((i+1)); "
+                        "if [ $i -eq $n ]; then set -- \"$@\" -color_range tv; fi; "
+                        "set -- \"$@\" \"$a\"; done\nshift $n\n"
+                        f"exec {REAL_FFMPEG} \"$@\"\n")
+        shim.chmod(0o755)
+        self.path = os.environ["PATH"]
+        os.environ["PATH"] = f"{shim.parent}{os.pathsep}{self.path}"
+        return source, root
+
+    def __exit__(self, *exc):
+        os.environ["PATH"] = self.path
+        self.tmp.cleanup()
 
 
 @unittest.skipUnless(COMMAND, "needs the built command")

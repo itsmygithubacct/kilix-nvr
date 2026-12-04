@@ -467,6 +467,20 @@ def footage_at(camera, at, exact=False):
     return None, 0.0
 
 
+
+# JPEG (JFIF) samples are full range. Most cameras send limited-range
+# (16-235) H.264, and depending on the FFmpeg build that range can reach
+# the mjpeg encoder as plain yuv420p, which it refuses ("Non full-range
+# YUV is non-standard"). Scale to full range and hand it yuvj420p, which
+# every mjpeg encoder accepts, so the picture is a standard JPEG with
+# correct blacks and whites. `-strict unofficial` would instead write
+# limited-range samples into a JFIF file that viewers show washed out.
+# Every JPEG this program has ffmpeg encode goes through this filter.
+def jpeg_filter(width=None):
+    size = f"{width}:-2:" if width else ""
+    return f"scale={size}out_range=full,format=yuvj420p"
+
+
 def finding_thumbnail(camera, at):
     """A small JPEG of the moment a custom detector reported, for the camera
     wall's Custom detections panel."""
@@ -476,7 +490,7 @@ def finding_thumbnail(camera, at):
         raise FileNotFoundError("no retained video at that moment")
     subprocess.run(
         ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "%.3f" % max(0.0, offset),
-         "-i", path, "-frames:v", "1", "-vf", "scale=240:-2", "-threads", "1",
+         "-i", path, "-frames:v", "1", "-vf", jpeg_filter(240), "-threads", "1",
          "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
         timeout=10, check=True)
 
@@ -819,7 +833,7 @@ def snapshot(url, tls):
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=480:-2",
+                jpeg_filter(480),
                 "-c:v",
                 "mjpeg",
                 "-threads",
@@ -925,7 +939,7 @@ def read_archive(action, camera="", stamp=""):
                         "-frames:v",
                         "1",
                         "-vf",
-                        "scale=144:-2",
+                        jpeg_filter(144),
                         "-threads",
                         "1",
                         "-c:v",
