@@ -164,6 +164,8 @@ The bundled sound and object dispatchers enter `kilix yamnet run` and `kilix yol
   inference runs, data locations and the camera secret file.
 - [docs/integrations.md](docs/integrations.md): event notifications through
   hook commands and MQTT, with Home Assistant discovery.
+- [docs/segments.md](docs/segments.md): the segment file names and their
+  `.kseg` index, a stable format other programs may read.
 
 ## Related repositories
 

@@ -102,7 +102,7 @@ STATIC_LIB := $(BUILD_DIR)/lib$(PROJECT).a
 COMMAND := $(BUILD_DIR)/$(PROJECT)
 
 TESTS := $(BUILD_DIR)/test-view_archive $(BUILD_DIR)/test-clip $(BUILD_DIR)/test-config \
-	$(BUILD_DIR)/test-custom \
+	$(BUILD_DIR)/test-custom $(BUILD_DIR)/test-segment_contract \
 	$(BUILD_DIR)/test-store \
 	$(BUILD_DIR)/test-run $(BUILD_DIR)/test-run_pulses $(BUILD_DIR)/test-track \
 	$(BUILD_DIR)/test-watch \

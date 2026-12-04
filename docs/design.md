@@ -66,7 +66,8 @@ camera's recorder is a session, and its segments are numbered within it:
 start in one second, after a reconnect, or when the clock is stepped back, and
 the muxer truncates whatever already has the name. The index records each
 segment's wall-clock start and end and is the session's lock, so it also says
-which segment is still being written (kilix-rtsp's README has the format).
+which segment is still being written ([segments.md](segments.md) specifies the
+format, which is stable for outside readers).
 Clip lookup, playback, custom detection and timelapse take times from it, and
 segments from before sessions, named `%Y-%m-%d_%H.%M.%S.mkv`, still count
 with their time from the name.
