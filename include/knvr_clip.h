@@ -103,6 +103,15 @@ bool knvr_clip_finish(
     bool *ok);
 
 /*
+ * Why the last cut failed, in words for the log: no footage for the
+ * event's start, a hole in the footage and where, footage ending before
+ * the event did, ffmpeg's exit and first error line, and so on.  Set when
+ * knvr_clip_start() returns -1, when knvr_clip_finish() reports !*ok, and
+ * when knvr_clip_cut() returns false; empty after a success.  Per thread.
+ */
+const char *knvr_clip_error(void);
+
+/*
  * Delete segments nothing needs any more.
  *
  * Segments are the one thing retention never touched: they are written by

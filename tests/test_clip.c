@@ -628,6 +628,48 @@ static bool test_cut_across_segments_of_one_session(void)
     knvr_event across = {.id = 43, .camera = "gapcam", .started = SHAPE_BASE + 55,
                          .ended = SHAPE_BASE + 75};
     CHECK(!cut(&across, path, sizeof(path)));
+    /* The log says why: where the hole is and how long. */
+    pid_t child = knvr_clip_start(&across, path, sizeof(path));
+    bool ok = true;
+    CHECK(child > 0);
+    while (!knvr_clip_finish(NULL, child, across.id, path, &ok)) (void)usleep(20000);
+    CHECK(!ok);
+    CHECK(strcmp(knvr_clip_error(), "footage is missing from 2020-01-01 01:01:01 to "
+                                    "2020-01-01 01:01:09 (8.0 s), inside the event") == 0);
+    /* Footage that stops before the event does. */
+    across.started = SHAPE_BASE + 20;
+    across.ended = SHAPE_BASE + 66;
+    (void)snprintf(command, sizeof(command), "rm '%s/gapcam/%s-000000.mkv' '%s/gapcam/.%s.kseg'",
+                   segments, later, segments, later);
+    CHECK(system(command) == 0);
+    child = knvr_clip_start(&across, path, sizeof(path));
+    CHECK(child > 0);
+    while (!knvr_clip_finish(NULL, child, across.id, path, &ok)) (void)usleep(20000);
+    CHECK(!ok && strcmp(knvr_clip_error(), "footage ends at 2020-01-01 01:01:01, "
+                                           "4.2 s before the event does") == 0);
+    /* FFmpeg's own first complaint, with its status. */
+    const char *real_path = getenv("PATH");
+    char fake_path[KNVR_PATH_MAX + 4096];
+    CHECK(system("mkdir -p build/fake-ffmpeg && printf '#!/bin/sh\\necho \"[matroska @ 0x1] "
+                 "No space left on device\" >&2\\necho \"Conversion failed!\" >&2\\nexit 187\\n' "
+                 "> build/fake-ffmpeg/ffmpeg && chmod +x build/fake-ffmpeg/ffmpeg") == 0);
+    (void)snprintf(fake_path, sizeof(fake_path), "build/fake-ffmpeg:%s", real_path);
+    char *saved = strdup(real_path);
+    CHECK(saved != NULL && setenv("PATH", fake_path, 1) == 0);
+    across.started = SHAPE_BASE + 20;
+    across.ended = SHAPE_BASE + 40;
+    child = knvr_clip_start(&across, path, sizeof(path));
+    while (child > 0 && !knvr_clip_finish(NULL, child, across.id, path, &ok)) (void)usleep(20000);
+    CHECK(setenv("PATH", saved, 1) == 0);
+    free(saved);
+    CHECK(child > 0 && !ok);
+    CHECK(strcmp(knvr_clip_error(), "ffmpeg exited with status 187: [matroska @ 0x1] "
+                                    "No space left on device") == 0);
+    /* Nothing at all for the event's start. */
+    across.started = SHAPE_BASE - 600;
+    across.ended = SHAPE_BASE - 590;
+    CHECK(knvr_clip_start(&across, path, sizeof(path)) < 0);
+    CHECK(strcmp(knvr_clip_error(), "no retained segment holds the event's start") == 0);
     return true;
 }
 

@@ -1327,7 +1327,8 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
             run->clips_cut++;
             if (verbose) (void)printf("  %s: clip %s\n", run->name, run->clip_path);
         } else {
-            clip_failed(run, run->clip_event, "cut did not complete");
+            clip_failed(run, run->clip_event,
+                        knvr_clip_error()[0] ? knvr_clip_error() : "cut did not complete");
         }
     }
     if (run->clip_queued == 0u) return;
@@ -1343,7 +1344,8 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
     run->clip_check_ms = 0;
     run->clipper = knvr_clip_start(event, run->clip_path, sizeof(run->clip_path));
     run->clip_event = event->id;
-    if (run->clipper <= 0) clip_failed(run, event->id, "cannot start cut");
+    if (run->clipper <= 0)
+        clip_failed(run, event->id, knvr_clip_error()[0] ? knvr_clip_error() : "cannot start cut");
     run->clip_queued--;
     memmove(run->clip_queue, run->clip_queue + 1, run->clip_queued * sizeof(*event));
 }

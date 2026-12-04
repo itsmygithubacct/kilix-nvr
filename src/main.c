@@ -1520,8 +1520,8 @@ static int command_clip(int argc, char **argv)
         (void)printf("%s\n", output);
         status = 0;
     } else {
-        (void)fprintf(stderr, "kilix-nvr: no footage covering event %lld\n",
-                      (long long)wanted);
+        (void)fprintf(stderr, "kilix-nvr: clip for event %lld failed: %s\n", (long long)wanted,
+                      knvr_clip_error()[0] ? knvr_clip_error() : "no footage covering it");
     }
     knvr_store_close(store);
     return status;

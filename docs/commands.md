@@ -43,7 +43,11 @@ There is no separate `record` or `detect` command: what a camera does is its
 configuration, not an invocation.
 
 `clip <event>` cuts an event out of the segments without re-encoding, and
-`watch <name>` is what runs one camera in the foreground.
+`watch <name>` is what runs one camera in the foreground. A cut that fails,
+here or in the recorder (`clip for event N failed: ...` in its log), says
+why: no retained segment holds the event's start, footage missing between
+two times (a recorder restart), footage ending before the event did, or
+FFmpeg's exit status and first error line.
 
 To show all configured cameras together, use `kilix-nvr view --no-detect`.
 Four cameras form a 2×2 grid; they are ordered by their configured names.

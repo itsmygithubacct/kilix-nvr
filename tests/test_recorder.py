@@ -368,7 +368,8 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.assertEqual(self.command("play", "1").stdout.strip(), str(clip))
         with self.assertRaises(subprocess.CalledProcessError) as failure:
             self.command("clip", "1")
-        self.assertIn("no footage covering event 1", failure.exception.stderr)
+        self.assertIn("clip for event 1 failed: no retained segment holds the event's start",
+                      failure.exception.stderr)
 
     def test_attachment_and_numeric_arguments_are_not_truncated(self):
         camera = "a" * 63
