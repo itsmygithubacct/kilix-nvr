@@ -203,17 +203,23 @@ class Timelapse:
     def picture(self, camera, when):
         return self.camera_dir(self.pictures, camera) / f"{when.strftime(PICTURE)}.jpg"
 
-    def capture(self, now=None, extract=None):
+    def capture(self, now=None, extract=None, errors=None):
+        """Take every due picture. A camera that fails is reported and
+        the rest still get theirs: with an errors list, failures are
+        appended to it; without one, they are raised together at the end
+        (after every camera was tried)."""
         now = now or dt.datetime.now()
         extract = extract or extract_frame
         taken = []
-        errors = []
+        failed = [] if errors is None else errors
         final_duration = lru_cache(maxsize=1)(self.final_duration)
         for camera in self.cameras():
-            slots = self.due(camera, now)
-            if not slots:
+            try:
+                slots = self.due(camera, now)
+                segments = self.segments(camera) if slots else []
+            except (Problem, OSError) as error:
+                failed.append(f"{camera}: {error}")
                 continue
-            segments = self.segments(camera)
             for when in slots:
                 hit = self.covering(segments, when, final_duration)
                 if not hit:
@@ -225,9 +231,9 @@ class Timelapse:
                         raise Problem("no frame produced")
                     taken.append((camera, when, out))
                 except (Problem, OSError, subprocess.SubprocessError) as error:
-                    errors.append(f"{camera} {when:%Y-%m-%d %H:%M}: {error}")
-        if errors:
-            raise Problem("\n".join(errors))
+                    failed.append(f"{camera} {when:%Y-%m-%d %H:%M}: {error}")
+        if errors is None and failed:
+            raise Problem("\n".join(failed))
         return taken
 
     def list(self, camera):
@@ -280,7 +286,10 @@ def extract_frame(segment, offset, out):
                                  "-frames:v", "1", "-vf", JPEG_FILTER, "-q:v", "3", str(tmp)],
                                 capture_output=True, text=True, timeout=120)
         if result.returncode or not tmp.stat().st_size:
-            raise Problem(result.stderr.strip() or "ffmpeg produced no picture")
+            # One report per picture: FFmpeg's lines follow, indented.
+            detail = "".join("\n    " + line.strip() for line in result.stderr.splitlines()
+                             if line.strip())
+            raise Problem(f"{segment.name}: ffmpeg produced no picture{detail}")
         tmp.replace(out)
         return True
     finally:
@@ -384,8 +393,13 @@ def main(argv=None):
                 pics = tl.list(cam)
                 print(f"{cam:<16} {times[:40]:<40} {len(pics):>8}  {pics[-1].stem if pics else '-'}")
         elif args.command == "capture":
-            for cam, when, out in tl.capture():
+            failed = []
+            for cam, when, out in tl.capture(errors=failed):
                 print(f"{cam} {when:%Y-%m-%d %H:%M} -> {out}")
+            for error in failed:
+                print(f"kilix-nvr timelapse: {error}", file=sys.stderr)
+            if failed:
+                return 1
         elif args.command == "set":
             off = True if args.off else False if args.on else None
             times = args.at.split(",") if args.at else None

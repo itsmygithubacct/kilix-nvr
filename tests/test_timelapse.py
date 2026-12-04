@@ -136,6 +136,33 @@ class Schedule(unittest.TestCase):
         self.assertEqual(calls, [("2026-12-01_14.59.30.mkv", 30),
                                  (f"{session}-000000.mkv", 60)])
 
+    def test_one_failing_camera_does_not_stop_the_others(self):
+        for camera in ("a", "b", "c"):
+            segment(self.root, camera, dt.datetime(2026, 12, 1, 14, 59, 30))
+            segment(self.root, camera, dt.datetime(2026, 12, 1, 15, 0, 30))
+        (self.root / "timelapse").mkdir()
+        (self.root / "timelapse" / "c").symlink_to(self.root)
+
+        def extract(seg, offset, out):
+            if out.parent.name == "a":
+                raise timelapse.Problem("Non full-range YUV is non-standard")
+            out.write_bytes(b"jpg")
+            return True
+
+        now = dt.datetime(2026, 12, 1, 15, 5)
+        errors = []
+        taken = self.tl.capture(now=now, extract=extract, errors=errors)
+        self.assertEqual([c for c, _, _ in taken], ["b"])
+        self.assertEqual(len(errors), 2)
+        self.assertIn("a 2026-12-01 15:00: Non full-range", errors[0])
+        self.assertIn("c: camera directory is a symbolic link", errors[1])
+        # Without a list every camera is still tried before raising.
+        (self.root / "timelapse" / "b" / "2026-12-01_15.00.jpg").unlink()
+        with self.assertRaises(timelapse.Problem) as raised:
+            self.tl.capture(now=now, extract=extract)
+        self.assertEqual(str(raised.exception).count("\n"), 1)
+        self.assertTrue((self.root / "timelapse" / "b" / "2026-12-01_15.00.jpg").exists())
+
     def test_no_picture_without_video_for_the_slot(self):
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 0, 0))
         segment(self.root, "cam", dt.datetime(2026, 12, 1, 10, 1, 0))
@@ -219,6 +246,33 @@ class Command(unittest.TestCase):
                 self.assertEqual(importlib.reload(archive).ROOT, expected)
                 self.assertEqual(timelapse.home(), expected)
             importlib.reload(archive)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+    def test_capture_reports_a_failing_camera_and_exits_nonzero_at_the_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            start = dt.datetime.now().replace(second=0, microsecond=0) - dt.timedelta(minutes=1)
+            when = start.strftime("%H:%M")
+            for camera in ("cam1", "cam2", "cam3"):
+                first = segment(root, camera, start - dt.timedelta(seconds=30))
+                segment(root, camera, start + dt.timedelta(seconds=30))
+                if camera == "cam1":
+                    first.write_bytes(b"not a video")
+                else:
+                    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                                    "-i", "testsrc=size=160x120:rate=5", "-t", "40",
+                                    "-c:v", "libx264", "-preset", "ultrafast", str(first)], check=True)
+            env = {**os.environ, "KILIX_NVR_HOME": tmp}
+            subprocess.run([COMMAND, "timelapse", "set", "default", "--at", when],
+                           env=env, capture_output=True, check=True)
+            run = subprocess.run([COMMAND, "timelapse", "capture"], env=env,
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertEqual([line.split()[0] for line in run.stdout.splitlines()], ["cam2", "cam3"])
+            reports = [line for line in run.stderr.splitlines() if not line.startswith(" ")]
+            self.assertEqual(len(reports), 1, run.stderr)
+            self.assertIn("kilix-nvr timelapse: cam1 ", run.stderr)
+            self.assertTrue((root / "timelapse" / "cam3" / f"{start:%Y-%m-%d_%H.%M}.jpg").is_file())
 
     def test_the_command_reaches_the_timelapse_module(self):
         with tempfile.TemporaryDirectory() as tmp:

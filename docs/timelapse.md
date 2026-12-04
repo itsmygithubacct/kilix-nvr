@@ -16,6 +16,10 @@ session is opened. `kilix-nvr timelapse capture` takes every due still of
 the last two days whose video still exists; `kilix-nvr timelapse
 install-timer` runs it every 10 minutes from a systemd user timer, which
 is well inside the two hours of video even a motion-clips camera keeps.
+A camera whose still cannot be taken is reported on standard error (with
+FFmpeg's message, indented) and retried on the next run; every other
+camera still gets its pictures, and the run exits 1 once all are tried.
+Stills are full-range JPEGs whatever range the camera's H.264 uses.
 
 On the camera wall, right-click a camera and choose **Timelapse**: the
 video is rendered where the pictures are (over SSH for a remote recorder)
