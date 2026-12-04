@@ -267,7 +267,9 @@ class WebTests(unittest.TestCase):
         cameras = json.loads(self.api("/api/v1/cameras", token)[1])
         self.assertEqual(cameras, [dict(name=self.camera,
                                         latest_url=f"/api/v1/cameras/{self.camera}/latest.jpg")])
-        listing = json.loads(self.api("/api/v1/events", token)[1])
+        # Event 1 alone: the review-state events follow it from at+2.
+        only = f"before={self.at+2}"
+        listing = json.loads(self.api("/api/v1/events?"+only, token)[1])
         self.assertFalse(listing["more"])
         event, = listing["items"]
         self.assertEqual((event["id"], event["camera"], event["label"], event["kind"],
@@ -277,11 +279,14 @@ class WebTests(unittest.TestCase):
         for query, count in [("camera=other", 0), ("label=car", 1), ("label=bus", 0),
                              ("zone=yard", 1), (f"after={self.at+1}", 0),
                              (f"before={self.at+1}", 1), ("limit=1", 1)]:
+            if not query.startswith("before="):
+                query += "&" + only
             items = json.loads(self.api("/api/v1/events?"+query, token)[1])["items"]
             self.assertEqual(len(items), count, query)
         for query in ("limit=0", "limit=1001", "offset=-1", "after=x"):
             self.assertEqual(self.api("/api/v1/events?"+query, token)[0].status, 400, query)
-        self.assertEqual(json.loads(self.api("/api/v1/events", cookie=True)[1])["items"][0]["id"], "1")
+        self.assertEqual(json.loads(self.api("/api/v1/events?"+only, cookie=True)[1])["items"][0]["id"], "1")
+        self.assertEqual(len(json.loads(self.api("/api/v1/events", token)[1])["items"]), 6)
 
         detail = json.loads(self.api("/api/v1/events/1", token)[1])
         self.assertEqual(detail["snapshot_url"], "/api/v1/events/1/snapshot.jpg")
