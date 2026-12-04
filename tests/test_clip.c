@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -535,6 +536,101 @@ static bool test_retention_spares_live_segments(void)
     return true;
 }
 
+/*
+ * Segments shaped like the camera whose cuts failed ~10 times an hour:
+ * H.264 at 15 fps with a keyframe every 40 frames (2.67 s), cut by the
+ * recorder's segment muxer at the first keyframe past each minute, so the
+ * files hold 61.33 s and 58.67 s of media.  Their index starts are wall-clock
+ * nanoseconds, a fraction past the second, and the wall interval runs a
+ * couple of milliseconds longer than the media - the camera's clock is
+ * not the recorder's.  Segments of one session are contiguous however
+ * their times round, so an event across a boundary must be cut.
+ */
+static const int64_t SHAPE_BASE = 1577840400;   /* 2020-01-01 01:00:00 UTC */
+
+static bool shaped_segments(const char *camera, const char *session)
+{
+    char segments[KNVR_PATH_MAX], command[4 * KNVR_PATH_MAX + 512], records[512];
+    const int64_t s0 = SHAPE_BASE * 1000000000LL + 500000000LL;
+    const int64_t s1 = s0 + 61333333333LL + 2000000LL;
+    const int64_t s2 = s1 + 58666666667LL + 2000000LL;
+
+    if (!knvr_paths_subdir(segments, sizeof(segments), "segments")) return false;
+    int length = snprintf(command, sizeof(command),
+                   "rm -rf '%s/%s' && mkdir -p '%s/%s' && "
+                   "ffmpeg -nostdin -loglevel error -y -f lavfi "
+                   "-i testsrc2=size=160x90:rate=15:duration=150 -c:v libx264 "
+                   "-profile:v high -preset ultrafast -g 40 -keyint_min 40 -sc_threshold 0 "
+                   "-f segment -segment_time 60 -avoid_negative_ts make_zero "
+                   "-reset_timestamps 1 '%s/%s/%s-%%06d.mkv'",
+                   segments, camera, segments, camera, segments, camera, session);
+    if (length < 0 || (size_t)length >= sizeof(command) || system(command) != 0) return false;
+    (void)snprintf(records, sizeof(records),
+                   "done 0 %lld %lld\ndone 1 %lld %lld\ndone 2 %lld %lld\n",
+                   (long long)s0, (long long)s1, (long long)s1, (long long)s2,
+                   (long long)s2, (long long)(s2 + 30000000000LL));
+    return index_file(camera, session, records);
+}
+
+static bool cut(const knvr_event *event, char *path, size_t size)
+{
+    int status = 0;
+    pid_t child = knvr_clip_start(event, path, size);
+    struct stat info;
+
+    if (child <= 0 || waitpid(child, &status, 0) != child) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && stat(path, &info) == 0 &&
+           info.st_size > 0;
+}
+
+static bool test_cut_across_segments_of_one_session(void)
+{
+    const char *session = "20200101T010000Z-00000021";
+    char path[KNVR_PATH_MAX];
+    /* Across the second boundary (s2 = base+120.50), with pre-roll from
+     * base+90: floor(s1) + 58.67 = base+119.67 < floor(s2) = base+120,
+     * which read as a gap. */
+    knvr_event event = {.id = 41, .camera = "shapecam", .started = SHAPE_BASE + 100,
+                        .ended = SHAPE_BASE + 130};
+
+    CHECK(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    CHECK(shaped_segments("shapecam", session));
+    CHECK(cut(&event, path, sizeof(path)));
+    (void)unlink(path);
+    /* And across the first (s1 = base+61.84). */
+    event.id = 42;
+    event.started = SHAPE_BASE + 55;
+    event.ended = SHAPE_BASE + 70;
+    CHECK(cut(&event, path, sizeof(path)));
+    (void)unlink(path);
+
+    /* A restart is a real hole: the next session begins eight seconds
+     * after the last one's footage ends, and that is still refused. */
+    char segments[KNVR_PATH_MAX], command[4 * KNVR_PATH_MAX + 256], records[256];
+    const char *later = "20200101T010109Z-00000022";
+    const int64_t s0 = SHAPE_BASE * 1000000000LL + 500000000LL;
+    const int64_t restart = s0 + 61333333333LL + 8000000000LL;
+    CHECK(knvr_paths_subdir(segments, sizeof(segments), "segments"));
+    int length = snprintf(command, sizeof(command),
+                          "rm -rf '%s/gapcam' && mkdir '%s/gapcam' && "
+                          "cp '%s/shapecam/%s-000000.mkv' '%s/gapcam/' && "
+                          "cp '%s/shapecam/%s-000001.mkv' '%s/gapcam/%s-000000.mkv'",
+                          segments, segments, segments, session, segments, segments,
+                          session, segments, later);
+    CHECK(length > 0 && (size_t)length < sizeof(command) && system(command) == 0);
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n", (long long)s0,
+                   (long long)(s0 + 61335333333LL));
+    CHECK(index_file("gapcam", session, records));
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n", (long long)restart,
+                   (long long)(restart + 58668666667LL));
+    CHECK(index_file("gapcam", later, records));
+    knvr_event across = {.id = 43, .camera = "gapcam", .started = SHAPE_BASE + 55,
+                         .ended = SHAPE_BASE + 75};
+    CHECK(!cut(&across, path, sizeof(path)));
+    return true;
+}
+
 static bool test_rejections(void)
 {
     CHECK(!knvr_clip_prune_segments(NULL, NOW, false, NULL));
@@ -584,6 +680,7 @@ int main(void)
         {"a dry run removes nothing", test_a_dry_run_removes_nothing},
         {"activity and padding", test_activity_retention},
         {"segment candidates", test_segment_names},
+        {"cut across segments of one session", test_cut_across_segments_of_one_session},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

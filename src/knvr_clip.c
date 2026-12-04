@@ -237,9 +237,39 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
     return true;
 }
 
+/*
+ * How far wall-clock and media time may disagree where footage from two
+ * writers meets.  A segment's start in the index is when the muxer created
+ * the file; its length is the camera's media time.  The two drift apart by
+ * network jitter and clock skew - tens of milliseconds - never by the
+ * seconds a real outage leaves.
+ */
+#define JOIN_TOLERANCE_SECONDS 1.0
+
+/* Whether `next` is the segment its session wrote straight after `previous`.
+ * One ffmpeg writes a session's segments back to back, so nothing is
+ * missing between them, whatever their recorded times say. */
+static bool session_successor(const krtsp_segment *previous, const krtsp_segment *next)
+{
+    const size_t id = KRTSP_SESSION_ID_LENGTH;
+
+    if (previous == NULL || previous->legacy || next->legacy ||
+        strlen(previous->name) <= id + 1u || strlen(next->name) <= id + 1u ||
+        strncmp(previous->name, next->name, id + 1u) != 0) {
+        return false;
+    }
+    return strtol(next->name + id + 1u, NULL, 10) ==
+           strtol(previous->name + id + 1u, NULL, 10) + 1;
+}
+
 /* The concat demuxer resolves each source explicitly, including the first
  * segment's keyframe-aligned seek. Its manifest is private to the encoder.
- * Segments follow in order of their recorded start, from the index. */
+ * Segments follow in order of their recorded start, from the index.
+ *
+ * Times are compared at the index's nanosecond precision: rounded to the
+ * second, a segment of one session seemed to begin up to a second after
+ * the one before it ended, and an event across that boundary was refused
+ * as a gap in the footage. */
 static bool clip_manifest(FILE *list, const char *camera, const char *first,
                           long offset, int64_t trigger, int64_t end)
 {
@@ -252,21 +282,25 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
     all = knvr_clip_segments(camera, directory, sizeof(directory), &count);
     if (all == NULL) return false;
     bool started = false, gap = false, wrote = false;
+    const krtsp_segment *previous = NULL;
     double covered = 0;
     for (size_t i = 0u; i < count; i++) {
         const char *name = all[i].name;
-        const int64_t at = (int64_t)all[i].start;
+        const double at = (double)all[i].start_ns / 1e9;
         if (strcmp(name, slash + 1) == 0) started = true;
-        if (started && at < end && !strchr(name, '\n') && !strchr(name, '\r')) {
+        if (started && at < (double)end && !strchr(name, '\n') && !strchr(name, '\r')) {
             char path[KNVR_PATH_MAX];
             int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
             double stop = (n >= 0 && (size_t)n < sizeof(path))
-                              ? (double)at + video_seconds(path) : (double)at;
+                              ? at + video_seconds(path) : at;
             bool first_file = strcmp(name, slash + 1) == 0;
-            long seek = first_file ? offset : 0;
-            if (stop > (double)at + (double)seek) {
-                if ((double)at > covered && (double)at > (double)trigger) gap = true;
+            /* In the file's own media time, as the inpoint is. */
+            double seek = first_file ? (double)offset : 0;
+            if (stop > at + seek) {
+                if (!session_successor(previous, &all[i]) &&
+                    at > covered + JOIN_TOLERANCE_SECONDS && at > (double)trigger) gap = true;
                 if (stop > covered) covered = stop;
+                previous = &all[i];
                 wrote = true;
                 fputs("file 'file:", list);
                 for (const char *c = path; *c; c++) {
@@ -277,12 +311,13 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
                 if (first_file && offset > 0)
                     fprintf(list, "inpoint %ld\n", offset);
                 if (stop > (double)end)
-                    fprintf(list, "outpoint %lld\n", (long long)(end - at));
+                    fprintf(list, "outpoint %.3f\n", (double)end - at);
             }
         }
     }
     free(all);
-    return wrote && !gap && covered >= (double)end && !ferror(list) && fseek(list, 0, SEEK_SET) == 0;
+    return wrote && !gap && covered + JOIN_TOLERANCE_SECONDS >= (double)end && !ferror(list) &&
+           fseek(list, 0, SEEK_SET) == 0;
 }
 
 /* Fast input seeking may start a stream copy at an earlier keyframe.
