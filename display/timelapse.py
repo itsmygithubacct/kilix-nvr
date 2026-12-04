@@ -260,6 +260,16 @@ class Timelapse:
         return output, len(frames)
 
 
+# JPEG (JFIF) samples are full range. Most cameras send limited-range
+# (16-235) H.264, and depending on the FFmpeg build that range can reach
+# the mjpeg encoder as plain yuv420p, which it refuses ("Non full-range
+# YUV is non-standard"). Scale to full range and hand it yuvj420p, which
+# every mjpeg encoder accepts, so the still is a standard JPEG with
+# correct blacks and whites. `-strict unofficial` would instead write
+# limited-range samples into a JFIF file that viewers show washed out.
+JPEG_FILTER = "scale=out_range=full,format=yuvj420p"
+
+
 def extract_frame(segment, offset, out):
     with tempfile.NamedTemporaryFile(dir=out.parent, prefix=".capture-", suffix=".jpg",
                                      delete=False) as handle:
@@ -267,7 +277,7 @@ def extract_frame(segment, offset, out):
     try:
         result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y",
                                  "-ss", f"{offset:.2f}", "-i", str(segment),
-                                 "-frames:v", "1", "-q:v", "3", str(tmp)],
+                                 "-frames:v", "1", "-vf", JPEG_FILTER, "-q:v", "3", str(tmp)],
                                 capture_output=True, text=True, timeout=120)
         if result.returncode or not tmp.stat().st_size:
             raise Problem(result.stderr.strip() or "ffmpeg produced no picture")

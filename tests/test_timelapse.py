@@ -163,6 +163,44 @@ class RealVideo(unittest.TestCase):
             self.assertEqual(n, 3)
             self.assertGreater(Path(video).stat().st_size, 0)
 
+    def test_limited_range_camera_gives_a_full_range_jpeg(self):
+        """Most cameras send limited-range (tv) H.264. FFmpeg builds that
+        hand the mjpeg encoder the source's range refuse it ("Non
+        full-range YUV is non-standard"); the shim reproduces that by
+        pinning the encoder's range to tv, as such a build does."""
+        real = shutil.which("ffmpeg")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "tv.mkv"
+            subprocess.run([real, "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                            "-i", "color=black:size=320x240:rate=15", "-t", "2",
+                            "-pix_fmt", "yuv420p", "-color_range", "tv",
+                            "-c:v", "libx264", "-preset", "ultrafast", str(source)], check=True)
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=color_range",
+                                    "-of", "csv=p=0", str(source)],
+                                   capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(probe, "tv")
+            shim = root / "bin" / "ffmpeg"
+            shim.parent.mkdir()
+            shim.write_text("#!/bin/sh\n# insert -color_range tv before the output file\n"
+                            "n=$#; i=0\nfor a; do i=$((i+1)); "
+                            "if [ $i -eq $n ]; then set -- \"$@\" -color_range tv; fi; "
+                            "set -- \"$@\" \"$a\"; done\nshift $n\n"
+                            f"exec {real} \"$@\"\n")
+            shim.chmod(0o755)
+            out = root / "still.jpg"
+            path = os.environ["PATH"]
+            os.environ["PATH"] = f"{shim.parent}{os.pathsep}{path}"
+            try:
+                self.assertTrue(timelapse.extract_frame(source, 1.0, out))
+            finally:
+                os.environ["PATH"] = path
+            # Limited-range black (Y=16) must become JPEG black (Y=0).
+            luma = subprocess.run([real, "-nostdin", "-loglevel", "error", "-i", str(out),
+                                   "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                  capture_output=True, check=True).stdout
+            self.assertLess(max(luma), 4)
+
 
 @unittest.skipUnless(COMMAND, "needs the built command")
 class Command(unittest.TestCase):
