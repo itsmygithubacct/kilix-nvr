@@ -166,7 +166,7 @@ class RelayFixture(unittest.TestCase):
         origin = self.root / "origin.yml"
         origin.write_text(json.dumps({"rtspAddress": self.origin, "rtspTransports": ["tcp"],
                                       "webrtc": False, "srt": False, "hls": False, "rtmp": False,
-                                      "paths": {"test": {}, "low": {}, "odd": {}}}))
+                                      "paths": {"test": {}, "low": {}, "odd": {}, "long": {}}}))
         with self.log.open("wb") as log:
             self.spawn(["mediamtx", str(origin)], stdout=log, stderr=subprocess.STDOUT)
         wait_for(lambda: "listener opened" in self.log.read_text())
@@ -376,6 +376,33 @@ class RelayTest(RelayFixture):
         recorder.stdout.close()
         self.assertEqual(self.readers("test"), 1)
         self.assertFalse(list((self.home / "state").glob("*-audio.ffconcat")))
+
+    def test_recording_through_a_cold_relay_keeps_its_first_writer(self):
+        """The relay starts a camera's source on demand, and the first
+        reader's first keyframe arrives with no timestamp; the archive
+        writer used to abort on it ("Can't write packet with unknown
+        timestamp") and lose the seconds until its restart, at every
+        recorder start."""
+        # A camera's usual shape: a keyframe every 2.67 s, so the writer
+        # joins before the relay has passed one on.
+        self.spawn(["ffmpeg", "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
+                    "testsrc2=s=320x180:r=15", "-f", "lavfi", "-i", "sine=frequency=440",
+                    "-c:a", "aac", "-threads", "1", "-c:v", "libx264", "-g", "40", "-bf", "2",
+                    "-f", "rtsp", "-rtsp_transport", "tcp", f"rtsp://{self.origin}/long"])
+        wait_for(lambda: "is publishing to path 'long'" in self.log.read_text())
+        self.sources.write_text(f'[camera "cam-a"]\nmain = rtsp://{self.origin}/long\n')
+        self.cli("set", "cam-a", "sound_events=on", "audio=on", "record=continuous")
+        recorder = self.record()
+        segments = self.home / "segments/cam-a"
+        wait_for(lambda: any(s.stat().st_size > 50000 for s in segments.glob("*.mkv")), 30)
+        time.sleep(6)   # past the writer's restart delay
+        recorder.terminate()
+        self.assertEqual(recorder.wait(10), 0)
+        recorder.stdout.close()
+        self.assertEqual(self.readers("long"), 1)
+        log = (self.home / "state/ffmpeg.log").read_text()
+        self.assertNotIn("unknown timestamp", log)
+        self.assertEqual(len(list(segments.glob(".*.kseg"))), 1, sorted(os.listdir(segments)))
 
     def check_segment(self):
         segment = next((self.home / "segments/cam-a").glob("*.mkv"))
