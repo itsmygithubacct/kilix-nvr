@@ -45,9 +45,10 @@ configuration, not an invocation.
 `clip <event>` cuts an event out of the segments without re-encoding, and
 `watch <name>` is what runs one camera in the foreground. A cut that fails,
 here or in the recorder (`clip for event N failed: ...` in its log), says
-why: no retained segment holds the event's start, footage missing between
-two times (a recorder restart during the event), footage ending before the
-event did, or FFmpeg's exit status and first error line. An event that
+why: no retained segment holds the event's start, the event has no start
+time, footage missing between two times (a recorder restart during the
+event), footage ending before the event did, or FFmpeg's exit status and
+first error line. An event that
 began while the recorder was restarting, before its new session's first
 segment, is cut from where that footage begins.
 

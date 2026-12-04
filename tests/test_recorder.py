@@ -363,7 +363,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         clip.touch()
         with sqlite3.connect(self.nvr / "state/events.db") as db:
             db.executemany("INSERT INTO event(camera,started) VALUES('cam1',?)",
-                           [(i,) for i in range(70)])
+                           [(i,) for i in range(1, 71)])
             db.execute("INSERT INTO media(event,kind,path) VALUES(1,'clip',?)", (str(clip),))
         self.assertEqual(self.command("play", "1").stdout.strip(), str(clip))
         with self.assertRaises(subprocess.CalledProcessError) as failure:

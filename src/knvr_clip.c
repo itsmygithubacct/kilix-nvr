@@ -544,6 +544,10 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
         fail("no event");
         return -1;
     }
+    if (event->started <= 0) {
+        fail("event %lld has no start time", (long long)event->id);
+        return -1;
+    }
     if (!plan_cut(event, segment, sizeof(segment), output, sizeof(output),
                   &offset, &seconds, &first)) {
         fail("no retained segment holds the event's start");

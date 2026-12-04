@@ -754,6 +754,22 @@ static bool test_cut_after_a_restart(void)
     return true;
 }
 
+/* An event with no start time is refused before anything is cut, rather
+ * than read as footage missing since 1970. */
+static bool test_an_event_without_a_start_is_refused(void)
+{
+    char path[KNVR_PATH_MAX];
+    knvr_event event = {.id = 60, .camera = "shapecam", .started = 0,
+                        .ended = SHAPE_BASE + 70};
+
+    CHECK(knvr_clip_start(&event, path, sizeof(path)) < 0);
+    CHECK(strcmp(knvr_clip_error(), "event 60 has no start time") == 0);
+    event.started = -5;
+    CHECK(knvr_clip_start(&event, path, sizeof(path)) < 0);
+    CHECK(strcmp(knvr_clip_error(), "event 60 has no start time") == 0);
+    return true;
+}
+
 static bool test_rejections(void)
 {
     CHECK(!knvr_clip_prune_segments(NULL, NOW, false, NULL));
@@ -805,6 +821,7 @@ int main(void)
         {"segment candidates", test_segment_names},
         {"cut across segments of one session", test_cut_across_segments_of_one_session},
         {"cut after a restart", test_cut_after_a_restart},
+        {"an event without a start is refused", test_an_event_without_a_start_is_refused},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;
