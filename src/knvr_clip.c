@@ -362,9 +362,16 @@ static bool session_successor(const krtsp_segment *previous, const krtsp_segment
  * Times are compared at the index's nanosecond precision: rounded to the
  * second, a segment of one session seemed to begin up to a second after
  * the one before it ended, and an event across that boundary was refused
- * as a gap in the footage. */
+ * as a gap in the footage.
+ *
+ * A hole that the event's start falls in (a recorder restart: the event
+ * opened before the new session's first segment) is not inside the clip:
+ * the clip begins where the footage does, and `opening` and
+ * `opening_start` name the file it begins with.  A hole after the start
+ * is refused. */
 static bool clip_manifest(FILE *list, const char *camera, const char *first,
-                          long offset, int64_t trigger, int64_t end, int why)
+                          long offset, int64_t trigger, int64_t end, int why,
+                          char *opening, size_t opening_size, int64_t *opening_start)
 {
     char directory[KNVR_PATH_MAX];
     const char *slash = strrchr(first, '/');
@@ -398,9 +405,26 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
             if (stop > at + seek) {
                 if (!gap && !session_successor(previous, &all[i]) &&
                     at > covered + JOIN_TOLERANCE_SECONDS && at > (double)trigger) {
-                    gap = true;
-                    hole_from = covered;
-                    hole_to = at;
+                    if (covered <= (double)trigger) {
+                        /* The event began in this hole: what came before
+                         * it is pre-roll of nothing, so start over here. */
+                        if (fflush(list) != 0 || ftruncate(fileno(list), 0) != 0 ||
+                            fseek(list, 0, SEEK_SET) != 0) {
+                            tell(why, "cannot write the cut's segment list: %s",
+                                 strerror(errno));
+                            free(all);
+                            return false;
+                        }
+                        wrote = false;
+                    } else {
+                        gap = true;
+                        hole_from = covered;
+                        hole_to = at;
+                    }
+                }
+                if (!wrote) {
+                    (void)snprintf(opening, opening_size, "%s", path);
+                    *opening_start = (int64_t)all[i].start;
                 }
                 if (stop > covered) covered = stop;
                 previous = &all[i];
@@ -492,9 +516,6 @@ static void clip_anchor(const char *segment, int64_t epoch, int64_t event_at,
     }
 }
 
-/* What the cut's child exits with when it has already said why. */
-#define CUT_EXPLAINED 120
-
 /* FFmpeg's first error line, for the reason: it names the cause, and the
  * lines after it are consequences. */
 static void first_line(int fd, char *out, size_t size)
@@ -548,8 +569,22 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
     if (child == 0) {
         const int why = words[1];
         if (words[0] >= 0) (void)close(words[0]);
+        FILE *list = tmpfile();
+        int64_t end = event->ended > event->started ? event->ended :
+                      event->started + PREROLL_SECONDS;
+        char opening[KNVR_PATH_MAX];
+        int64_t opening_start = first;
+        if (list == NULL) {
+            tell(why, "cannot make the cut's segment list: %s", strerror(errno));
+            _exit(1);
+        }
+        if (!clip_manifest(list, event->camera, segment, offset, event->started, end, why,
+                           opening, sizeof(opening), &opening_start))
+            _exit(1);
         char tag[160] = "kilix_anchor=";
-        clip_anchor(segment, first, event->started, tag, sizeof(tag));
+        clip_anchor(opening, opening_start,
+                    event->started > opening_start ? event->started : opening_start,
+                    tag, sizeof(tag));
         /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
          * and discarding everything up to the offset. */
         char temporary[KNVR_PATH_MAX];
@@ -569,15 +604,6 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
         int errors = complaints != NULL ? fileno(complaints) : -1;
         pid_t encoder = fork();
         if (encoder == 0) {
-            FILE *list = tmpfile();
-            int64_t end = event->ended > event->started ? event->ended :
-                          event->started + PREROLL_SECONDS;
-            if (list == NULL) {
-                tell(why, "cannot make the cut's segment list: %s", strerror(errno));
-                _exit(CUT_EXPLAINED);
-            }
-            if (!clip_manifest(list, event->camera, segment, offset, event->started, end, why))
-                _exit(CUT_EXPLAINED);
             if (dup2(fileno(list), STDIN_FILENO) < 0 ||
                 (errors >= 0 && dup2(errors, STDERR_FILENO) < 0)) _exit(1);
             (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -602,8 +628,6 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
             tell(why, "cannot move the cut to %s: %s", output, strerror(errno));
         } else if (encoder < 0 || waited < 0) {
             tell(why, "cannot run ffmpeg: %s", strerror(errno));
-        } else if (WIFEXITED(status) && WEXITSTATUS(status) == CUT_EXPLAINED) {
-            /* the encoder said why */
         } else {
             char said[200];
             first_line(errors, said, sizeof(said));

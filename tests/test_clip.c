@@ -673,6 +673,87 @@ static bool test_cut_across_segments_of_one_session(void)
     return true;
 }
 
+/* The clip's anchor tag: the wall-clock second its first packet was shown. */
+static bool anchor_of(const char *path, char *out, size_t size)
+{
+    char command[KNVR_PATH_MAX + 128];
+    FILE *probe;
+    size_t got;
+
+    if (snprintf(command, sizeof(command), "ffprobe -v error -show_entries "
+                 "format_tags=kilix_anchor -of csv=p=0 '%s'", path) <= 0) return false;
+    probe = popen(command, "r");
+    if (probe == NULL) return false;
+    got = fread(out, 1, size - 1u, probe);
+    out[got] = '\0';
+    return pclose(probe) == 0 && got > 0u;
+}
+
+/*
+ * Seen right after a recorder restart: an event opened before the new
+ * session's first segment existed, in the gap a restart leaves, and its
+ * cut failed "footage is missing from 1969-12-31 ... (1796351346.3 s)".
+ * The start was set; nothing before the gap reached the clip, and the
+ * hole was reported from the zero it began counting at.  The footage the
+ * event has is everything from the new session on, so that is the clip.
+ */
+static bool test_cut_after_a_restart(void)
+{
+    const char *session = "20200101T010000Z-00000021";
+    const char *later = "20200101T010130Z-00000024";
+    char segments[KNVR_PATH_MAX], command[4 * KNVR_PATH_MAX + 256], records[256];
+    char path[KNVR_PATH_MAX], anchor[128];
+    const int64_t s0 = SHAPE_BASE * 1000000000LL + 500000000LL;
+    /* The old session's video ends at base+61.83. */
+    const struct {
+        int64_t restart_ms, started, ended;
+        const char *anchor;
+    } cases[] = {
+        /* Down for longer than the pre-roll: nothing of the old session
+         * is within ten seconds of the event. */
+        {90250, SHAPE_BASE + 88, SHAPE_BASE + 100, "1577840490.000000|SHA256:"},
+        /* Back sooner: the old session's tail is in the pre-roll, but the
+         * event itself began in the hole. */
+        {70250, SHAPE_BASE + 66, SHAPE_BASE + 80, "1577840470.000000|SHA256:"},
+    };
+
+    CHECK(setenv("TZ", "UTC0", 1) == 0);
+    tzset();
+    CHECK(knvr_paths_subdir(segments, sizeof(segments), "segments"));
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const int64_t restart = s0 - 500000000LL + cases[i].restart_ms * 1000000LL;
+        int length = snprintf(command, sizeof(command),
+                              "rm -rf '%s/restartcam' && mkdir '%s/restartcam' && "
+                              "cp '%s/shapecam/%s-000000.mkv' '%s/restartcam/' && "
+                              "cp '%s/shapecam/%s-000001.mkv' '%s/restartcam/%s-000000.mkv'",
+                              segments, segments, segments, session, segments, segments,
+                              session, segments, later);
+        CHECK(length > 0 && (size_t)length < sizeof(command) && system(command) == 0);
+        (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n", (long long)s0,
+                       (long long)(s0 + 61335333333LL));
+        CHECK(index_file("restartcam", session, records));
+        (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n", (long long)restart,
+                       (long long)(restart + 58668666667LL));
+        CHECK(index_file("restartcam", later, records));
+        knvr_event event = {.id = 50 + (int64_t)i, .camera = "restartcam",
+                            .started = cases[i].started, .ended = cases[i].ended};
+        if (!cut(&event, path, sizeof(path))) {
+            /* Again, collected, for the reason it gives. */
+            pid_t child = knvr_clip_start(&event, path, sizeof(path));
+            bool ok = false;
+            while (child > 0 && !knvr_clip_finish(NULL, child, event.id, path, &ok))
+                (void)usleep(20000);
+            (void)fprintf(stderr, "restart case %zu: %s\n", i, knvr_clip_error());
+            return false;
+        }
+        /* It begins with the new session, and says so. */
+        CHECK(anchor_of(path, anchor, sizeof(anchor)));
+        CHECK(strncmp(anchor, cases[i].anchor, strlen(cases[i].anchor)) == 0);
+        (void)unlink(path);
+    }
+    return true;
+}
+
 static bool test_rejections(void)
 {
     CHECK(!knvr_clip_prune_segments(NULL, NOW, false, NULL));
@@ -723,6 +804,7 @@ int main(void)
         {"activity and padding", test_activity_retention},
         {"segment candidates", test_segment_names},
         {"cut across segments of one session", test_cut_across_segments_of_one_session},
+        {"cut after a restart", test_cut_after_a_restart},
         {"rejections", test_rejections}
     };
     size_t passed = 0u;

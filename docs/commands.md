@@ -46,8 +46,10 @@ configuration, not an invocation.
 `watch <name>` is what runs one camera in the foreground. A cut that fails,
 here or in the recorder (`clip for event N failed: ...` in its log), says
 why: no retained segment holds the event's start, footage missing between
-two times (a recorder restart), footage ending before the event did, or
-FFmpeg's exit status and first error line.
+two times (a recorder restart during the event), footage ending before the
+event did, or FFmpeg's exit status and first error line. An event that
+began while the recorder was restarting, before its new session's first
+segment, is cut from where that footage begins.
 
 To show all configured cameras together, use `kilix-nvr view --no-detect`.
 Four cameras form a 2×2 grid; they are ordered by their configured names.
