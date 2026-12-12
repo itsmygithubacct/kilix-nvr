@@ -17,7 +17,7 @@ import unittest
 
 BINARY = Path(sys.argv.pop(1)).resolve()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "display"))
-from relay import composite, configuration, mediamtx_version, stop
+from relay import Publisher, composite, configuration, mediamtx_version, stop
 
 
 def port():
@@ -110,6 +110,37 @@ class AacMainOrigin(socketserver.StreamRequestHandler):
             downstream.start()
             forward(self.rfile, origin, self.config, b"12", self.request_seen)
             downstream.join()
+
+
+class PublisherTest(unittest.TestCase):
+    def test_only_new_video_extends_the_deadline(self):
+        from unittest.mock import Mock, patch
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)
+        child = Mock()
+        child.stdout = os.fdopen(read, "rb")
+        self.addCleanup(child.stdout.close)
+        child.poll.return_value = None
+        pub = Publisher("rtsp://example.invalid/test", "local", "timeout")
+        with patch("relay.subprocess.Popen", return_value=child):
+            pub.start()
+        now = pub.last_progress
+        os.write(write, b"frame=1")
+        pub.tend(now + 15)
+        os.write(write, b"2\nprogress=continue\n")
+        pub.tend(now + 20)
+        self.assertEqual(pub.last_frame, 12)
+        pub.tend(now + 40)
+        self.assertTrue(pub.running())
+        os.write(write, b"frame=12\nout_time_us=50000000\n")
+        pub.tend(now + 51)
+        child.terminate.assert_called_once()
+        self.assertTrue(child.stdout.closed)
+        with patch.object(pub, "start") as start:
+            pub.tend(now + 52)
+            start.assert_not_called()
+            pub.tend(now + 56)
+            start.assert_called_once()
 
 
 class BirdseyeTest(unittest.TestCase):

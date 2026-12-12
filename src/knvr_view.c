@@ -682,12 +682,15 @@ static bool retained_clip(const knvr_store *store, int64_t event_id,
     if (event_id <= 0 || !knvr_store_media(store, event_id, media, 8, &count)) {
         return false;
     }
+    const char *partial = NULL;
     for (size_t i = 0; i < count && i < 8; i++) {
+        if (strcmp(media[i].kind, "partial") == 0 && access(media[i].path, R_OK) == 0)
+            partial = media[i].path;
         if (strcmp(media[i].kind, "clip") == 0 && access(media[i].path, R_OK) == 0) {
             return snprintf(path, size, "%s", media[i].path) < (int)size;
         }
     }
-    return false;
+    return partial != NULL && snprintf(path, size, "%s", partial) < (int)size;
 }
 
 /*

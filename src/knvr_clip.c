@@ -371,7 +371,7 @@ static bool session_successor(const krtsp_segment *previous, const krtsp_segment
  * is refused. */
 static bool clip_manifest(FILE *list, const char *camera, const char *first,
                           long offset, int64_t trigger, int64_t end, int why,
-                          char *opening, size_t opening_size, int64_t *opening_start)
+                          char *opening, size_t opening_size, int64_t *opening_start, bool *partial)
 {
     char directory[KNVR_PATH_MAX];
     const char *slash = strrchr(first, '/');
@@ -451,6 +451,13 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
         clock_text(hole_to, to, sizeof(to));
         tell(why, "footage is missing from %s to %s (%.1f s), inside the event", from, to,
              hole_to - hole_from);
+    } else if (covered + JOIN_TOLERANCE_SECONDS < (double)end &&
+               partial != NULL && covered > (double)trigger) {
+        /* A stopped writer can leave minutes of useful event video.
+         * Never salvage pre-roll alone or splice across a missing interval. */
+        *partial = true;
+        if (!ferror(list) && fseek(list, 0, SEEK_SET) == 0) return true;
+        tell(why, "cannot rewind the cut's segment list: %s", strerror(errno));
     } else if (covered + JOIN_TOLERANCE_SECONDS < (double)end) {
         clock_text(covered, from, sizeof(from));
         tell(why, "footage ends at %s, %.1f s before the event does", from,
@@ -528,7 +535,19 @@ static void first_line(int fd, char *out, size_t size)
     memmove(out, line, strlen(line) + 1u);
 }
 
-pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
+enum { CUT_PARTIAL = 2 };
+
+static bool partial_path(const char *path, char *out, size_t size)
+{
+    size_t n = strlen(path);
+    if (n < 4 || strcmp(path + n - 4, ".mkv") != 0 ||
+        n - 4 + sizeof(".partial.mkv") > size) return false;
+    memcpy(out, path, n - 4);
+    memcpy(out + n - 4, ".partial.mkv", sizeof(".partial.mkv"));
+    return true;
+}
+
+static pid_t start_cut(const knvr_event *event, char *out, size_t size, bool salvage)
 {
     char segment[KNVR_PATH_MAX];
     char output[KNVR_PATH_MAX];
@@ -582,8 +601,9 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
             tell(why, "cannot make the cut's segment list: %s", strerror(errno));
             _exit(1);
         }
+        bool partial = false;
         if (!clip_manifest(list, event->camera, segment, offset, event->started, end, why,
-                           opening, sizeof(opening), &opening_start))
+                           opening, sizeof(opening), &opening_start, salvage ? &partial : NULL))
             _exit(1);
         char tag[160] = "kilix_anchor=";
         clip_anchor(opening, opening_start,
@@ -628,7 +648,15 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
             } while (waited < 0 && errno == EINTR);
         }
         if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            if (rename(temporary, output) == 0) _exit(0);
+            char short_path[KNVR_PATH_MAX];
+            if (partial && (!partial_path(output, short_path, sizeof(short_path)) ||
+                            video_seconds(temporary) <= 0)) {
+                unlink(temporary);
+                tell(why, "cannot save a playable partial clip");
+                _exit(1);
+            }
+            if (rename(temporary, partial ? short_path : output) == 0)
+                _exit(partial ? CUT_PARTIAL : 0);
             tell(why, "cannot move the cut to %s: %s", output, strerror(errno));
         } else if (encoder < 0 || waited < 0) {
             tell(why, "cannot run ffmpeg: %s", strerror(errno));
@@ -658,6 +686,16 @@ pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
     return child;
 }
 
+pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size)
+{
+    return start_cut(event, out, size, false);
+}
+
+pid_t knvr_clip_record_start(const knvr_event *event, char *out, size_t size)
+{
+    return start_cut(event, out, size, true);
+}
+
 bool knvr_clip_finish(knvr_store *store, pid_t child, int64_t event_id,
                       const char *path, bool *ok)
 {
@@ -680,8 +718,19 @@ bool knvr_clip_finish(knvr_store *store, pid_t child, int64_t event_id,
         fail("the cut's process was lost: %s", done < 0 ? strerror(errno) : "not ours");
         return true;    /* gone, and not ours to mourn */
     }
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && path != NULL) {
-        bool registered = knvr_store_add_media(store, event_id, "clip", path);
+    bool partial = WIFEXITED(status) && WEXITSTATUS(status) == CUT_PARTIAL;
+    if (WIFEXITED(status) && (WEXITSTATUS(status) == 0 || partial) && path != NULL) {
+        char short_path[KNVR_PATH_MAX];
+        if (partial) {
+            if (!partial_path(path, short_path, sizeof(short_path))) {
+                fail("partial clip path too long");
+                return true;
+            }
+            path = short_path;
+            fprintf(stderr, "kilix-nvr: event %lld: footage ended early, saved partial clip %s\n",
+                    (long long)event_id, path);
+        }
+        bool registered = knvr_store_add_media(store, event_id, partial ? "partial" : "clip", path);
         if (!registered) {
             const char *problem = knvr_store_error(store) ? knvr_store_error(store)
                                                           : "store unavailable";

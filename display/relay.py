@@ -277,6 +277,7 @@ class Publisher:
     the command line; diagnostics, which can echo URLs, are discarded.
     """
     RETRY = 5
+    STALL = 30
 
     def __init__(self, source, target, timeout_option):
         quoted = "'" + source.split("#", 1)[0].replace("'", "'\\''") + "'"
@@ -288,11 +289,16 @@ class Publisher:
 
     def start(self):
         self.child = subprocess.Popen(
-            ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-f", "concat", "-safe", "0",
+            ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-progress", "pipe:1",
+             "-f", "concat", "-safe", "0",
              "-protocol_whitelist", "file,rtsp,tcp,udp,rtp", "-i", "/dev/stdin",
              "-map", "0:v", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", "-threads", "1",
              "-f", "rtsp", "-rtsp_transport", "tcp", self.target],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        os.set_blocking(self.child.stdout.fileno(), False)
+        self.last_frame = 0
+        self.last_progress = time.monotonic()
+        self.pending = b""
         try:
             self.child.stdin.write(self.manifest)
         except BrokenPipeError:
@@ -306,9 +312,21 @@ class Publisher:
     def tend(self, now):
         """Restart after the camera or the relay drops the stream."""
         if self.running():
-            return
+            # An open RTSP connection can carry audio but no new video.
+            # FFmpeg emits cumulative frame counts even in that state.
+            chunk = os.read(self.child.stdout.fileno(), 65536) if select.select(
+                [self.child.stdout], [], [], 0)[0] else b""
+            *lines, self.pending = (self.pending + chunk).split(b"\n")
+            for line in lines:
+                key, _, value = line.partition(b"=")
+                if key == b"frame" and value.strip().isdigit() and int(value) > self.last_frame:
+                    self.last_frame = int(value)
+                    self.last_progress = now
+            if now - self.last_progress < self.STALL:
+                return
+            print("kilix-nvr: relay publisher stalled, restarting", file=sys.stderr)
         if self.child is not None:
-            self.child = None
+            self.close()
             self.due = now + self.RETRY
         if now >= self.due:
             self.start()
@@ -316,6 +334,7 @@ class Publisher:
     def close(self):
         if self.child is not None:
             stop(self.child)
+            self.child.stdout.close()
             self.child = None
 
 

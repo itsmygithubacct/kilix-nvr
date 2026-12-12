@@ -647,6 +647,27 @@ static bool test_cut_across_segments_of_one_session(void)
     while (!knvr_clip_finish(NULL, child, across.id, path, &ok)) (void)usleep(20000);
     CHECK(!ok && strcmp(knvr_clip_error(), "footage ends at 2020-01-01 01:01:01, "
                                            "4.2 s before the event does") == 0);
+    /* Only automatic recording can preserve the usable prefix. */
+    knvr_store *store = NULL;
+    knvr_media media[2];
+    size_t count = 0;
+    CHECK(knvr_store_open(&store, ":memory:"));
+    CHECK(knvr_store_event_open(store, across.camera, KNVR_TRIGGER_SOUND,
+                                across.started, &across.id));
+    CHECK(knvr_store_event_close(store, across.id, across.ended));
+    child = knvr_clip_record_start(&across, path, sizeof(path));
+    CHECK(child > 0);
+    while (!knvr_clip_finish(store, child, across.id, path, &ok)) (void)usleep(20000);
+    CHECK(ok && knvr_store_media(store, across.id, media, 2, &count));
+    CHECK(count == 1 && strcmp(media[0].kind, "partial") == 0);
+    CHECK(strstr(media[0].path, ".partial.mkv") && access(media[0].path, R_OK) == 0);
+    CHECK(unlink(media[0].path) == 0);
+    across.started = SHAPE_BASE + 63;
+    child = knvr_clip_record_start(&across, path, sizeof(path));
+    CHECK(child > 0);
+    while (!knvr_clip_finish(store, child, across.id, path, &ok)) (void)usleep(20000);
+    CHECK(!ok && strstr(knvr_clip_error(), "footage ends at"));
+    knvr_store_close(store);
     /* FFmpeg's own first complaint, with its status. */
     const char *real_path = getenv("PATH");
     char fake_path[KNVR_PATH_MAX + 4096];

@@ -1456,10 +1456,13 @@ static int command_play(int argc, char **argv)
         return 1;
     }
     if (knvr_store_get_event(store, wanted, &event)) {
+        const char *partial = NULL;
         /* A clip belonging to the event wins; otherwise the segment that
          * was recording when it happened. */
         if (knvr_store_media(store, wanted, media, 8u, &media_count)) {
             for (size_t m = 0u; m < media_count && m < 8u; m++) {
+                if (strcmp(media[m].kind, "partial") == 0 && access(media[m].path, R_OK) == 0)
+                    partial = media[m].path;
                 if (strcmp(media[m].kind, "clip") == 0 ||
                     strcmp(media[m].kind, "segment") == 0) {
                     int fd;
@@ -1472,6 +1475,10 @@ static int command_play(int argc, char **argv)
                     expired = expired || status == KNVR_MEDIA_EXPIRED;
                 }
             }
+        }
+        if (target == NULL && partial != NULL) {
+            fprintf(stderr, "kilix-nvr: playing partial clip, footage ended early\n");
+            target = partial;
         }
         if (target == NULL &&
             knvr_clip_segment_covering(event.camera, event.started, segment,

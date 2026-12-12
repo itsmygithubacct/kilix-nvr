@@ -22,6 +22,7 @@ os.environ["KILIX_NVR_HOME"] = ENV["KILIX_NVR_HOME"]
 sys.path.insert(0, str(HERE.parent / "display"))
 sys.path.insert(0, str(HERE))
 
+import event_json  # noqa: E402
 import notify  # noqa: E402
 import notify_mqtt  # noqa: E402
 from fake_mqtt_broker import Broker  # noqa: E402
@@ -64,6 +65,16 @@ class FollowerTests(unittest.TestCase):
 
     def poll(self):
         return self.follower.poll(self.now)
+
+    def test_partial_clip_is_distinct_from_complete_media(self):
+        event = open_event(self.db, "cam1", self.now)
+        write(self.db, "INSERT INTO media(event,kind,path) VALUES(?, 'partial', 'part.mkv')", event)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT * FROM event WHERE id=?", (event,)).fetchone()
+            item = event_json.summarize(db, row)
+            self.assertTrue(item["has_partial_clip"])
+            self.assertFalse(item["has_clip"])
 
     def test_history_is_not_news(self):
         old = open_event(self.db, "cam1", self.now - 30)

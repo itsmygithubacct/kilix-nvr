@@ -474,7 +474,7 @@ static bool answered(knvr_custom *custom, knvr_store *store, size_t want)
 static bool test_provider_recovers(void)
 {
     const char *failures[] = {"build/missing-provider", "/bin/false",
-                              "python3 -c __import__('sys').stdin.buffer.read(4096)"};
+                              "python3 -c \"__import__('sys').stdin.buffer.read(4096)\""};
     const char *names[] = {"cam1"};
     uint8_t frame[32 * 32 * 4] = {0};
     for (size_t i = 0; i < 3; ++i) {

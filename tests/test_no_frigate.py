@@ -75,6 +75,8 @@ class NoFrigate(unittest.TestCase):
         cls.run_command("events")
         rtsp = ROOT / "rtsp/config"
         rtsp.mkdir(parents=True, mode=0o700)
+        rtsp.parent.chmod(0o700)
+        (rtsp / "cameras.conf").touch(mode=0o600)
         (rtsp / "cameras.conf").write_text('[camera "cam1"]\nmain = rtsp://192.0.2.10/stream\n')
         cls.run_command("add", "cam1")
         cls.at = (int(time.time()) - 3600) // 60 * 60

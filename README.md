@@ -14,9 +14,8 @@ which clones the commit Kilix pins into
 `~/.local/gpu_terminal/sources/kilix-apps/kilix-nvr` with its submodules and
 builds it. The Kilix Content catalog lists the same commit as the app **Camera
 Recorder** (`kilix install kilix-nvr`) and has a system app, **Camera Wall**,
-that runs `kilix nvr view`. That pin, `e68b5d14`, is on the
-`work/023-rc1-closure` branch, nine commits ahead of `main`; this README
-describes `main`. No detector model ships with it: `kilix install yolox` and
+that runs `kilix nvr view`. Check `KILIX_NVR_DEFAULT_REF` in the Kilix
+installer for the revision selected by your release. No detector model ships with it: `kilix install yolox` and
 `kilix yamnet install` build the detector runtimes and fetch the YOLOX and
 YAMNet models through Kilix Content on first use. On Plebian-OS 0.2.3 those
 models (`yolox_nano`, `yolox_s`, `yamnet`) are already installed at first boot

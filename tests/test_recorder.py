@@ -1,4 +1,5 @@
 """Exercise the recorder with synthetic frames and private state."""
+from contextlib import closing, contextmanager
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,13 @@ BINARY = Path(sys.argv.pop(1)).resolve()
 TIME_SCALE = float(os.environ.get("KILIX_TEST_TIME_SCALE") or 1)
 
 
+@contextmanager
+def database_connection(path):
+    # sqlite3's context manager ends the transaction but leaves the file open.
+    with closing(sqlite3.connect(path)) as db, db:
+        yield db
+
+
 class RecorderTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -22,7 +30,7 @@ class RecorderTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.nvr = self.root / "nvr"
         config = self.root / "rtsp/config"
-        config.mkdir(parents=True)
+        config.mkdir(parents=True, mode=0o700)
         config.parent.chmod(0o700)
         self.sources = config / "cameras.conf"
         self.sources.write_text('[camera "cam1"]\nmain = rtsp://example.invalid/cam1\n')
@@ -59,7 +67,7 @@ for i in range(200):
 
     def record_until(self, condition):
         self.command("events")  # Create the schema before opening the polling connection.
-        with sqlite3.connect(self.nvr / "state/events.db") as db, subprocess.Popen(
+        with database_connection(self.nvr / "state/events.db") as db, subprocess.Popen(
                 [BINARY, "run", "--no-publish"], env=self.env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as run:
             deadline = time.monotonic() + 20 * TIME_SCALE
@@ -85,7 +93,7 @@ for i in range(200):
     def test_stills_from_motion_without_inference(self):
         self.command("set", "cam1", "record=stills", "detect=off")
         self.command("run", "--no-publish", "--seconds", "2")
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             self.assertGreater(db.execute("SELECT count(*) FROM event").fetchone()[0], 0)
             rows = db.execute("SELECT path FROM media WHERE kind='still'").fetchall()
         self.assertEqual(len(rows), 1)
@@ -107,7 +115,7 @@ for i in range(200):
                 deadline = time.monotonic() + 12 * TIME_SCALE
                 while time.monotonic() < deadline:
                     if db_path.exists():
-                        with sqlite3.connect(db_path) as db:
+                        with database_connection(db_path) as db:
                             if db.execute("SELECT count(*) FROM pulse").fetchone()[0]:
                                 break
                     time.sleep(.1)
@@ -143,7 +151,7 @@ for i in range(200):
                 while not any(second.glob("*.mkv")) and time.monotonic() < deadline:
                     time.sleep(.1)
                 self.assertTrue(any(second.glob("*.mkv")))
-                with sqlite3.connect(self.nvr / "state/events.db") as db:
+                with database_connection(self.nvr / "state/events.db") as db:
                     self.assertGreater(db.execute("SELECT count(*) FROM pulse WHERE camera='cam1'").fetchone()[0], 0)
             finally:
                 run.terminate()
@@ -162,7 +170,7 @@ for i in range(200):
         run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
                               "--no-publish", "--seconds", "67"], env=self.env,
                              text=True, capture_output=True, check=True, timeout=10)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             events = {row[0] for row in db.execute("SELECT id FROM event")}
             clipped = {row[0] for row in db.execute("SELECT event FROM media WHERE kind='clip'")}
         self.assertGreater(len(events), 8)
@@ -178,7 +186,8 @@ for i in range(200):
         script = Path(__file__).with_name("fake_detect.py").read_text()
         script = script.replace("        rows = [", """        import sqlite3, time
         from pathlib import Path
-        with sqlite3.connect(Path(os.environ['KILIX_NVR_HOME']) / 'state/events.db') as db:
+        from contextlib import closing
+        with closing(sqlite3.connect(Path(os.environ['KILIX_NVR_HOME']) / 'state/events.db')) as db:
             while db.execute('SELECT count(*) FROM event').fetchone()[0] < 2:
                 time.sleep(.05)
         rows = [""")
@@ -186,7 +195,7 @@ for i in range(200):
         provider.chmod(0o700)
         self.env["KILIX_OBJECT_DETECTOR"] = str(provider)
         self.record_until("SELECT EXISTS(SELECT 1 FROM detection)")
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             first, second = db.execute("SELECT id FROM event ORDER BY id LIMIT 2").fetchall()
             seen = db.execute("SELECT event FROM detection ORDER BY rowid LIMIT 1").fetchone()
             self.assertEqual(seen, first)
@@ -196,7 +205,7 @@ for i in range(200):
         import fcntl
         self.command("events")
         lock = self.nvr / "state/cam1.lock"
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             db.execute("INSERT INTO event(camera,started) VALUES('cam1',1)")
             db.commit()
             with lock.open("w") as owner:
@@ -241,7 +250,7 @@ for i in range(200):
         model.chmod(0o700)
         self.env["KILIX_OBJECT_DETECTOR"] = str(model)
         self.command("run", "--no-publish", "--seconds", "8")
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             samples = db.execute("SELECT at FROM pulse WHERE camera='cam2' ORDER BY at").fetchall()
             self.assertGreaterEqual(len(samples), 3)
             self.assertEqual(samples[-1][0] - samples[0][0], len(samples) - 1)
@@ -249,7 +258,7 @@ for i in range(200):
     def test_event_write_failure_is_visible_and_recovers(self):
         self.command("events")
         self.command("set", "cam1", "record=off")
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             db.execute("CREATE TRIGGER unavailable BEFORE INSERT ON event "
                        "BEGIN SELECT raise(ABORT,'fixture write failure'); END")
             with subprocess.Popen([BINARY, "run", "--no-publish", "--seconds", "4"],
@@ -264,7 +273,7 @@ for i in range(200):
 
     def test_policy_edits_and_camera_removal_are_transactional(self):
         policy = self.nvr / "state/cameras.db"
-        with sqlite3.connect(policy) as db:
+        with database_connection(policy) as db:
             db.execute("BEGIN IMMEDIATE")
             writers = [subprocess.Popen([BINARY, "set", "cam1", setting], env=self.env,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -312,7 +321,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.assertIn("14400", self.command("zones", "cam1").stdout)
 
     def test_named_camera_past_policy_page_can_record(self):
-        with sqlite3.connect(self.nvr / "state/cameras.db") as db:
+        with database_connection(self.nvr / "state/cameras.db") as db:
             db.executemany("INSERT INTO camera(name) VALUES(?)",
                            [(f"a{i:03d}",) for i in range(65)])
         self.command("set", "cam1", "record=off")
@@ -326,7 +335,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.command("set", "cam1", "detect=always", "record=off")
         self.env["KILIX_OBJECT_DETECTOR"] = str(Path(__file__).with_name("fake_detect.py").resolve())
         self.command("run", "--no-publish", "--seconds", "4")
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             rows = db.execute("SELECT event,track,zone FROM detection WHERE label='loiter'").fetchall()
             self.assertTrue(rows)
             self.assertEqual(len(rows), len(set(rows)))
@@ -348,7 +357,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                             str(path)], check=True)
             os.utime(path, (base + 60 * (i + 1),) * 2)
             paths.append(path)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             db.executemany("INSERT INTO event(camera,started) VALUES('cam1', ?)",
                            [(base + 45,), (base + 60,), (base + 180,)])
         self.assertEqual(self.command("play", "1").stdout.strip(), str(paths[0]))
@@ -361,7 +370,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         clip = self.nvr / "clips/cam1/fixture.mkv"
         clip.parent.mkdir(parents=True)
         clip.touch()
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             db.executemany("INSERT INTO event(camera,started) VALUES('cam1',?)",
                            [(i,) for i in range(1, 71)])
             db.execute("INSERT INTO media(event,kind,path) VALUES(1,'clip',?)", (str(clip),))
@@ -394,7 +403,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
                               "--no-publish", "--seconds", "19"], env=self.env,
                              text=True, capture_output=True, check=True, timeout=10)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             self.assertEqual(db.execute("SELECT at FROM pulse WHERE audio > 0.8").fetchall(),
                              [(1700000001,)])
         self.assertEqual(run.stderr.count("synthetic audio outage"), 2)
@@ -431,7 +440,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertIn("continuous", text.lower())
             self.assertIn("motion", text.lower())
             self.assertIn("14 days", text.lower())
-        with sqlite3.connect(self.nvr / "state/cameras.db") as db:
+        with database_connection(self.nvr / "state/cameras.db") as db:
             rows = db.execute("SELECT record,motion,retain_days FROM camera "
                               "WHERE name IN ('cam2','cam3')").fetchall()
             self.assertEqual(rows, [(3, 1, 14)] * 2)
@@ -461,7 +470,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             import fcntl
             with (self.nvr / "state/cam1.lock").open() as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with sqlite3.connect(self.nvr / "state/events.db") as db:
+            with database_connection(self.nvr / "state/events.db") as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM event WHERE ended=0").fetchone()[0], 0)
 
     def test_pending_clip_scans_are_independent_of_frame_rate(self):
@@ -486,7 +495,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
                         "--seconds", "12"], env={**self.env, "FIXTURE_STALLED_VIDEO": "1"},
                        capture_output=True, check=True, timeout=10)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             self.assertEqual(db.execute("SELECT started, ended FROM event").fetchall(),
                              [(1700000001, 1700000006)])
             self.assertEqual(db.execute("SELECT count(*) FROM detection").fetchone()[0], 1)
@@ -500,7 +509,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.assertIn("threshold dog 0.65", run.stderr)
         self.assertIn("threshold glass 0.20", run.stderr)
         self.assertIn("threshold speech 0.50", run.stderr)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             self.assertEqual(db.execute("SELECT label FROM detection").fetchall(), [("dog",)])
         # Unrestricted, both are heard and the defaults are left alone.
         self.command("set", "cam1", "sound_labels=", "sound_thresholds=")
@@ -509,7 +518,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                               "--seconds", "8"], env={**self.env, "FIXTURE_SOUNDS": "1"},
                              text=True, capture_output=True, check=True, timeout=10)
         self.assertNotIn("threshold", run.stderr)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             self.assertEqual(sorted(db.execute("SELECT label FROM detection").fetchall()),
                              [("dog",), ("speech",)])
 
@@ -521,7 +530,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             database = self.nvr / "state/events.db"
             database.unlink(missing_ok=True)
             result = self.command("run", "--no-publish", "--seconds", "3")
-            with sqlite3.connect(database) as db:
+            with database_connection(database) as db:
                 labels = [r[0] for r in db.execute("SELECT label FROM detection")]
                 events = db.execute("SELECT count(*) FROM event").fetchone()[0]
             return result.stdout, labels, events
@@ -584,7 +593,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         labels = self.nvr / "labels"
         for data, frame in ((image[:8], "32x32"), (image[:-12], "32x32"), (image, "64x64")):
             self.assertNotEqual(label(data, frame).returncode, 0)
-        with sqlite3.connect(self.nvr / "state/events.db") as db:
+        with database_connection(self.nvr / "state/events.db") as db:
             for table in ("finding", "verdict"):
                 db.execute(f"CREATE TRIGGER refuse BEFORE INSERT ON {table} "
                            "BEGIN SELECT raise(ABORT,'index unavailable'); END")

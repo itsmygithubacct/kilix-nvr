@@ -49,8 +49,8 @@ The example requires an existing relay at that address. Keep the file mode
 `0600` and its component directories `0700`; then run `kilix-nvr add doorway`,
 `kilix-nvr check doorway`, and `kilix-nvr view doorway`. Adding policy starts
 continuous recording kept for 14 days (`retain_days`) with motion detection
-on; object detection and audio stay off until configured. `set <name> record=clips` or `record=off`
-changes that.
+and audio recording enabled. Object and sound detection start disabled.
+Use `set <name> record=clips` for event clips or `record=off` to disable recording.
 
 **Camera configuration is a secret file.** RTSP URLs embed credentials as
 `rtsp://user:password@host/path`, so it lives outside the work tree, is refused
@@ -206,6 +206,10 @@ once, so other cameras reconnect once, one session at a time. The
 converter's local publish login appears in its command line. It is
 generated for each run, allows publishing only to that camera's path and
 only from this host, and grants no read access.
+
+The relay monitors video frame counts for each audio conversion publisher.
+After 30 seconds without a new frame it stops that publisher and retries
+five seconds later. Other publishers continue running.
 
 Run `make test-relay` with those dependencies installed to exercise the
 relay using local synthetic camera feeds.

@@ -52,6 +52,14 @@ first error line. An event that
 began while the recorder was restarting, before its new session's first
 segment, is cut from where that footage begins.
 
+When video ends early, automatic recording keeps the available portion
+if it includes video from the event itself. The recorder logs the short
+cut and indexes it as `partial` in a separate `.partial.mkv` file.
+`play <event>` prefers a complete clip and warns before playing a partial
+one. The JSON event fields `has_partial_clip` and `has_clip` distinguish
+these recordings. A manual cut still requires the end of the event.
+Neither mode joins footage across a gap inside an event.
+
 To show all configured cameras together, use `kilix-nvr view --no-detect`.
 Four cameras form a 2×2 grid; they are ordered by their configured names.
 The grid displays up to nine available feeds from at most 64 configured

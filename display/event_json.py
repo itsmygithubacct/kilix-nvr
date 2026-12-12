@@ -37,7 +37,7 @@ def describe_event(db, row, objects, sounds, snapshot):
         label, kind = (found[0] if found else "custom"), "custom"
     else:
         label, kind = "motion", "motion"
-    clip = db.execute("SELECT 1 FROM media WHERE event=? AND kind='clip'", (row["id"],)).fetchone()
+    media = {kind for kind, in db.execute("SELECT kind FROM media WHERE event=?", (row["id"],))}
     score = max([*objects.values(), *sounds.values(), 0.0])
     return dict(id=str(row["id"]), camera=row["camera"], label=label, sub_label=None,
                 kind=kind, score=score, top_score=score,
@@ -45,7 +45,8 @@ def describe_event(db, row, objects, sounds, snapshot):
                 labels=sorted(objects), sounds=sorted(sounds),
                 zones=zones, entered_zones=zones, current_zones=[],
                 severity=row["severity"] if "severity" in keys else None,
-                has_snapshot=bool(snapshot), has_clip=bool(clip), false_positive=False)
+                has_snapshot=bool(snapshot), has_clip="clip" in media,
+                has_partial_clip="partial" in media, false_positive=False)
 
 
 def describe_finding(row):
