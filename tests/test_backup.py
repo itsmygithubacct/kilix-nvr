@@ -76,6 +76,25 @@ class Backup(unittest.TestCase):
         played = self.cli("play", self.event).stdout.strip()
         self.assertEqual(played, str(self.clip))
 
+    def test_linked_store_is_a_standalone_backup(self):
+        self.live.close()
+        link = self.home / "state/events.db"
+        db = link.rename(self.scratch / "ssd.db")
+        link.symlink_to(db)
+        with sqlite3.connect(db) as live:
+            live.execute("UPDATE event SET motion_frames=42")
+            live.commit()
+            target = self.scratch / "backup"
+            self.cli("backup", target)
+            copy = target / "home/state/events.db"
+            self.assertFalse(copy.is_symlink())
+            with sqlite3.connect(copy) as saved:
+                self.assertEqual(saved.execute("SELECT motion_frames FROM event").fetchone(), (42,))
+            saved.close()
+        live.close()
+        db.unlink()
+        self.cli("restore", "--check", target)
+
     def test_refuses_to_overwrite_or_relocate(self):
         backup = self.scratch / "backup"
         self.cli("backup", backup)

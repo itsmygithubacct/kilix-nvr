@@ -749,6 +749,25 @@ static int trace_prune(sqlite3 *db, char **message, const sqlite3_api_routines *
     return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, start_overlapping_prune, NULL);
 }
 
+static bool test_pulse_expiry(void)
+{
+    knvr_store *store = NULL;
+    knvr_pulse pulse[2];
+    CHECK(knvr_store_open(&store, ":memory:"));
+    for (int i = 0; i <= 1100; i++)
+        CHECK(knvr_store_pulse(store, "cam1", i, 1, 0));
+    CHECK(knvr_store_pulse(store, "cam2", 1, 1, 0));
+    CHECK(knvr_store_prune_pulse(store, "cam1", 1100));
+    CHECK(knvr_store_pulse_series(store, "cam1", 0, 1100, pulse, 1));
+    CHECK(pulse[0].motion == 0);
+    CHECK(knvr_store_pulse_series(store, "cam1", 1100, 1101, pulse, 1));
+    CHECK(pulse[0].motion == 1);
+    CHECK(knvr_store_pulse_series(store, "cam2", 0, 1100, pulse, 1));
+    CHECK(pulse[0].motion == 1);
+    knvr_store_close(store);
+    return true;
+}
+
 static bool test_concurrent_cap(void)
 {
     knvr_store *first = NULL;
@@ -902,6 +921,7 @@ int
 main(void)
 {
     static const test_case tests[] = {
+        {"pulse expiry across batches", test_pulse_expiry},
         {"test_concurrent_cap", test_concurrent_cap},
         {"test_retained_identity", test_retained_identity},
         {"test_read_status", test_read_status},

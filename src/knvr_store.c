@@ -1437,6 +1437,9 @@ bool knvr_store_prune_age(
         if (sqlite3_finalize(statement) != SQLITE_OK)
             return fail_sqlite(store, "cannot read expired events");
         for (size_t i = 0; i < count; i++) {
+            /* A busy recorder can sleep through every brief unlock
+             * between consecutive commits on a slow disk. */
+            if (!dry_run && i && i % 32 == 0) sqlite3_sleep(10);
             cursor = doomed[i];
             if (!remove_event(store, cursor, dry_run, result) ||
                 (store->preview && !exclude_event(store, cursor))) return false;
@@ -2073,11 +2076,19 @@ bool knvr_store_prune_pulse(knvr_store *store, const char *camera, int64_t befor
 {
     sqlite3_stmt *st = NULL;
     if (!store || !camera || sqlite3_prepare_v2(store->db,
-            "DELETE FROM pulse WHERE camera=?1 AND at<?2", -1, &st, NULL) != SQLITE_OK)
+            "DELETE FROM pulse WHERE camera=?1 AND at IN "
+            "(SELECT at FROM pulse WHERE camera=?1 AND at<?2 ORDER BY at LIMIT 512)", -1, &st, NULL) != SQLITE_OK)
         return false;
     sqlite3_bind_text(st, 1, camera, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st, 2, before);
-    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    /* Release the writer between chunks even after a long outage. */
+    bool ok;
+    for (;;) {
+        ok = sqlite3_step(st) == SQLITE_DONE;
+        if (!ok || sqlite3_changes(store->db) < 512) break;
+        sqlite3_reset(st);
+        sqlite3_sleep(10);
+    }
     sqlite3_finalize(st);
     return ok || fail_sqlite(store, "cannot prune pulse history");
 }

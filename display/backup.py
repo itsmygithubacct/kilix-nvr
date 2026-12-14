@@ -167,6 +167,13 @@ def backup(destination, out=sys.stdout):
             target = data / relative / name
             try:
                 info = os.lstat(path)
+                if stat.S_ISLNK(info.st_mode) and relative / name == Path("state/events.db"):
+                    # An SSD-backed event store must restore independently
+                    # of the live path, including its uncheckpointed WAL.
+                    path = path.resolve()
+                    if not path.is_file() or not is_database(path):
+                        raise Problem("linked event store is missing or invalid")
+                    info = path.stat()
                 if stat.S_ISLNK(info.st_mode):
                     link = os.readlink(path)
                     os.symlink(link, target)
