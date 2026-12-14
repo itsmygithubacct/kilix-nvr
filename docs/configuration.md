@@ -84,7 +84,7 @@ main = rtsps://USER:PASSWORD@cam1.example.invalid/stream1
 tls = verify
 tls_ca = /etc/kilix/camera-ca.pem
 
-[camera "garage"]
+[camera "cam2"]
 main = rtsps://USER:PASSWORD@cam2.example.invalid/stream1
 # The camera's own self-signed certificate, accepted by its SHA-256
 # fingerprint (implies tls = pin).
@@ -109,6 +109,14 @@ The camera sees requests addressed to the relay (`rtsp://127.0.0.1:PORT/...`)
 rather than to its own name. Digest authentication still works, because it is
 computed over that address. A camera that insists on its own host name in the
 request needs `tls = insecure`.
+
+## Motion masks
+
+Use **Paint motion mask** to exclude areas such as a changing clock or a
+flashing light. The recorder and standalone viewer exclude painted pixels
+before shrinking the frame for motion detection. Movement just outside the
+painted edge can still trigger an event. The original picture remains
+visible in recordings and on the wall.
 
 ## Camera rotation on the wall
 
@@ -276,6 +284,9 @@ the event history in `state/events.db`, camera policy, browser logins,
 training projects — goes through SQLite's online backup API, so rows the
 running recorder has committed but not yet checkpointed out of its
 write-ahead log are kept; a plain copy of an open database can lose them.
+If `state/events.db` links to a database on another disk, the backup
+includes a standalone database. Restore puts that database inside the
+restored recorder root.
 Media, segments, stills, masks and zones are copied as they are, with their
 private permissions. A `manifest.json` with each file's size and SHA-256 is
 written last, so a backup without one was cut short. The recorder may keep
