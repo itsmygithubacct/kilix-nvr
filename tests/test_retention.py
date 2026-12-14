@@ -49,6 +49,18 @@ class Retention(unittest.TestCase):
                             (event, "clip", str(path), size))
         return path
 
+    def test_training_labels_survive_age_prune(self):
+        old = self.now - 20 * DAY
+        with self.db:
+            self.db.executemany("""INSERT INTO finding(id,camera,at,label,detector,mode)
+                VALUES(?, 'cam1', ?, 'item', 'sample', ?)""",
+                [(1,old,'manual'), (2,old,'live'), (3,old,'motion'), (4,old,'live')])
+            self.db.execute("INSERT INTO verdict VALUES(2,'agree','',?)", (old,))
+            self.db.execute("INSERT INTO verdict VALUES(3,'disagree','',?)", (old,))
+        self.run_cli("prune")
+        self.assertEqual(list(self.db.execute("SELECT id FROM finding ORDER BY id")), [(1,), (2,), (3,)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM verdict").fetchone()[0], 2)
+
     def test_event_end(self):
         old = self.now - 20 * DAY
         expired = self.media(self.event(old, old + 5), 10)
@@ -330,6 +342,23 @@ class Retention(unittest.TestCase):
         self.assertIn(expected, self.run_cli("prune", "--cap-mb", 4).stdout)
         self.assertEqual(self.db.execute("SELECT id FROM event").fetchall(), [(recent[-1],)])
 
+
+    def test_age_prune_with_concurrent_recorder(self):
+        old = self.now - 30 * DAY
+        with self.db:
+            self.db.executemany("INSERT INTO event(camera,started,ended) VALUES('cam1',?,?)",
+                                [(old+i, old+i+1) for i in range(1500)])
+            self.db.execute("CREATE TABLE heartbeat(n INTEGER)")
+            self.db.execute("INSERT INTO heartbeat VALUES(0)")
+        with subprocess.Popen([COMMAND, "prune"], env=self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as prune:
+            while prune.poll() is None:
+                with self.db:
+                    self.db.execute("UPDATE heartbeat SET n=n+1")
+                time.sleep(.001)
+            _, error = prune.communicate()
+            self.assertEqual(prune.returncode, 0, error)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM event").fetchone()[0], 0)
 
     def test_reader(self):
         old = self.now - 30 * DAY

@@ -856,6 +856,44 @@ def snapshot(url, tls):
             relay.close()
 
 
+def read_findings(con, camera="", detector=""):
+    """Training requests a detector's history. The wall polls all groups."""
+    columns = {row[1] for row in con.execute("PRAGMA table_info(finding)")}
+    if not columns:
+        return []
+    # Old archives can lack verdicts or frame dimensions. Keep the same
+    # column positions so the wall can distinguish same-second sightings.
+    verdicts = "id" in columns and con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='verdict'").fetchone()
+    fields = "f.camera, f.at, f.label, f.detector, " + ("f.id" if "id" in columns else "0")
+    fields += ", COALESCE(v.verdict,''), COALESCE(v.label,'')" if verdicts else ", '', ''"
+    if {"x", "y", "w", "h"} <= columns:
+        for key, dimension, default in (("x", "frame_w", 640), ("y", "frame_h", 360),
+                                        ("w", "frame_w", 640), ("h", "frame_h", 360)):
+            divisor = f"COALESCE(NULLIF(f.{dimension},0),{default})" if dimension in columns else default
+            fields += f", f.{key} * 1.0 / {divisor}"
+    join = " LEFT JOIN verdict v ON v.finding=f.id" if verdicts else ""
+    if detector:
+        sql = f"""SELECT {fields} FROM finding f{join}
+                  WHERE f.detector=? AND (?='' OR f.camera=?)
+                  ORDER BY f.at DESC, f.rowid DESC"""
+        return [list(row) for row in con.execute(sql, (detector, camera, camera))]
+    # Bound automatic history per camera and detector, never across them.
+    # Keep manual labels and explicit decisions even outside that window.
+    keep = "f.recency <= 2000"
+    if "mode" in columns:
+        keep += " OR f.mode='manual'"
+    if verdicts:
+        keep += " OR v.finding IS NOT NULL"
+    sql = f"""WITH ranked AS (
+                 SELECT *, rowid AS sequence, ROW_NUMBER() OVER (
+                    PARTITION BY camera, detector ORDER BY at DESC, rowid DESC) AS recency
+                 FROM finding WHERE ?='' OR camera=?)
+              SELECT {fields} FROM ranked f{join} WHERE {keep}
+              ORDER BY f.at DESC, f.sequence DESC"""
+    return [list(row) for row in con.execute(sql, (camera, camera))]
+
+
 def read_archive(action, camera="", stamp=""):
     if action == "cameras":
         return list(cameras())
@@ -953,30 +991,7 @@ def read_archive(action, camera="", stamp=""):
                 )
                 return
             if action == "findings":
-                # Custom detectors (docs/custom-detectors.md).  A store from
-                # before them has no table, which means no findings.
-                # camera, at, label, detector, id, verdict, verdict label;
-                # the last three are empty in a store from before verdicts.
-                try:
-                    # ...then the box, as 0..1 of the frame (a finding
-                    # from before frame sizes is in the 640x360 decode).
-                    return [list(row) for row in con.execute(
-                        """SELECT f.camera, f.at, f.label, f.detector, f.id,
-                        COALESCE(v.verdict, ''), COALESCE(v.label, ''),
-                        f.x * 1.0 / COALESCE(NULLIF(f.frame_w, 0), 640),
-                        f.y * 1.0 / COALESCE(NULLIF(f.frame_h, 0), 360),
-                        f.w * 1.0 / COALESCE(NULLIF(f.frame_w, 0), 640),
-                        f.h * 1.0 / COALESCE(NULLIF(f.frame_h, 0), 360)
-                        FROM finding f LEFT JOIN verdict v ON v.finding = f.id
-                        ORDER BY f.at DESC LIMIT 2000""")]
-                except sqlite3.OperationalError:
-                    pass
-                try:
-                    return [list(row) + [0, "", ""] for row in con.execute(
-                        """SELECT camera,at,label,detector FROM finding
-                        ORDER BY at DESC LIMIT 2000""")]
-                except sqlite3.OperationalError:
-                    return []
+                return read_findings(con, camera, stamp)
             if action == "verdicts":
                 return verdicts(con, camera)
             if action == "unjudged":

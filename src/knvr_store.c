@@ -1306,7 +1306,13 @@ static bool retire_files(knvr_store *store, const char *stage, const char *drop,
 {
     sqlite3 *db = store->db;
     sqlite3_stmt *files = NULL;
-    if (sqlite3_exec(db, "SAVEPOINT retire", NULL, NULL, NULL) != SQLITE_OK)
+    /* A deferred SAVEPOINT can read an old WAL snapshot while the
+     * recorder commits. SQLite cannot upgrade it to a writer, even with
+     * a busy timeout. Reserve the writer before staging any paths. Size
+     * pruning already owns its transaction, and previews stay read-only. */
+    bool own_write = !dry_run && sqlite3_get_autocommit(db);
+    const char *begin = own_write ? "BEGIN IMMEDIATE" : "SAVEPOINT retire";
+    if (sqlite3_exec(db, begin, NULL, NULL, NULL) != SQLITE_OK)
         return fail_sqlite(store, "cannot reserve retention batch");
     bool ok = sqlite3_exec(db,
         "CREATE TEMP TABLE IF NOT EXISTS retire_file(path TEXT, bytes INTEGER);"
@@ -1336,8 +1342,13 @@ static bool retire_files(knvr_store *store, const char *stage, const char *drop,
     }
     sqlite3_finalize(files);
     if (rc != SQLITE_DONE && rc != SQLITE_ROW) ok = fail_sqlite(store, "cannot read retention batch");
-    if (ok && sqlite3_exec(db, "RELEASE retire", NULL, NULL, NULL) == SQLITE_OK) return true;
-    (void)sqlite3_exec(db, "ROLLBACK TO retire; RELEASE retire", NULL, NULL, NULL);
+    if (ok) {
+        if (sqlite3_exec(db, own_write ? "COMMIT" : "RELEASE retire",
+                         NULL, NULL, NULL) == SQLITE_OK) return true;
+        fail_sqlite(store, "cannot commit retention batch");
+    }
+    (void)sqlite3_exec(db, own_write ? "ROLLBACK" : "ROLLBACK TO retire; RELEASE retire",
+                       NULL, NULL, NULL);
     return false;
 }
 
@@ -2038,7 +2049,9 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
         return true;
     }
     if (sqlite3_prepare_v2(store->db,
-                           "DELETE FROM finding WHERE camera = ?1 AND at < ?2;",
+                           "DELETE FROM finding WHERE camera = ?1 AND at < ?2 "
+                           "AND mode <> 'manual' AND NOT EXISTS "
+                           "(SELECT 1 FROM verdict v WHERE v.finding=finding.id);",
                            -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot prune findings");
     }
@@ -2052,11 +2065,7 @@ bool knvr_store_prune_findings(knvr_store *store, const char *camera,
     if (removed != NULL) {
         *removed = (size_t)sqlite3_changes(store->db);
     }
-    /* Verdicts go with their findings. */
-    (void)sqlite3_exec(store->db,
-                       "DELETE FROM verdict WHERE finding NOT IN "
-                       "(SELECT id FROM finding);",
-                       NULL, NULL, NULL);
+    /* Reviewed findings stay addressable by their original IDs. */
     return true;
 }
 

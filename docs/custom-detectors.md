@@ -83,7 +83,16 @@ Findings are not events. An event is "something happened here"; a finding is
 "this detector saw this label at this moment", and a sweep produces them
 hours after the fact for footage no event covers. They go in a `finding`
 table in `events.db` (camera, detector, time, label, score, box, mode) and
-expire with the camera's `retain_days`. A detector reporting the same label
+expire with the camera's `retain_days` unless manually labeled or given a
+verdict. Clearing a verdict makes an automatic finding eligible for expiry
+again. Event media still follows its own retention policy.
+
+Sightings reads the selected detector's retained history, optionally filtered
+by camera. The camera wall loads the latest 2,000 findings per camera and
+detector plus older manual labels and verdicts. Rejected findings stay
+available to training and remain hidden on the wall.
+
+A detector reporting the same label
 on the same camera is recorded at most once per `repeat` seconds, so a live
 detector watching a parked car does not write 1800 rows an hour.
 

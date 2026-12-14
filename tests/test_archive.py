@@ -28,3 +28,31 @@ for source in ("rtsp://example.invalid/stream?token=fixture", "rtsp://example.in
     assert "file '" + source + "'" in manifest.read()
     manifest.close()
 print("ok archive keeps configured stream URLs off argv")
+
+# A busy camera cannot evict other detectors, other cameras, or reviewed work.
+import sqlite3
+from contextlib import closing
+
+with closing(sqlite3.connect(":memory:")) as db:
+    assert not archive.read_findings(db)
+    db.execute("CREATE TABLE finding(camera,at,label,detector)")
+    db.execute("INSERT INTO finding VALUES('a', 1, 'animal', 'rare')")
+    db.executemany("INSERT INTO finding VALUES('a', ?, 'other', 'busy')",
+                   [(i,) for i in range(2, 2005)])
+    assert len(archive.read_findings(db)) == 2001
+    assert archive.read_findings(db, "", "rare") == [["a", 1, "animal", "rare", 0, "", ""]]
+    assert not archive.read_findings(db, "b", "rare")
+    db.execute("DROP TABLE finding")
+    db.execute("CREATE TABLE finding(id INTEGER PRIMARY KEY,camera,at,label,detector,mode,x,y,w,h)")
+    db.execute("CREATE TABLE verdict(finding INTEGER PRIMARY KEY,verdict,label)")
+    db.executemany("INSERT INTO finding VALUES(NULL,?,1,'item','busy',?,64,36,64,36)",
+                   [('a','manual'), ('a','live'), ('b','live'), ('a','live')])
+    db.execute("INSERT INTO verdict VALUES(2,'agree','')")
+    db.executemany("INSERT INTO finding VALUES(NULL,'a',?,'other','busy','live',0,0,1,1)",
+                   [(i,) for i in range(2, 2005)])
+    rows = archive.read_findings(db)
+    assert len(rows) == 2003 and [r[4] for r in rows[-3:]] == [3, 2, 1]
+    assert rows[-2][5:] == ['agree', '', .1, .1, .1, .1]
+    assert len(archive.read_findings(db, 'a', 'busy')) == 2006
+    assert len(archive.read_findings(db, 'b', 'busy')) == 1
+print("ok archive isolates camera and detector history")

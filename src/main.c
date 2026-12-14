@@ -1301,7 +1301,7 @@ static int command_prune(knvr_config *config, int argc, char **argv)
         events_removed += result.events_removed;
         bytes_freed += result.bytes_freed;
     }
-    /* Custom-detector findings keep the camera's days, like its events. */
+    /* Unjudged automatic findings follow the camera retention policy. */
     if (!dry_run) {
         for (size_t i = 0u; i < count; i++) {
             const knvr_camera *c = &cameras[i];

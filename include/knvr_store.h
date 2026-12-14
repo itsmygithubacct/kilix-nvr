@@ -481,7 +481,7 @@ bool knvr_store_findings(const knvr_store *store, const char *camera,
                          const char *detector, knvr_finding *out,
                          size_t capacity, size_t *count);
 
-/* Delete one camera's findings older than `days`; 0 keeps them. */
+/* Expire automatic findings without verdicts after `days`; 0 keeps all. */
 bool knvr_store_prune_findings(knvr_store *store, const char *camera,
                                int days, int64_t now, size_t *removed);
 

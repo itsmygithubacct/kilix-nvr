@@ -1173,7 +1173,7 @@ class Recorder:
         self.script = (HERE / "archive.py").read_bytes()
 
     def archive(self, action, camera="", stamp=""):
-        args = [action] + ([camera] if camera else []) + ([str(stamp)] if stamp else [])
+        args = [action] + ([camera] if camera or stamp else []) + ([str(stamp)] if stamp else [])
         cmd = self.ssh + [shlex.join(["python3", "-I", "-", *args])] if self.host else \
             [sys.executable, "-I", "-", *args]
         done = subprocess.run(cmd, input=self.script, capture_output=True, timeout=60)

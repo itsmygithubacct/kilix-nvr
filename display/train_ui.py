@@ -975,13 +975,14 @@ class App:
         project = self.need_project()
         detector = self.detector_var.get().strip() or project.name
 
+        camera = self.sight_var.get().strip()
+
         def fn(progress, cancel):
-            return self.recorder.archive("findings")
+            return self.recorder.archive("findings", camera, detector)
 
         def done(rows):
             tree = self.sight_tree
             tree.delete(*tree.get_children())
-            camera = self.sight_var.get().strip()
             for i, row in enumerate(r for r in rows or [] if len(r) >= 4):
                 cam, at, label, name = row[:4]
                 verdict = row[5] if len(row) > 5 else ""

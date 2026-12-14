@@ -315,10 +315,15 @@ static bool test_findings_store(void)
     CHECK(count == 1u);
     CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
     CHECK(count == 2u);
-    /* Expiry by the camera's days. */
+    /* The agreed finding outlives unjudged automatic detections. */
     CHECK(knvr_store_prune_findings(store, "porch", 1, now + 86400 + 5,
                                     &count));
-    CHECK(count == 2u);
+    CHECK(count == 1u);
+    CHECK(knvr_store_findings(store, "porch", "", rows, 8u, &count));
+    CHECK(count == 1u);
+    CHECK(knvr_store_set_verdict(store, rows[0].id, "clear", "", now));
+    CHECK(knvr_store_prune_findings(store, "porch", 1, now + 86400 + 5, &count));
+    CHECK(count == 1u);
 
     CHECK(knvr_store_swept(store, "porch", "plates", "a.mkv", &done));
     CHECK(!done);

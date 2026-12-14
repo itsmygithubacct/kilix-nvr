@@ -47,6 +47,18 @@ class Regression(unittest.TestCase):
         self.addCleanup(p.close)
         return p
 
+    def test_sightings_filter_before_limiting(self):
+        subprocess.run([COMMAND, "events"], check=True, capture_output=True)
+        db = sqlite3.connect(self.base / "nvr/state/events.db")
+        self.addCleanup(db.close)
+        with db:
+            db.executemany("INSERT INTO finding(camera,at,detector,label) VALUES(?,?,?,?)",
+                           [("a", 1, "rare", "item"), ("b", 1, "rare", "item")] +
+                           [("b", t, "busy", "item") for t in range(2, 2004)])
+        recorder = training.Recorder()
+        self.assertEqual(len(recorder.archive("findings", "", "rare")), 2)
+        self.assertEqual([r[0] for r in recorder.archive("findings", "a", "rare")], ["a"])
+
     def test_switch_and_filter(self):
         p = self.project("second")
         app = train_ui.App.__new__(train_ui.App)
