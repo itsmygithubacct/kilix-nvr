@@ -71,6 +71,14 @@ int main(void)
     memset(&at, 0, sizeof(at));
     strcpy(at.name, "synthetic-view");
     at.frame = replay_pixels;
+    /* Exercise the motion-enabled fallback. Without a detector the viewer
+     * intentionally skips the motion step, including the replay hook. */
+    kmd_config motion;
+    kmd_config_init(&motion);
+    motion.width = DECODE_W;
+    motion.height = DECODE_H;
+    motion.pixfmt = KMD_PIXFMT_BGRA;
+    CHECK(kmd_detector_create(&at.motion, &motion));
     CHECK(knvr_store_open(&store, ":memory:"));
     ksd_options_init(&sound); sound.argv = sound_args; sound.timeout_seconds = 1;
     sound.log_path = "build/view-audio.log";
@@ -85,6 +93,7 @@ int main(void)
     CHECK(at.sound_failed && at.detector_failed);
     CHECK(at.sound == NULL && at.detector == NULL && at.box_count == 0);
     for (size_t i = 0; i < KSD_CLASS_COUNT; ++i) CHECK(at.scores[i] == 0.0f);
+    kmd_detector_free(at.motion);
     CHECK(check_probe_holds_idle_ring(store) == 0);
     knvr_store_close(store);
     puts("ok view retains explicit outages for both providers");

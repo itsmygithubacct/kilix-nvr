@@ -15,6 +15,7 @@
  */
 
 #include "knvr_view.h"
+#include "knvr_motion_input.h"
 
 #include "knvr_run.h"
 #include "knvr_clip.h"
@@ -81,6 +82,8 @@ typedef struct feed {
     krtsp_frame *candidate;
     krtsp_source *source;
     kmd_detector *motion;
+    uint8_t *visible;
+    uint8_t *motion_frame;
     kod_detector *detector;
     ksd_listener *sound;
     knvr_ring motion_ring;
@@ -247,6 +250,8 @@ static void feed_stop(feed *at)
     at->sound_relay = NULL;
     kod_close(at->detector);
     kmd_detector_free(at->motion);
+    free(at->visible);
+    free(at->motion_frame);
     /* Never unlinked: the recorder owns the object, and a viewer that
      * removes it on the way out takes the camera down for everyone. */
     krtsp_frame_free(at->attached);
@@ -258,8 +263,9 @@ static void feed_stop(feed *at)
     (void)memset(at, 0, sizeof(*at));
 }
 
-static bool feed_start(feed *at, const char *name, bool listen)
+static bool feed_start(feed *at, const knvr_camera *camera, bool listen)
 {
+    const char *name = camera->name;
     krtsp_source_options source_options;
     kmd_config motion_config;
     ksd_options sound_options;
@@ -310,7 +316,7 @@ static bool feed_start(feed *at, const char *name, bool listen)
      * had to un-make internally, and no better across two processes than
      * it was across three cameras.
      */
-    if (at->attached == NULL) {
+    if (at->attached == NULL && camera->motion) {
         kmd_config_init(&motion_config);
         motion_config.width = DECODE_W;
         motion_config.height = DECODE_H;
@@ -319,6 +325,17 @@ static bool feed_start(feed *at, const char *name, bool listen)
         if (!kmd_detector_create(&at->motion, &motion_config)) {
             feed_stop(at);
             return false;
+        }
+        if (camera->mask[0]) {
+            char directory[KNVR_PATH_MAX], path[KNVR_PATH_MAX];
+            int n = knvr_paths_subdir(directory, sizeof(directory), "masks")
+                ? snprintf(path, sizeof(path), "%s/%s", directory, camera->mask) : -1;
+            if (n < 0 || (size_t)n >= sizeof(path) ||
+                knvr_motion_mask_load(at->motion, path, DECODE_W, DECODE_H,
+                                      &at->visible, &at->motion_frame)) {
+                feed_stop(at);
+                return false;
+            }
         }
     }
     at->frame = malloc((size_t)DECODE_W * (size_t)DECODE_H * 4u);
@@ -443,7 +460,7 @@ static bool feed_step(feed *at, knvr_store *store)
     krtsp_source_stats stats;
     const uint8_t *pixels;
     kmd_box motion[32];
-    kmd_result result;
+    kmd_result result = {0};
     kod_rect moved[32];
     kod_rect crops[KOD_REGION_MAX];
     size_t moved_count;
@@ -597,8 +614,10 @@ static bool feed_step(feed *at, knvr_store *store)
         kod_draw_boxes(at->frame, DECODE_W, DECODE_H, at->boxes, at->box_count);
         return true;
     }
-    moved_count = kmd_detect(at->motion, pixels, motion,
-                             sizeof(motion) / sizeof(motion[0]), &result);
+    const uint8_t *input = knvr_motion_input(pixels, at->visible, at->motion_frame,
+                                             (size_t)DECODE_W * DECODE_H);
+    moved_count = at->motion ? kmd_detect(at->motion, input, motion,
+                                          sizeof(motion) / sizeof(motion[0]), &result) : 0;
     krtsp_source_release(at->source);
 
     if (result.motion_fraction > at->motion_peak && !result.calibrating) {
@@ -1744,7 +1763,7 @@ int knvr_view(
             strcmp(cameras[i].name, options->camera) != 0) {
             continue;
         }
-        if (feed_start(&state.feeds[state.count], cameras[i].name, true)) {
+        if (feed_start(&state.feeds[state.count], &cameras[i], true)) {
             state.count++;
         }
     }

@@ -1,4 +1,6 @@
 #include "knvr_watch.h"
+#include "knvr_motion_input.h"
+#include "kilix_motion_detect.h"
 #include "kilix_mask.h"
 
 #include <stdio.h>
@@ -136,6 +138,40 @@ test_rejections(void)
     return true;
 }
 
+static bool test_mask_boundary(void)
+{
+    enum { W = 320, H = 180, N = W * H };
+    static uint8_t frame[N * 4], scratch[N * 4], visible[N];
+    kmd_config c;
+    kmd_config_init(&c);
+    c.width = W;
+    c.height = H;
+    c.pixfmt = KMD_PIXFMT_BGRA;
+    kmd_detector *detector = NULL;
+    kmd_result result;
+    kmd_box boxes[16];
+    CHECK(kmd_detector_create(&detector, &c));
+    CHECK(knvr_motion_input(frame, NULL, NULL, N) == frame);
+    for (int i = 0; i < N; i++) visible[i] = i % W >= 113;
+    CHECK(kmd_detector_set_mask(detector, visible, N));
+    memset(frame, 32, sizeof(frame));
+    for (int t = 0; t < 12; t++) {
+        if (t == 10) {
+            for (int i = 0; i < N; i++)
+                if (!visible[i]) memset(frame + 4 * i, 245, 4);
+        }
+        if (t == 11) {
+            for (int y = 20; y < 70; y++) memset(frame + 4 * (y * W + 113), 245, 200);
+        }
+        const uint8_t *input = knvr_motion_input(frame, visible, scratch, N);
+        size_t count = kmd_detect(detector, input, boxes, 16, &result);
+        CHECK(t == 11 ? count > 0 : count == 0);
+        if (t == 10) CHECK(frame[0] == 245 && input[0] == 0);
+    }
+    kmd_detector_free(detector);
+    return true;
+}
+
 static bool test_mask_startup_diagnostics(void)
 {
     const char *path = "build/watch-mask.png";
@@ -174,6 +210,7 @@ main(void)
          test_defaults_are_the_measured_ones},
         {"boxes draw their outline", test_boxes_draw_their_outline},
         {"edges and degenerate boxes", test_edges_and_degenerate_boxes},
+        {"motion cannot leak across painted edges", test_mask_boundary},
         {"mask startup diagnostics", test_mask_startup_diagnostics},
         {"rejections", test_rejections}
     };

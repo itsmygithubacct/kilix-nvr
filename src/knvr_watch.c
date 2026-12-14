@@ -17,6 +17,7 @@
  */
 
 #include "knvr_watch.h"
+#include "knvr_motion_input.h"
 
 #include "kilix_mask.h"
 #include "kilix_motion_detect.h"
@@ -32,6 +33,8 @@ struct knvr_watch {
     krtsp_source *source;
     krtsp_source *recorder;   /* RECORD-only, main stream, never decodes */
     kmd_detector *detector;
+    uint8_t *visible;
+    uint8_t *motion_frame;
     int width;
     int height;
     int scaled_width;
@@ -82,8 +85,9 @@ void knvr_watch_options_init(knvr_watch_options *options)
  * mask silently protects the wrong part of the scene, and the failure mode
  * is a camera that ignores the wrong tree.
  */
-static bool apply_mask(knvr_watch *watch, const char *path, int width,
-                       int height)
+const char *knvr_motion_mask_load(kmd_detector *detector, const char *path,
+                                  int width, int height, uint8_t **visible,
+                                  uint8_t **scratch)
 {
     kmask *mask = NULL;
     uint8_t *bytes = NULL;
@@ -91,27 +95,31 @@ static bool apply_mask(knvr_watch *watch, const char *path, int width,
     bool ok = false;
 
     if (!kmask_load(&mask, path)) {
-        return fail(watch, "that mask is not one kilix-mask wrote");
+        return "that mask is not one kilix-mask wrote";
     }
     if (kmask_source_width(mask) != width ||
         kmask_source_height(mask) != height) {
         kmask_free(mask);
-        return fail(watch,
-                    "the mask was painted for a different frame size");
+        return "the mask was painted for a different frame size";
     }
     bytes = malloc(size);
     if (bytes == NULL) {
         kmask_free(mask);
-        return fail(watch, "out of memory");
+        return "out of memory";
     }
     /* Region 1 is what the operator painted, and this yields 0 there -
      * exactly what the detector reads as "ignore". */
     if (kmask_expand_exclude(mask, 1u, bytes, size)) {
-        ok = kmd_detector_set_mask(watch->detector, bytes, size);
+        ok = kmd_detector_set_mask(detector, bytes, size);
     }
-    free(bytes);
+    if (ok && size <= SIZE_MAX / 4 && (*scratch = malloc(size * 4))) {
+        *visible = bytes;
+    } else {
+        free(bytes);
+        ok = false;
+    }
     kmask_free(mask);
-    return ok ? true : fail(watch, "the mask could not be applied");
+    return ok ? NULL : "the mask could not be applied";
 }
 
 bool knvr_watch_start(
@@ -170,9 +178,10 @@ bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
      * detail: it says which pixels to ignore, and none are being read. */
     if (watch->detector != NULL && options->mask_path != NULL &&
         options->mask_path[0] != '\0') {
-        if (!apply_mask(watch, options->mask_path, options->width,
-                        options->height)) {
-            if (error && size) { snprintf(error, size, "%s", watch->error); }
+        const char *problem = knvr_motion_mask_load(watch->detector, options->mask_path,
+            options->width, options->height, &watch->visible, &watch->motion_frame);
+        if (problem) {
+            if (error && size) { snprintf(error, size, "%s", problem); }
             kmd_detector_free(watch->detector);
             free(watch);
             return false;
@@ -200,8 +209,7 @@ bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
         source_options.record_audio = options->record_audio;
     }
     if (!krtsp_source_start(&watch->source, url, &source_options)) {
-        kmd_detector_free(watch->detector);
-        free(watch);
+        knvr_watch_stop(watch);
         return false;
     }
 
@@ -249,6 +257,8 @@ void knvr_watch_stop(knvr_watch *watch)
     }
     krtsp_source_stop(watch->source);
     krtsp_source_stop(watch->recorder);
+    free(watch->visible);
+    free(watch->motion_frame);
     kmd_detector_free(watch->detector);
     free(watch);
 }
@@ -304,8 +314,9 @@ bool knvr_watch_step(
     if (watch->detector == NULL) {
         return true;   /* motion=off: decoded, and deliberately unwatched */
     }
-    written = kmd_detect(watch->detector, frame, found, KNVR_MOTION_BOX_MAX,
-                         &result);
+    const uint8_t *input = knvr_motion_input(frame, watch->visible, watch->motion_frame,
+                                             (size_t)watch->width * (size_t)watch->height);
+    written = kmd_detect(watch->detector, input, found, KNVR_MOTION_BOX_MAX, &result);
     if (!result.calibrating) {
         watch->stats.motion_fraction = result.motion_fraction;
     }
