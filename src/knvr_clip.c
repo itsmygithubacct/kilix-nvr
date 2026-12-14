@@ -9,6 +9,8 @@
 #endif
 
 #include "knvr_clip.h"
+#include "knvr_clip_worker.h"
+#include <signal.h>
 
 #include "knvr_paths.h"
 
@@ -70,14 +72,31 @@ static void fail(const char *format, ...)
 static struct {
     pid_t pid;
     int fd;
+    time_t deadline;
 } reasons[REASON_SLOTS];
 
-static void reason_keep(pid_t pid, int fd)
+static const char *worker_executable;
+static int worker_timeout;
+
+void knvr_clip_worker_setup(const char *executable, int timeout_seconds)
+{
+    worker_executable = executable;
+    worker_timeout = timeout_seconds;
+}
+
+static time_t clock_seconds(void)
+{
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now.tv_sec : 0;
+}
+
+static void reason_keep(pid_t pid, int fd, int timeout)
 {
     for (size_t i = 0u; i < REASON_SLOTS; i++) {
         if (reasons[i].pid == 0) {
             reasons[i].pid = pid;
             reasons[i].fd = fd;
+            reasons[i].deadline = timeout > 0 ? clock_seconds() + timeout : 0;
             return;
         }
     }
@@ -90,6 +109,12 @@ static bool reason_take(pid_t pid, char *out, size_t size)
     out[0] = '\0';
     for (size_t i = 0u; i < REASON_SLOTS; i++) {
         if (reasons[i].pid != pid || pid == 0) continue;
+        if (reasons[i].deadline < 0) {
+            snprintf(out, size, "clip worker timed out");
+            close(reasons[i].fd);
+            reasons[i].pid = 0;
+            return true;
+        }
         size_t used = 0u;
         ssize_t got;
         while (used + 1u < size &&
@@ -303,13 +328,20 @@ bool knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
     return ready;
 }
 
+static bool clip_output(const knvr_event *event, char *output, size_t size)
+{
+    char clips[KNVR_PATH_MAX];
+    if (!knvr_paths_subdir(clips, sizeof(clips), "clips")) return false;
+    int n = snprintf(output, size, "%s/%s-%lld.mkv", clips, event->camera,
+                     (long long)event->id);
+    return n > 0 && (size_t)n < size;
+}
+
 /* Where the clip goes, and how far into the segment it starts. */
 static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size,
                      char *output, size_t output_size, long *offset,
                      long long *duration, int64_t *first)
 {
-    char clips[KNVR_PATH_MAX];
-
     if (event == NULL ||
         (!segment_preceding(event->camera, event->started - PREROLL_SECONDS,
                             segment, segment_size, first) &&
@@ -317,11 +349,7 @@ static bool plan_cut(const knvr_event *event, char *segment, size_t segment_size
                             segment_size, first))) {
         return false;
     }
-    if (!knvr_paths_subdir(clips, sizeof(clips), "clips") ||
-        snprintf(output, output_size, "%s/%s-%lld.mkv", clips, event->camera,
-                 (long long)event->id) < 0) {
-        return false;
-    }
+    if (!clip_output(event, output, output_size)) return false;
     int64_t from = event->started - PREROLL_SECONDS;
     if (from < *first) from = *first;
     *offset = (long)(from - *first);
@@ -547,11 +575,124 @@ static bool partial_path(const char *path, char *out, size_t size)
     return true;
 }
 
+static _Noreturn void execute_cut(const knvr_event *event, const char *segment,
+                                  const char *output, long offset, int64_t first,
+                                  bool salvage, int why)
+{
+    FILE *list = tmpfile();
+    int64_t end = event->ended > event->started ? event->ended :
+                  event->started + PREROLL_SECONDS;
+    char opening[KNVR_PATH_MAX];
+    int64_t opening_start = first;
+    if (list == NULL) {
+        tell(why, "cannot make the cut's segment list: %s", strerror(errno));
+        _exit(1);
+    }
+    bool partial = false;
+    if (!clip_manifest(list, event->camera, segment, offset, event->started, end, why,
+                       opening, sizeof(opening), &opening_start, salvage ? &partial : NULL))
+        _exit(1);
+    char tag[160] = "kilix_anchor=";
+    clip_anchor(opening, opening_start,
+                event->started > opening_start ? event->started : opening_start,
+                tag, sizeof(tag));
+    /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
+     * and discarding everything up to the offset. */
+    char temporary[KNVR_PATH_MAX];
+    int n = snprintf(temporary, sizeof(temporary), "%s.part.XXXXXX", output);
+    if (n < 0 || (size_t)n >= sizeof(temporary)) {
+        tell(why, "clip path too long");
+        _exit(1);
+    }
+    int fd = mkstemp(temporary);
+    if (fd < 0) {
+        tell(why, "cannot create %s: %s", temporary, strerror(errno));
+        _exit(1);
+    }
+    close(fd);
+    /* FFmpeg's complaints, kept for the reason. */
+    FILE *complaints = tmpfile();
+    int errors = complaints != NULL ? fileno(complaints) : -1;
+    pid_t encoder = fork();
+    if (encoder == 0) {
+        if (dup2(fileno(list), STDIN_FILENO) < 0 ||
+            (errors >= 0 && dup2(errors, STDERR_FILENO) < 0)) _exit(1);
+        (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
+                     "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",
+                     "file,pipe", "-i", "pipe:0",
+                     /* No -t: the manifest's outpoint ends the clip. A stream
+                      * copy starts at the keyframe before the inpoint, so a
+                      * duration would end it that much early. */
+                     "-c", "copy", "-metadata", tag, "-f", "matroska", "-y", temporary,
+                     (char *)NULL);
+        _exit(127);
+    }
+    int status;
+    pid_t waited = -1;
+    if (encoder > 0) {
+        do {
+            waited = waitpid(encoder, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+    }
+    if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        char short_path[KNVR_PATH_MAX];
+        if (partial && (!partial_path(output, short_path, sizeof(short_path)) ||
+                        video_seconds(temporary) <= 0)) {
+            unlink(temporary);
+            tell(why, "cannot save a playable partial clip");
+            _exit(1);
+        }
+        if (rename(temporary, partial ? short_path : output) == 0)
+            _exit(partial ? CUT_PARTIAL : 0);
+        tell(why, "cannot move the cut to %s: %s", output, strerror(errno));
+    } else if (encoder < 0 || waited < 0) {
+        tell(why, "cannot run ffmpeg: %s", strerror(errno));
+    } else {
+        char said[200];
+        first_line(errors, said, sizeof(said));
+        if (WIFSIGNALED(status)) {
+            tell(why, "ffmpeg was killed by signal %d%s%s", WTERMSIG(status),
+                 said[0] ? ": " : "", said);
+        } else if (WEXITSTATUS(status) == 127) {
+            tell(why, "ffmpeg could not be run");
+        } else {
+            tell(why, "ffmpeg exited with status %d%s%s", WEXITSTATUS(status),
+                 said[0] ? ": " : "", said);
+        }
+    }
+    unlink(temporary);
+    _exit(1);
+}
+
+int knvr_clip_worker(int argc, char **argv)
+{
+    knvr_event event = {0};
+    char segment[KNVR_PATH_MAX], output[KNVR_PATH_MAX];
+    long offset;
+    long long seconds;
+    int64_t first;
+    if (argc != 6 || !argv[2][0] || strchr(argv[2], '/') ||
+        strlen(argv[2]) >= sizeof(event.camera) || !strcmp(argv[2], "..") ||
+        !strcmp(argv[2], ".")) return 2;
+    strcpy(event.camera, argv[2]);
+    event.id = atoll(argv[3]);
+    event.started = atoll(argv[4]);
+    event.ended = atoll(argv[5]);
+    if (event.id <= 0 || event.started <= 0 || event.ended < event.started) return 2;
+    (void)fcntl(STDOUT_FILENO, F_SETFD, FD_CLOEXEC);
+    if (!plan_cut(&event, segment, sizeof(segment), output, sizeof(output),
+                  &offset, &seconds, &first)) {
+        tell(STDOUT_FILENO, "no retained segment holds the event's start");
+        return 1;
+    }
+    execute_cut(&event, segment, output, offset, first, true, STDOUT_FILENO);
+}
+
 static pid_t start_cut(const knvr_event *event, char *out, size_t size, bool salvage)
 {
     char segment[KNVR_PATH_MAX];
     char output[KNVR_PATH_MAX];
-    char duration[32];
+    char id[32], started[32], ended[32];
     long offset = 0;
     long long seconds = 0;
     int64_t first = 0;
@@ -567,15 +708,26 @@ static pid_t start_cut(const knvr_event *event, char *out, size_t size, bool sal
         fail("event %lld has no start time", (long long)event->id);
         return -1;
     }
-    if (!plan_cut(event, segment, sizeof(segment), output, sizeof(output),
-                  &offset, &seconds, &first)) {
+    bool supervised = salvage && worker_executable != NULL;
+    if (supervised) {
+        if (!clip_output(event, output, sizeof(output))) {
+            fail("cannot prepare clip path");
+            return -1;
+        }
+        snprintf(id, sizeof(id), "%lld", (long long)event->id);
+        snprintf(started, sizeof(started), "%lld", (long long)event->started);
+        snprintf(ended, sizeof(ended), "%lld", (long long)event->ended);
+    } else if (!plan_cut(event, segment, sizeof(segment), output, sizeof(output),
+                         &offset, &seconds, &first)) {
         fail("no retained segment holds the event's start");
         return -1;
     }
-    (void)snprintf(duration, sizeof(duration), "%lld", seconds);
     if (pipe(words) != 0) {
-        words[0] = words[1] = -1;
+        fail("cannot create clip pipe: %s", strerror(errno));
+        return -1;
     } else {
+        /* Do not block the frame loop on a stray inherited writer. */
+        (void)fcntl(words[0], F_SETFL, O_NONBLOCK);
         /* Not into ffmpeg, or anything else the recorder runs. */
         (void)fcntl(words[0], F_SETFD, FD_CLOEXEC);
         (void)fcntl(words[1], F_SETFD, FD_CLOEXEC);
@@ -583,103 +735,30 @@ static pid_t start_cut(const knvr_event *event, char *out, size_t size, bool sal
     child = fork();
     if (child < 0) {
         fail("cannot start the cut: %s", strerror(errno));
-        if (words[0] >= 0) {
-            (void)close(words[0]);
-            (void)close(words[1]);
-        }
+        (void)close(words[0]);
+        (void)close(words[1]);
         return -1;
     }
     if (child == 0) {
         const int why = words[1];
-        if (words[0] >= 0) (void)close(words[0]);
-        FILE *list = tmpfile();
-        int64_t end = event->ended > event->started ? event->ended :
-                      event->started + PREROLL_SECONDS;
-        char opening[KNVR_PATH_MAX];
-        int64_t opening_start = first;
-        if (list == NULL) {
-            tell(why, "cannot make the cut's segment list: %s", strerror(errno));
-            _exit(1);
-        }
-        bool partial = false;
-        if (!clip_manifest(list, event->camera, segment, offset, event->started, end, why,
-                           opening, sizeof(opening), &opening_start, salvage ? &partial : NULL))
-            _exit(1);
-        char tag[160] = "kilix_anchor=";
-        clip_anchor(opening, opening_start,
-                    event->started > opening_start ? event->started : opening_start,
-                    tag, sizeof(tag));
-        /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
-         * and discarding everything up to the offset. */
-        char temporary[KNVR_PATH_MAX];
-        int n = snprintf(temporary, sizeof(temporary), "%s.part.XXXXXX", output);
-        if (n < 0 || (size_t)n >= sizeof(temporary)) {
-            tell(why, "clip path too long");
-            _exit(1);
-        }
-        int fd = mkstemp(temporary);
-        if (fd < 0) {
-            tell(why, "cannot create %s: %s", temporary, strerror(errno));
-            _exit(1);
-        }
-        close(fd);
-        /* FFmpeg's complaints, kept for the reason. */
-        FILE *complaints = tmpfile();
-        int errors = complaints != NULL ? fileno(complaints) : -1;
-        pid_t encoder = fork();
-        if (encoder == 0) {
-            if (dup2(fileno(list), STDIN_FILENO) < 0 ||
-                (errors >= 0 && dup2(errors, STDERR_FILENO) < 0)) _exit(1);
-            (void)execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
-                         "-nostdin", "-f", "concat", "-safe", "0", "-protocol_whitelist",
-                         "file,pipe", "-i", "pipe:0",
-                         /* No -t: the manifest's outpoint ends the clip. A stream
-                          * copy starts at the keyframe before the inpoint, so a
-                          * duration would end it that much early. */
-                         "-c", "copy", "-metadata", tag, "-f", "matroska", "-y", temporary,
-                         (char *)NULL);
+        (void)close(words[0]);
+        if (supervised) {
+            /* The recorder has other threads. After fork even tmpfile or
+             * localtime can wait forever for a lock held by a vanished thread.
+             * Only async-signal-safe operations precede the fresh image. */
+            if (setpgid(0, 0) < 0 || dup2(why, STDOUT_FILENO) < 0 ||
+                fcntl(STDOUT_FILENO, F_SETFD, 0) < 0) _exit(126);
+            execl(worker_executable, "kilix-nvr", "--clip-worker", event->camera,
+                  id, started, ended, (char *)NULL);
             _exit(127);
         }
-        int status;
-        pid_t waited = -1;
-        if (encoder > 0) {
-            do {
-                waited = waitpid(encoder, &status, 0);
-            } while (waited < 0 && errno == EINTR);
-        }
-        if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            char short_path[KNVR_PATH_MAX];
-            if (partial && (!partial_path(output, short_path, sizeof(short_path)) ||
-                            video_seconds(temporary) <= 0)) {
-                unlink(temporary);
-                tell(why, "cannot save a playable partial clip");
-                _exit(1);
-            }
-            if (rename(temporary, partial ? short_path : output) == 0)
-                _exit(partial ? CUT_PARTIAL : 0);
-            tell(why, "cannot move the cut to %s: %s", output, strerror(errno));
-        } else if (encoder < 0 || waited < 0) {
-            tell(why, "cannot run ffmpeg: %s", strerror(errno));
-        } else {
-            char said[200];
-            first_line(errors, said, sizeof(said));
-            if (WIFSIGNALED(status)) {
-                tell(why, "ffmpeg was killed by signal %d%s%s", WTERMSIG(status),
-                     said[0] ? ": " : "", said);
-            } else if (WEXITSTATUS(status) == 127) {
-                tell(why, "ffmpeg could not be run");
-            } else {
-                tell(why, "ffmpeg exited with status %d%s%s", WEXITSTATUS(status),
-                     said[0] ? ": " : "", said);
-            }
-        }
-        unlink(temporary);
-        _exit(1);
+        execute_cut(event, segment, output, offset, first, salvage, why);
     }
-    if (words[1] >= 0) {
-        (void)close(words[1]);
-        reason_keep(child, words[0]);
-    }
+    (void)close(words[1]);
+    /* A long motion event may span dozens of files to probe and mux. */
+    int64_t minutes = event->ended > event->started ? (event->ended - event->started) / 60 : 0;
+    int extra = minutes <= 0 ? 0 : minutes > 300 ? 600 : (int)minutes * 2;
+    reason_keep(child, words[0], supervised ? worker_timeout + extra : 0);
     if (out != NULL) {
         (void)snprintf(out, size, "%s", output);
     }
@@ -709,7 +788,18 @@ bool knvr_clip_finish(knvr_store *store, pid_t child, int64_t event_id,
         return true;
     }
     done = waitpid(child, &status, WNOHANG);
+    if (done < 0 && errno == EINTR) return false;
     if (done == 0) {
+        for (size_t i = 0; i < REASON_SLOTS; i++) {
+            if (reasons[i].pid != child || reasons[i].deadline <= 0) continue;
+            if (clock_seconds() >= reasons[i].deadline) {
+                /* Include a wedged ffmpeg or ffprobe. The leader has not
+                 * been reaped, so its pid cannot have been recycled. */
+                if (kill(-child, SIGKILL) < 0) (void)kill(child, SIGKILL);
+                reasons[i].deadline = -1;
+            }
+            break;
+        }
         return false;   /* still cutting */
     }
     char said[sizeof(clip_error)];

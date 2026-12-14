@@ -13,6 +13,7 @@
  */
 
 #include "knvr_clip.h"
+#include "knvr_clip_worker.h"
 #include "knvr_paths.h"
 
 #include <stdio.h>
@@ -655,6 +656,19 @@ static bool test_cut_across_segments_of_one_session(void)
     CHECK(knvr_store_event_open(store, across.camera, KNVR_TRIGGER_SOUND,
                                 across.started, &across.id));
     CHECK(knvr_store_event_close(store, across.id, across.ended));
+    /* A hung child must be reaped before the next automatic cut. */
+    CHECK(system("printf '#!/bin/sh\nexec sleep 60\n' > build/hung-worker && "
+                 "chmod +x build/hung-worker") == 0);
+    knvr_clip_worker_setup("build/hung-worker", 1);
+    child = knvr_clip_record_start(&across, path, sizeof(path));
+    CHECK(child > 0);
+    int polls = 0;
+    while (!knvr_clip_finish(store, child, across.id, path, &ok)) {
+        CHECK(++polls < 250);
+        usleep(20000);
+    }
+    CHECK(!ok && strstr(knvr_clip_error(), "timed out"));
+    knvr_clip_worker_setup(getenv("KNVR_TEST_COMMAND"), 60);
     child = knvr_clip_record_start(&across, path, sizeof(path));
     CHECK(child > 0);
     while (!knvr_clip_finish(store, child, across.id, path, &ok)) (void)usleep(20000);

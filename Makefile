@@ -202,7 +202,7 @@ test: $(BUILD_DIR)/clip-queue-fixture $(BUILD_DIR)/ring-producer $(TESTS) $(COMM
 	ln -s "$(CURDIR)/tools" "$(TEST_WORK)/tools"; \
 	for binary in $(abspath $(TESTS) $(BUILD_DIR)/test-cpp-api); do \
 		printf '\n== %s ==\n' "$$binary"; \
-		(cd "$(TEST_WORK)" && "$$binary"); \
+		(cd "$(TEST_WORK)" && KNVR_TEST_COMMAND="$(abspath $(COMMAND))" "$$binary"); \
 	done; \
 	printf '\n== %s --selftest ==\n' "$(COMMAND)"; \
 	$(COMMAND) --selftest; \

@@ -130,16 +130,16 @@ class PublisherTest(unittest.TestCase):
         os.write(write, b"2\nprogress=continue\n")
         pub.tend(now + 20)
         self.assertEqual(pub.last_frame, 12)
-        pub.tend(now + 40)
+        pub.tend(now + 31)
         self.assertTrue(pub.running())
         os.write(write, b"frame=12\nout_time_us=50000000\n")
-        pub.tend(now + 51)
+        pub.tend(now + 32)
         child.terminate.assert_called_once()
         self.assertTrue(child.stdout.closed)
         with patch.object(pub, "start") as start:
-            pub.tend(now + 52)
+            pub.tend(now + 34)
             start.assert_not_called()
-            pub.tend(now + 56)
+            pub.tend(now + 35)
             start.assert_called_once()
 
 

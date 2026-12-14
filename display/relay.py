@@ -276,8 +276,11 @@ class Publisher:
     The camera URL goes through a private ffconcat manifest on stdin, never
     the command line; diagnostics, which can echo URLs, are discarded.
     """
-    RETRY = 5
-    STALL = 30
+    RETRY = 3
+    # Allow time for the first keyframe on startup. Once video is flowing,
+    # recover from an audio-only stall close to the socket timeout.
+    STARTUP = 30
+    STALL = 12
 
     def __init__(self, source, target, timeout_option):
         quoted = "'" + source.split("#", 1)[0].replace("'", "'\\''") + "'"
@@ -322,7 +325,7 @@ class Publisher:
                 if key == b"frame" and value.strip().isdigit() and int(value) > self.last_frame:
                     self.last_frame = int(value)
                     self.last_progress = now
-            if now - self.last_progress < self.STALL:
+            if now - self.last_progress < (self.STALL if self.last_frame else self.STARTUP):
                 return
             print("kilix-nvr: relay publisher stalled, restarting", file=sys.stderr)
         if self.child is not None:

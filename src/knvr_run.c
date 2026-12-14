@@ -57,7 +57,7 @@
 #define RING_READERS 4
 /* Events waiting to be cut.  Deep enough for a burst, shallow enough that
  * a camera which cannot keep up says so instead of growing. */
-#define CLIP_QUEUE_MAX 8
+#define CLIP_QUEUE_MAX 32
 /* How long to wait for the segment holding an event to rotate before
  * cutting anyway.  Longer than a segment, so the ordinary case is always
  * the clean one; short enough that a camera which stops does not hold its

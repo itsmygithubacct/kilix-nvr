@@ -8,6 +8,7 @@
  */
 
 #include "knvr_clip.h"
+#include "knvr_clip_worker.h"
 #include "knvr_config.h"
 #include "knvr_custom.h"
 #include "knvr_detect.h"
@@ -632,6 +633,11 @@ int main(int argc, char **argv)
         return usage(stderr);
     }
     command = argv[1];
+    if (strcmp(command, "--clip-worker") == 0)
+        return knvr_clip_worker(argc, argv);
+#ifdef __linux__
+    knvr_clip_worker_setup("/proc/self/exe", 60);
+#endif
     if (strcmp(command, "validate-streams") == 0 && argc == 3) {
         krtsp_config *sources = NULL;
         char problem[256];
