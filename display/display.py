@@ -172,8 +172,9 @@ class LocalFrames:
 
     A Kilix tile on the recorder's own machine reads the frame the recorder
     already decoded instead of opening another camera session and decoder for
-    every picture. latest() returns None whenever the recorder has no fresh
-    frame for the camera, and the caller uses the camera itself."""
+    every picture. latest() returns None when there is no local publisher.
+    A live publisher with no fresh frame raises TimeoutError so the wall
+    keeps the previous picture and its original timestamp."""
     WIDTH, HEIGHT = 640, 360  # the recorder's decode size
     FRESH_MS = 2000
     WAIT = 1.0  # for the first frame after attaching
@@ -232,7 +233,10 @@ class LocalFrames:
             if time.monotonic() >= deadline:
                 with self.lock:
                     self._drop(cam)
-                return None
+                # Reattaching succeeded, so a live recorder still owns
+                # this feed. A direct snapshot would open a second camera
+                # session during recovery. The next poll checks again.
+                raise TimeoutError("Waiting for a fresh recorder frame")
             time.sleep(0.05)
         del buffer
         image = Image.frombuffer("RGBA", (self.WIDTH, self.HEIGHT), bytes(pixels),

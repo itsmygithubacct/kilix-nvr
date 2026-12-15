@@ -77,6 +77,18 @@ class DisplayTests(unittest.TestCase):
                 run.assert_not_called()
                 popen.assert_not_called()
 
+                # A live publisher can stop delivering frames while its camera
+                # reconnects. A competing session can prolong the outage.
+                # Expire even the newest frame with the producer still
+                # holding its ring, then allow fresh frames again.
+                with patch.object(display.LocalFrames, "FRESH_MS", 0):
+                    with self.assertRaises(TimeoutError):
+                        sources.snapshot("cam1", False)
+                    archive.assert_not_called()
+                image = sources.snapshot("cam1", False)
+                self.assertEqual(image.getpixel((0, 0)), (0x40, 0x40, 0x40))
+                archive.assert_not_called()
+
                 # The recorder stops: the camera's own snapshot again.
                 first.stdin.close()
                 first.wait(timeout=5)
