@@ -545,6 +545,7 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
     run->lock_fd = keep.lock_fd;
     run->policy = keep.policy;
     run->relay = keep.relay;
+    run->relay_source_ready = keep.relay_source_ready;
     run->prepared = keep.prepared;
     run->start_delay = keep.start_delay;
     run->start_retry_ms = keep.start_retry_ms;
@@ -552,6 +553,8 @@ static bool camera_start(camera_run *run, const knvr_run_options *options)
     (void)memcpy(run->url, keep.url, sizeof(run->url));
     (void)memcpy(run->record_url, keep.record_url, sizeof(run->record_url));
     knvr_watch_options_init(&run->options);
+    run->options.strict_decode = policy->strict_decode;
+    run->options.local_relay = run->relay_source_ready;
     /* A camera told not to watch is decoded and recorded and not
      * differenced, which is what makes `motion=off` cost something less
      * than motion=on rather than exactly the same. */

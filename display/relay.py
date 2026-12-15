@@ -277,33 +277,47 @@ class Publisher:
     the command line; diagnostics, which can echo URLs, are discarded.
     """
     RETRY = 3
+    STABLE = 10
     # Allow time for the first keyframe on startup. Once video is flowing,
     # recover from an audio-only stall close to the socket timeout.
     STARTUP = 30
     STALL = 12
 
-    def __init__(self, source, target, timeout_option):
+    def __init__(self, source, target, timeout_option, path):
         quoted = "'" + source.split("#", 1)[0].replace("'", "'\\''") + "'"
         self.manifest = (f"ffconcat version 1.0\nfile {quoted}\noption rtsp_transport tcp\n"
                          f"option {timeout_option} 10000000\n").encode()
         self.target = target
+        # Only the already validated camera path is safe for diagnostics.
+        self.path = path
         self.child = None
         self.due = 0
+        self.outage = None
 
-    def start(self):
+    def start(self, quick=False):
+        # On the first retry of a known working stream, shorten both probes
+        # (the concat demuxer opens a second input). Keep probe packets for
+        # stream copy, including the first keyframe. A failed retry goes
+        # back to the full probe on the ordinary retry interval.
+        manifest = self.manifest
+        probe = []
+        if quick:
+            manifest += b"option analyzeduration 500000\n"
+            probe = ["-analyzeduration", "500000"]
         self.child = subprocess.Popen(
             ["ffmpeg", "-nostdin", "-loglevel", "quiet", "-progress", "pipe:1",
-             "-f", "concat", "-safe", "0",
+             *probe, "-f", "concat", "-safe", "0",
              "-protocol_whitelist", "file,rtsp,tcp,udp,rtp", "-i", "/dev/stdin",
              "-map", "0:v", "-map", "0:a?", "-c:v", "copy", "-c:a", "aac", "-threads", "1",
              "-f", "rtsp", "-rtsp_transport", "tcp", self.target],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         os.set_blocking(self.child.stdout.fileno(), False)
         self.last_frame = 0
+        self.first_video = None
         self.last_progress = time.monotonic()
         self.pending = b""
         try:
-            self.child.stdin.write(self.manifest)
+            self.child.stdin.write(manifest)
         except BrokenPipeError:
             pass
         finally:
@@ -323,13 +337,32 @@ class Publisher:
             for line in lines:
                 key, _, value = line.partition(b"=")
                 if key == b"frame" and value.strip().isdigit() and int(value) > self.last_frame:
+                    if self.first_video is None:
+                        self.first_video = now
+                        if self.outage is not None:
+                            print(f"kilix-nvr: {self.path}: relay publisher resumed video "
+                                  f"after {now - self.outage:.1f}s", file=sys.stderr)
+                            self.outage = None
                     self.last_frame = int(value)
                     self.last_progress = now
             if now - self.last_progress < (self.STALL if self.last_frame else self.STARTUP):
                 return
-            print("kilix-nvr: relay publisher stalled, restarting", file=sys.stderr)
         if self.child is not None:
+            # Give a stable publisher one immediate retry. A brief burst of
+            # frames on a failing camera must not reset the retry delay.
+            quick = (self.first_video is not None and
+                     self.last_progress - self.first_video >= self.STABLE)
+            if self.outage is None:
+                self.outage = now
+                code = self.child.poll()
+                reason = "stalled" if code is None else f"exited ({code})"
+                delay = "now" if quick else f"in {self.RETRY}s"
+                print(f"kilix-nvr: {self.path}: relay publisher {reason}, retrying {delay}",
+                      file=sys.stderr)
             self.close()
+            if quick:
+                self.start(quick=True)
+                return
             self.due = now + self.RETRY
         if now >= self.due:
             self.start()
@@ -381,6 +414,9 @@ def forward(channel, child, bird, publishers=()):
                 pending = memoryview(composite(tiles, now))
                 due = now + 0.2
             timeout = max(0, due - now) if encoder and not pending else 1
+            if publishers:
+                # Notice a disconnected publisher promptly even without tiles.
+                timeout = min(timeout, .25)
             readers, writers, _ = select.select([channel], [encoder.stdin] if pending else [],
                                                  [], timeout)
             if readers:
@@ -436,7 +472,7 @@ def main(path):
         option = ffmpeg_timeout_option()
         owners = sources(streams)
         # A line break would end the private manifest's file entry early.
-        publishers = {url: Publisher(url, f"{target}/{owners[url]}", option)
+        publishers = {url: Publisher(url, f"{target}/{owners[url]}", option, owners[url])
                       for url in refused if url.isprintable()}
         try:
             with serve(converted) as child:

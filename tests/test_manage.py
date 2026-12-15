@@ -20,9 +20,11 @@ with tempfile.TemporaryDirectory() as temp:
         return p.stdout
 
     camera("add", "front", "--stdin", data="rtsp://user:sample-password@example.invalid/main\n")
-    camera("configure", "front", "record=clips", "motion=on", "retain_days=7")
+    assert json.loads(camera("list", "--json"))["front"]["policy"]["strict_decode"] == "off"
+    camera("configure", "front", "record=clips", "motion=on", "retain_days=7", "strict_decode=on")
     inventory = json.loads(camera("list", "--json"))
     assert inventory["front"]["policy"]["motion"] == "on"
+    assert inventory["front"]["policy"]["strict_decode"] == "on"
     config = root / "rtsp/config/cameras.conf"
     assert config.stat().st_mode & 0o077 == 0
     previous = config.read_bytes()

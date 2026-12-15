@@ -32,6 +32,7 @@ FIELDS = {
     "detection_labels": ("Detection labels (empty = all)", ()),
     "sound_labels": ("Sound labels heard (empty = all)", ()),
     "sound_thresholds": ("Sound thresholds (label:score,...)", ()),
+    "strict_decode": ("Strict video decoding", ("off", "on")),
 }
 # Free-text fields that are whole numbers of days, for a spin box.
 DAY_FIELDS = ("retain_days", "snapshot_days", "video_days")
@@ -191,6 +192,10 @@ class Manager:
                 values.append("0")
             if len(values) == 11:
                 values.extend(("all", "person,car", "", ""))
+            if len(values) == 15:
+                values.extend(("", ""))
+            if len(values) == 17:
+                values.append("off")
             rows[name] = dict(zip(FIELDS, values, strict=True))
         return rows
 

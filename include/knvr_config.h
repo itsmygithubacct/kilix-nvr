@@ -63,6 +63,7 @@ typedef struct knvr_camera {
     bool motion;
     bool audio;          /* record sound alongside video */
     bool sound_events;   /* and run the sound-event detector */
+    bool strict_decode;  /* limit damaged video reaching the motion detector */
 
     /* Days to keep this camera's footage.  New cameras get
      * KNVR_DEFAULT_RETAIN_DAYS; 0 means the global size cap is the only

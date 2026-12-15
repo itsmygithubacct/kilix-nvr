@@ -40,6 +40,7 @@ test_a_new_camera_records_continuously(void)
     /* Audio is on so the segments keep the camera's audio track. */
     CHECK(camera.audio);
     CHECK(!camera.sound_events);
+    CHECK(!camera.strict_decode);
     /* Continuous recording by default, kept for two weeks. */
     CHECK(camera.retain_days == KNVR_DEFAULT_RETAIN_DAYS);
     CHECK(camera.retain_days == 14);
@@ -61,6 +62,8 @@ test_a_new_camera_records_continuously(void)
         CHECK(knvr_camera_set(&camera, "snapshot_days=45", &reason));
         CHECK(camera.video_days == 0);
         CHECK(knvr_camera_set(&camera, "video_days=4", &reason));
+        CHECK(!knvr_camera_set(&camera, "strict_decode=maybe", &reason));
+        CHECK(knvr_camera_set(&camera, "strict_decode=on", &reason));
         CHECK(camera.video_days == 4);
         CHECK(knvr_camera_set(&camera, "record=motion", &reason));
         CHECK(strcmp(knvr_camera_retain_mode(&camera), "motion") == 0);
@@ -75,6 +78,7 @@ test_a_new_camera_records_continuously(void)
             knvr_camera back;
             CHECK(knvr_config_get(config, "hallway", &back));
             CHECK(back.video_days == 4);
+            CHECK(back.strict_decode);
             CHECK(back.record == KNVR_RECORD_MOTION);
             CHECK(strcmp(back.retain_mode, "active_objects") == 0);
             CHECK(strcmp(back.alert_labels, "dog") == 0);

@@ -110,6 +110,17 @@ rather than to its own name. Digest authentication still works, because it is
 computed over that address. A camera that insists on its own host name in the
 request needs `tls = insecure`.
 
+## Damaged video frames
+
+When damaged pictures cause motion alerts, try
+`kilix-nvr set cam1 strict_decode=on`
+and reload the recorder. Strict decoding asks FFmpeg to reject damaged
+video frames and uses a single decoder thread to limit how far errors
+spread. It can skip pictures and reduce throughput on large streams.
+Check live motion and frame rates before enabling it on other cameras.
+The default is off. The recorder keeps the original encoded video,
+including any damaged packets, in the archive.
+
 ## Motion masks
 
 Use **Paint motion mask** to exclude areas such as a changing clock or a
@@ -216,8 +227,15 @@ generated for each run, allows publishing only to that camera's path and
 only from this host, and grants no read access.
 
 The relay monitors video frame counts for each audio conversion publisher.
-After 30 seconds without a new frame it stops that publisher and retries
-five seconds later. Other publishers continue running.
+It allows 30 seconds for the first frame and 12 seconds between advances
+after that. If a publisher exits or stalls after ten seconds of advancing
+video, the relay retries immediately with a shorter input probe. A failed
+start or a brief burst of video gets the usual three-second delay and full
+probe. Other publishers continue running. The log identifies the affected
+camera and reports when the publisher sends video again. Recording can
+resume once the reader reconnects and receives a keyframe. Readers of
+the local relay wait at most two seconds between connection attempts.
+Direct camera connections retain their normal retry delays.
 
 Run `make test-relay` with those dependencies installed to exercise the
 relay using local synthetic camera feeds.

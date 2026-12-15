@@ -90,6 +90,25 @@ for i in range(200):
             self.assertTrue(reached, f"Recorder did not satisfy {condition}\n{errors}")
             return errors
 
+    def test_strict_decode_only_for_selected_camera(self):
+        self.command("add", "cam2")
+        with self.sources.open("a") as config:
+            config.write('[camera "cam2"]\nmain = rtsp://example.invalid/cam2\n')
+        for camera in ("cam1", "cam2"):
+            self.command("set", camera, "record=stills", "detect=off")
+        self.command("set", "cam1", "strict_decode=on")
+        self.ffmpeg.write_text(self.ffmpeg.read_text().replace(
+            "dark = bytes", """from pathlib import Path
+args = sys.argv[:sys.argv.index('-i')]
+camera = sys.argv[sys.argv.index('-i') + 1].rsplit('/', 1)[-1]
+threads = args[args.index('-threads') + 1]
+mode = args[args.index('-err_detect:v') + 1] if '-err_detect:v' in args else 'normal'
+Path(__file__).with_name(camera).write_text(threads + ' ' + mode)
+dark = bytes"""))
+        self.command("run", "--no-publish", "--seconds", "2")
+        self.assertEqual((self.root / "cam1").read_text(), "1 explode")
+        self.assertEqual((self.root / "cam2").read_text(), "2 normal")
+
     def test_stills_from_motion_without_inference(self):
         self.command("set", "cam1", "record=stills", "detect=off")
         self.command("run", "--no-publish", "--seconds", "2")

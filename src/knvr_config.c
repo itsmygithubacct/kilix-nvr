@@ -140,6 +140,8 @@ static bool migrate(sqlite3 *db)
                                   "TEXT NOT NULL DEFAULT ''") &&
            knvr_sqlite_add_column(db, "camera", "sound_thresholds",
                                   "TEXT NOT NULL DEFAULT ''") &&
+           knvr_sqlite_add_column(db, "camera", "strict_decode",
+                                  "INTEGER NOT NULL DEFAULT 0") &&
            knvr_sqlite_add_column(db, "detector", "repeat",
                                   "INTEGER NOT NULL DEFAULT 30");
 }
@@ -370,13 +372,14 @@ static void read_row(sqlite3_stmt *statement, knvr_camera *out)
                    sqlite3_column_text(statement, 18));
     (void)snprintf(out->sound_thresholds, sizeof(out->sound_thresholds), "%s",
                    sqlite3_column_text(statement, 19));
+    out->strict_decode = sqlite3_column_int(statement, 20) != 0;
 }
 
 static const char SELECT_COLUMNS[] =
     "SELECT name, record, detect, motion, audio, sound_events, retain_days, "
     "mask, zones, min_score, objects, snapshot_days, threshold, video_days, "
     "retain_mode, alert_labels, alert_zones, detection_labels, sound_labels, "
-    "sound_thresholds FROM camera";
+    "sound_thresholds, strict_decode FROM camera";
 
 bool knvr_config_get(
     const knvr_config *config, const char *name, knvr_camera *out)
@@ -474,7 +477,7 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
             "zones = ?9, min_score = ?10, objects = ?11, "
             "snapshot_days = ?12, threshold = ?13, video_days = ?14, "
             "retain_mode = ?15, alert_labels = ?16, alert_zones = ?17, detection_labels = ?18, "
-            "sound_labels = ?19, sound_thresholds = ?20 WHERE name = ?1;",
+            "sound_labels = ?19, sound_thresholds = ?20, strict_decode = ?21 WHERE name = ?1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(config, "cannot write");
     }
@@ -500,6 +503,7 @@ bool knvr_config_put(knvr_config *config, const knvr_camera *camera)
     (void)sqlite3_bind_text(statement, 18, camera->detection_labels, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 19, camera->sound_labels, -1, SQLITE_TRANSIENT);
     (void)sqlite3_bind_text(statement, 20, camera->sound_thresholds, -1, SQLITE_TRANSIENT);
+    (void)sqlite3_bind_int(statement, 21, camera->strict_decode ? 1 : 0);
     status = sqlite3_step(statement);
     sqlite3_finalize(statement);
     if (status != SQLITE_DONE) {
@@ -715,6 +719,11 @@ bool knvr_camera_set(
         if (reason != NULL) {
             *reason = "audio is on or off";
         }
+        return false;
+    }
+    if (strcmp(key, "strict_decode") == 0) {
+        if (parse_bool(value, &camera->strict_decode)) return true;
+        if (reason != NULL) *reason = "strict_decode is on or off";
         return false;
     }
     if (strcmp(key, "sound_events") == 0) {

@@ -128,6 +128,18 @@ bool knvr_watch_start(
     return knvr_watch_start_with_error(out, url, options, NULL, 0);
 }
 
+static void source_defaults(krtsp_source_options *source, const char *url,
+                            const knvr_watch_options *options)
+{
+    krtsp_source_options_init(source);
+    /* A local reader can get a quick 404 until the relay republishes.
+     * Don't leave a recovered path unread for up to a minute. The relay
+     * handles upstream retries, and direct cameras keep their own limits. */
+    if (options->local_relay && strncmp(url, "rtsp://", 7) == 0) {
+        source->backoff_max_ms = 2000;
+    }
+}
+
 bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
                                  const knvr_watch_options *options,
                                  char *error, size_t size)
@@ -188,7 +200,8 @@ bool knvr_watch_start_with_error(knvr_watch **out, const char *url,
         }
     }
 
-    krtsp_source_options_init(&source_options);
+    source_defaults(&source_options, url, options);
+    source_options.strict_decode = options->strict_decode;
     source_options.width = options->width;
     source_options.height = options->height;
     source_options.fps_cap = options->fps_cap;
@@ -233,7 +246,7 @@ bool knvr_watch_start_archive(knvr_watch *watch, const char *url,
     if (watch->recorder != NULL) {
         return true;
     }
-    krtsp_source_options_init(&archive);
+    source_defaults(&archive, url, options);
     archive.roles = KRTSP_ROLE_RECORD;
     archive.width = options->width;
     archive.height = options->height;

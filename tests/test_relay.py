@@ -69,6 +69,9 @@ class AacMainOrigin(socketserver.StreamRequestHandler):
                 self.server.sessions -= self.reading
 
     def request_seen(self, headers):
+        if headers.startswith(b"PLAY "):
+            with self.server.lock:
+                self.server.reader = self.request
         if headers.startswith(b"DESCRIBE ") and not self.reading:
             self.reading = True
             with self.server.lock:
@@ -113,6 +116,51 @@ class AacMainOrigin(socketserver.StreamRequestHandler):
 
 
 class PublisherTest(unittest.TestCase):
+    def test_stable_publisher_gets_one_prompt_retry(self):
+        from io import StringIO
+        from unittest.mock import Mock, patch
+
+        def process():
+            read, write = os.pipe()
+            self.addCleanup(os.close, write)
+            proc = Mock()
+            proc.stdout = os.fdopen(read, "rb")
+            self.addCleanup(proc.stdout.close)
+            proc.poll.return_value = None
+            return proc, write
+
+        (first, a), (second, _), (third, c) = [process() for _ in range(3)]
+        pub = Publisher("rtsp://cam.example/live", "rtsp://local.example/live", "timeout", "cam1")
+        with patch("relay.sys.stderr", new_callable=StringIO) as log, \
+                patch("relay.subprocess.Popen", side_effect=[first, second, third]) as spawn:
+            pub.start()
+            now = pub.last_progress
+            os.write(a, b"frame=1\n")
+            pub.tend(now)
+            os.write(a, b"frame=80\n")
+            now += pub.STABLE
+            pub.tend(now)
+            first.poll.return_value = 0  # A camera EOF can be a clean exit.
+            pub.tend(now + 1)
+            self.assertTrue(first.stdout.closed)
+            self.assertIs(pub.child, second)
+            self.assertIn("-analyzeduration", spawn.call_args.args[0])
+            self.assertIn(b"option analyzeduration", second.stdin.write.call_args.args[0])
+            second.poll.return_value = 1
+            pub.tend(now + 2)
+            pub.tend(now + 2 + pub.RETRY - .1)
+            self.assertIsNone(pub.child)
+            pub.tend(now + 2 + pub.RETRY)
+            self.assertIs(pub.child, third)
+            self.assertNotIn("-analyzeduration", spawn.call_args.args[0])
+            third.stdin.write.assert_called_once_with(pub.manifest)
+            os.write(c, b"frame=3\n")
+            pub.tend(now + 3 + pub.RETRY)
+            self.assertIn("cam1: relay publisher exited (0), retrying now", log.getvalue())
+            self.assertEqual(log.getvalue().count("resumed video"), 1)
+            self.assertNotIn(".example", log.getvalue())
+            pub.close()
+
     def test_only_new_video_extends_the_deadline(self):
         from unittest.mock import Mock, patch
         read, write = os.pipe()
@@ -121,7 +169,7 @@ class PublisherTest(unittest.TestCase):
         child.stdout = os.fdopen(read, "rb")
         self.addCleanup(child.stdout.close)
         child.poll.return_value = None
-        pub = Publisher("rtsp://example.invalid/test", "local", "timeout")
+        pub = Publisher("rtsp://example.invalid/test", "local", "timeout", "cam1")
         with patch("relay.subprocess.Popen", return_value=child):
             pub.start()
         now = pub.last_progress
@@ -319,6 +367,7 @@ class RelayTest(RelayFixture):
                         "-g", "12", "-c:a", "aac", clip], check=True)
         server = self.odd_camera(AacMainOrigin, ["-stream_loop", "-1", "-i", clip],
                                  "-profile:a", "aac_main")
+        self.cli("set", "cam1", "strict_decode=on")
         for name in ("cam1", "cam-a"):
             self.cli("set", name, "sound_events=on", "audio=on")
         with (self.root / "recorder.log").open("w+") as log:
@@ -349,6 +398,41 @@ class RelayTest(RelayFixture):
         archived, original = self.slices(segment), set(self.slices(clip))
         self.assertGreater(len(archived), 12)
         self.assertLessEqual(set(archived), original)
+
+    def test_converted_camera_recovers_without_a_second_session(self):
+        server = self.odd_camera(AacMainOrigin, ["-rtsp_transport", "tcp", "-i",
+                                                 f"rtsp://{self.origin}/low"],
+                                 "-profile:a", "aac_main")
+        self.cli("set", "cam1", "sound_events=on", "audio=on")
+        segments = self.home / "segments/cam1"
+        with (self.root / "recorder.log").open("w+") as log:
+            recorder = self.spawn([BINARY, "run", "--no-publish"], stderr=log,
+                                  stdout=subprocess.DEVNULL)
+            wait_for(lambda: any(s.stat().st_size > 20000 for s in segments.glob("*.mkv")), 40)
+            time.sleep(Publisher.STABLE + 1)
+            previous = set(segments.glob("*.mkv"))
+            # Relay discovery can open the ordinary stream once before
+            # replacing the server to handle a refused camera.
+            other_readers = self.readers("test")
+            self.assertGreater(other_readers, 0)
+            self.assertEqual(self.readers("odd"), 1)
+            with server.lock:
+                server.reader.shutdown(socket.SHUT_RDWR)
+            wait_for(lambda: self.readers("odd") == 2)
+            wait_for(lambda: any(s.stat().st_size > 20000
+                                 for s in set(segments.glob("*.mkv")) - previous), 20)
+            recorder.terminate()
+            self.assertEqual(recorder.wait(10), 0)
+            log.seek(0)
+            text = log.read()
+        self.assertEqual(server.peak, 1)
+        self.assertEqual(self.readers("odd"), 2)
+        self.assertEqual(self.readers("test"), other_readers)
+        self.assertEqual(self.concurrent_readers("test"), 1)
+        self.assertRegex(text, r"cam1: relay publisher exited .*retrying now")
+        self.assertIn("cam1: relay publisher resumed video", text)
+        self.assertNotIn("rtsp://", text)
+        self.assertNotIn("reading directly", text)
 
     def test_unservable_camera_falls_back_alone(self):
         class Undecodable(AacMainOrigin):

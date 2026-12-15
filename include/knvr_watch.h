@@ -54,6 +54,8 @@ typedef struct knvr_watch_options {
      * reported, and `motion_fraction` stays zero.
      */
     bool motion;
+    bool strict_decode; /* use a single decoder thread and reject damaged frames */
+    bool local_relay;   /* the relay owns upstream retries for RTSP inputs */
 
     /* Mask file painted with kilix-mask, or NULL.  Its painted region is
      * what motion IGNORES - kmask_expand_exclude() already produces the
