@@ -121,6 +121,17 @@ while True:
     player.chmod(0o700)
     starts=root/"starts"
     starts.touch()
+
+    def wait_for_replays(fd, count):
+        # The toolbar can appear before the decoder starts. Drain the
+        # terminal until the fake decoder logs the requested seek.
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if len(starts.read_text().splitlines()) >= count:
+                break
+            frames(fd, .05)
+        assert starts.read_text().splitlines() == ["replay"] * count
+
     env={**os.environ,"PATH":str(root)+":"+os.environ["PATH"],"TZ":"UTC",
          "KILIX_RTSP_HOME":str(config.parent),"KILIX_NVR_HOME":str(root/"nvr"),
          "KILIX_RTSP_FFMPEG":str(fake),"KILIX_SOUND_CLASSIFIER":"/bin/false",
@@ -158,6 +169,7 @@ while True:
             frames(master,.3)
             assert header_pixels(master)!=grid
             os.write(master,b"\r")
+            wait_for_replays(master, 1)
             frames(master,.8)
             assert starts.read_text().splitlines()==["replay"]
             os.write(master,b"\x1b")
@@ -241,7 +253,7 @@ while True:
     elif mode=="picture":
         with terminal([*args,"--replay"],env) as (master,slave,proc):
             wait_for_frame(master)
-            assert starts.read_text().splitlines()==["replay"]
+            wait_for_replays(master, 1)
             os.write(master,b"\x1b[<0;293;100M")
             frames(master,.8)
             assert starts.read_text().splitlines()==["replay"]
@@ -282,12 +294,13 @@ while True:
             assert len(shown)>=10,len(shown)
     elif mode=="drag":
         with terminal([*args,"--replay"],env) as (master,slave,proc):
-            frames(master,.8)
-            before=len(starts.read_text().splitlines())
+            wait_for_frame(master)
+            wait_for_replays(master, 1)
             os.write(master,b"\x1b[<0;293;412M")
             for _ in range(3):
                 os.write(master,b"\x1b[<32;293;412M")
                 frames(master,.25)
             os.write(master,b"\x1b[<0;293;412m")
+            wait_for_replays(master, 2)
             frames(master,.8)
-            assert len(starts.read_text().splitlines())==before+1
+            assert starts.read_text().splitlines() == ["replay", "replay"]
