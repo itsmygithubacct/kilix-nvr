@@ -21,10 +21,13 @@ with tempfile.TemporaryDirectory() as temp:
 
     camera("add", "front", "--stdin", data="rtsp://user:sample-password@example.invalid/main\n")
     assert json.loads(camera("list", "--json"))["front"]["policy"]["strict_decode"] == "off"
-    camera("configure", "front", "record=clips", "motion=on", "retain_days=7", "strict_decode=on")
+    assert json.loads(camera("list", "--json"))["front"]["policy"]["car_repeat_seconds"] == "0"
+    camera("configure", "front", "record=clips", "motion=on", "retain_days=7",
+           "strict_decode=on", "car_repeat_seconds=300")
     inventory = json.loads(camera("list", "--json"))
     assert inventory["front"]["policy"]["motion"] == "on"
     assert inventory["front"]["policy"]["strict_decode"] == "on"
+    assert inventory["front"]["policy"]["car_repeat_seconds"] == "300"
     config = root / "rtsp/config/cameras.conf"
     assert config.stat().st_mode & 0o077 == 0
     previous = config.read_bytes()
@@ -70,6 +73,13 @@ with tempfile.TemporaryDirectory() as temp:
 
         def notice(self, title, message):
             self.notices.append(message)
+
+    # Older recorders end the settings row after strict_decode.
+    old = Manager()
+    previous_row = "side" + "\t0" * 17 + "\ton"
+    old.native = lambda *args: previous_row
+    assert old.policies()["side"]["strict_decode"] == "on"
+    assert old.policies()["side"]["car_repeat_seconds"] == "0"
 
     mgr = Manager()
     assert "Detectors" in manage_ui.actions(mgr.list()["side"])

@@ -187,18 +187,63 @@ static const char SCHEMA[] =
  * every addition has to be applied to what is there rather than assumed
  * from the CREATE above.
  */
+/* Compare centers in doubled pixel coordinates. Requiring 70% intersection
+ * over union is equivalent to 17 times the intersection covering at least
+ * 7 times the sum of the areas. Keep the products in floating point. */
+#define CENTER_DELTA(p, pos, size) \
+    "(2.0*(NEW." pos "-" p "." pos ")+NEW." size "-" p "." size ")"
+#define SAME_CAR_BOX(p, limit) \
+    "NEW.zone=" p ".zone AND " p ".w>0 AND " p ".h>0 AND " \
+    CENTER_DELTA(p,"x","w") "*" CENTER_DELTA(p,"x","w") "+" \
+    CENTER_DELTA(p,"y","h") "*" CENTER_DELTA(p,"y","h") "<=4*" limit "*" limit " AND " \
+    "17.0*max(0,min(NEW.x+NEW.w," p ".x+" p ".w)-max(NEW.x," p ".x))" \
+    "*max(0,min(NEW.y+NEW.h," p ".y+" p ".h)-max(NEW.y," p ".y))" \
+    ">=7.0*NEW.w*NEW.h+7.0*" p ".w*" p ".h"
+
+#define DETECTION_ZONE "(alert_zones='' OR (NEW.zone<>'' AND " \
+    "instr(','||alert_zones||',', ','||NEW.zone||',')>0))"
+#define ALERT_LABEL "instr(','||alert_labels||',', ','||NEW.label||',')>0"
+#define CHECK_CAR "(NEW.label='car' AND car_repeat_seconds>0 AND " \
+    "NEW.track>0 AND NEW.w>0 AND NEW.h>0)"
+
+/* Save one reference box when a car raises an alert. Repeated detections
+ * never move the reference or extend its lifetime. Require a match against
+ * the first car of this event too, so another track or a car moving across
+ * several occupied parking spaces can still promote the event. */
+#define CAR_ALERT \
+    "INSERT INTO car_alert(event,camera,at,x,y,w,h,zone) " \
+    "SELECT id,camera,NEW.at,NEW.x,NEW.y,NEW.w,NEW.h,NEW.zone FROM event " \
+    "WHERE id=NEW.event AND severity='detection' AND " CHECK_CAR " AND " \
+    ALERT_LABEL " AND " DETECTION_ZONE " AND NOT (" \
+    "EXISTS(SELECT 1 FROM car_alert a WHERE a.camera=event.camera " \
+    "AND a.at>NEW.at-event.car_repeat_seconds AND a.at<=NEW.at " \
+    "AND a.event<NEW.event AND " SAME_CAR_BOX("a","16") ") AND " \
+    "(SELECT d.track=NEW.track AND " SAME_CAR_BOX("d","18") \
+    " FROM detection d WHERE d.event=NEW.event AND d.label='car' ORDER BY d.rowid LIMIT 1));"
+#define CAR_GATE \
+    " AND (NOT " CHECK_CAR " OR EXISTS(SELECT 1 FROM car_alert WHERE event=NEW.event))"
+
 /* Snapshot the review lists on each event. Reanalysis, live detections and
  * findings then classify against the same rules, in the inserting transaction. */
-#define REVIEW_TRIGGER(table, zone_test) \
+#define REVIEW_TRIGGER(table, zone_test, prepare, gate) \
     "CREATE TRIGGER IF NOT EXISTS review_" table " AFTER INSERT ON " table \
-    " WHEN NEW.event <> 0 BEGIN " \
+    " WHEN NEW.event <> 0 BEGIN " prepare \
     "UPDATE event SET severity='alert' WHERE id=NEW.event AND " \
-    "instr(','||alert_labels||',', ','||NEW.label||',')>0 AND " zone_test ";" \
+    ALERT_LABEL " AND " zone_test gate ";" \
     "UPDATE event SET review_visible=1 WHERE id=NEW.event AND review_visible=0 AND " \
     "(severity='alert' OR instr(','||detection_labels||',', ','||NEW.label||',')>0); END;"
 
 static bool migrate_review(sqlite3 *db)
 {
+    /* Replace the earlier trigger only once, in the schema transaction. */
+    if (sqlite3_table_column_metadata(db, NULL, "event", "car_repeat_seconds",
+                                      NULL, NULL, NULL, NULL, NULL) != SQLITE_OK &&
+        sqlite3_exec(db, "ALTER TABLE event ADD COLUMN car_repeat_seconds "
+                         "INTEGER NOT NULL DEFAULT 0;"
+                         "DROP TRIGGER IF EXISTS review_detection;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        return false;
+    }
     return knvr_sqlite_add_column(db, "event", "severity", "TEXT") &&
            knvr_sqlite_add_column(db, "event", "review_visible", "INTEGER NOT NULL DEFAULT 1") &&
            knvr_sqlite_add_column(db, "event", "alert_labels", "TEXT NOT NULL DEFAULT 'person,car'") &&
@@ -221,9 +266,15 @@ static bool migrate_review(sqlite3 *db)
                "EXISTS(SELECT 1 FROM finding f WHERE f.event=event.id AND f.event<>0 "
                "AND label IN ('person','car')) THEN 'alert' ELSE 'detection' END "
                "WHERE severity IS NULL;"
-               REVIEW_TRIGGER("detection", "(alert_zones='' OR (NEW.zone<>'' AND "
-                              "instr(','||alert_zones||',', ','||NEW.zone||',')>0))")
-               REVIEW_TRIGGER("finding", "alert_zones=''"),
+               REVIEW_TRIGGER("finding", "alert_zones=''", "", ""),
+               NULL, NULL, NULL) == SQLITE_OK &&
+           sqlite3_exec(db,
+               "CREATE TABLE IF NOT EXISTS car_alert ("
+               " event INTEGER PRIMARY KEY REFERENCES event(id) ON DELETE CASCADE,"
+               " camera TEXT NOT NULL, at INTEGER NOT NULL, zone TEXT NOT NULL,"
+               " x INTEGER NOT NULL, y INTEGER NOT NULL, w INTEGER NOT NULL, h INTEGER NOT NULL);"
+               "CREATE INDEX IF NOT EXISTS car_alert_by_time ON car_alert(camera,at);"
+               REVIEW_TRIGGER("detection", DETECTION_ZONE, CAR_ALERT, CAR_GATE),
                NULL, NULL, NULL) == SQLITE_OK;
 }
 
@@ -404,8 +455,8 @@ static bool event_open_locked(
     if (sqlite3_prepare_v2(
             store->db,
             "INSERT INTO event (id, camera, started, trigger, motion_frames, severity, "
-            "alert_labels, alert_zones, detection_labels, review_visible) "
-            "SELECT value+1, ?1, ?2, ?3, 1, 'detection', ?4, ?5, ?6, ?6='' "
+            "alert_labels, alert_zones, detection_labels, review_visible, car_repeat_seconds) "
+            "SELECT value+1, ?1, ?2, ?3, 1, 'detection', ?4, ?5, ?6, ?6='', ?7 "
             "FROM event_serial WHERE slot=1;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot open an event");
@@ -416,6 +467,7 @@ static bool event_open_locked(
     sqlite3_bind_text(statement, 4, policy ? policy->alert_labels : "person,car", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(statement, 5, policy ? policy->alert_zones : "", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(statement, 6, policy ? policy->detection_labels : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement, 7, policy ? policy->car_repeat_seconds : 0);
     if (sqlite3_step(statement) != SQLITE_DONE) {
         sqlite3_finalize(statement);
         return fail_sqlite(store, "cannot open an event");
@@ -1440,34 +1492,6 @@ bool knvr_store_segment_activity(knvr_store *store, const char *camera, int64_t 
     if (ok) { *keep = sqlite3_column_int(statement, 0) != 0; }
     sqlite3_finalize(statement);
     return ok;
-}
-
-bool knvr_store_motion_gap(knvr_store *store, const char *camera, int64_t from,
-                           int64_t to, int padding, bool *gap)
-{
-    sqlite3_stmt *statement = NULL;
-    /* (camera, at) is unique. Count only the segment's seconds and
-     * compare with the span between observed samples, clipped to that
-     * segment. Require explicit region flags so sparse legacy readings
-     * keep their old meaning. An empty span cannot establish a gap. */
-    const char *sql =
-        "SELECT COUNT(has_regions)=COUNT(*) AND "
-        "COUNT(CASE WHEN at BETWEEN ?2 AND ?3 THEN 1 END) < "
-        "MIN(MAX(at),?3)-MAX(MIN(at),?2)+1 "
-        "FROM pulse WHERE camera=?1 AND at BETWEEN ?2-?4 AND ?3+?4";
-    if (!store || !camera || !gap || from > to || padding < 0 ||
-        sqlite3_prepare_v2(store->db, sql, -1, &statement, NULL) != SQLITE_OK) {
-        return false;
-    }
-    bool ok = sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
-              sqlite3_bind_int64(statement, 2, from) == SQLITE_OK &&
-              sqlite3_bind_int64(statement, 3, to) == SQLITE_OK &&
-              sqlite3_bind_int(statement, 4, padding) == SQLITE_OK &&
-              sqlite3_step(statement) == SQLITE_ROW;
-    if (ok) {
-        *gap = sqlite3_column_int(statement, 0) != 0;
-    }
-    return sqlite3_finalize(statement) == SQLITE_OK && ok;
 }
 
 static const char PREVIEW_TABLE[] =

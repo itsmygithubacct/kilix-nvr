@@ -61,6 +61,14 @@ test_a_new_camera_records_continuously(void)
         CHECK(knvr_camera_set(&camera, "objects=person,car", &reason));
         CHECK(knvr_camera_set(&camera, "snapshot_days=45", &reason));
         CHECK(camera.video_days == 0);
+        CHECK(camera.car_repeat_seconds == 0);
+        CHECK(knvr_camera_set(&camera, "car_repeat_seconds=3600", &reason));
+        CHECK(knvr_camera_set(&camera, "car_repeat_seconds=0", &reason));
+        CHECK(!knvr_camera_set(&camera, "car_repeat_seconds=-1", &reason));
+        CHECK(!knvr_camera_set(&camera, "car_repeat_seconds=3601", &reason));
+        CHECK(!knvr_camera_set(&camera, "car_repeat_seconds=", &reason));
+        CHECK(!knvr_camera_set(&camera, "car_repeat_seconds=5s", &reason));
+        CHECK(knvr_camera_set(&camera, "car_repeat_seconds=300", &reason));
         CHECK(knvr_camera_set(&camera, "video_days=4", &reason));
         CHECK(!knvr_camera_set(&camera, "strict_decode=maybe", &reason));
         CHECK(knvr_camera_set(&camera, "strict_decode=on", &reason));
@@ -79,6 +87,7 @@ test_a_new_camera_records_continuously(void)
             CHECK(knvr_config_get(config, "hallway", &back));
             CHECK(back.video_days == 4);
             CHECK(back.strict_decode);
+            CHECK(back.car_repeat_seconds == 300);
             CHECK(back.record == KNVR_RECORD_MOTION);
             CHECK(strcmp(back.retain_mode, "active_objects") == 0);
             CHECK(strcmp(back.alert_labels, "dog") == 0);

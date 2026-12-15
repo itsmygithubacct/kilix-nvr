@@ -278,25 +278,23 @@ kilix-nvr cameras
 kilix-nvr prune --dry-run
 ```
 
+For parked vehicles, the optional
+[car repeat interval](zones-and-tracking.md#repeat-car-alerts)
+controls alert severity independently of recording and retention.
+
 Reload the recorder after changing its policy. In motion recording mode it
 writes continuous segments and runs motion detection. The hourly prune keeps
 whole segments overlapping a detected motion region or an event, including
 ten seconds on either side. A sound or custom detector event can therefore
 preserve video even when the scene is still. Segments written in the last two
-minutes stay in the cache so rotation and detection can finish.
+minutes stay in the cache so rotation and detection can finish. Missing
+motion readings on their own do not qualify a segment for retention.
 
 | `retain_mode` | Segments kept inside the retention window |
 | --- | --- |
 | `all` (default) | All segments for continuous recording. With `record=motion`, the motion rule applies. |
-| `motion` | Detected movement or an open or closed event, with padding. Also keeps segments with gaps in motion samples as described below. |
+| `motion` | Detected movement or an open or closed event, with padding. |
 | `active_objects` | A confirmed, nonstationary tracked object observed during the segment or its padding. Enable object detection for this mode. |
-
-In `motion` mode, a recorder delay can leave video with missing motion
-samples. Prune keeps a segment if a missing second falls inside it and the
-recorder has readings on both sides within the segment or its ten seconds
-of padding. A gap confined to the padding keeps no extra video. This check
-requires per-second region flags and creates no event or alert. Age and
-storage limits still apply.
 
 `kilix-nvr cameras` shows the effective mode. Motion and continuous cameras
 use their existing `retain_days` (14 on a new camera). Zero disables age

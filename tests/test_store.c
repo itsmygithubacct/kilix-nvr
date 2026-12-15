@@ -565,7 +565,9 @@ static bool test_an_older_store_is_migrated(void)
                        "INSERT INTO event (id, camera, started, ended) "
                        "VALUES (7, 'sample-camera', 1759000000, 1759000030);"
                        "INSERT INTO detection VALUES "
-                       "(7, 1759000010, 'person', 0.75, 1, 2, 3, 4);",
+                       "(7, 1759000010, 'person', 0.75, 1, 2, 3, 4);"
+                       "CREATE TRIGGER review_detection AFTER INSERT ON detection "
+                       "BEGIN SELECT RAISE(ABORT,'old review trigger'); END;",
                        NULL, NULL, NULL) == SQLITE_OK);
     CHECK(sqlite3_close(db) == SQLITE_OK);
 
@@ -580,6 +582,8 @@ static bool test_an_older_store_is_migrated(void)
     /* The columns that did not exist read as their defaults. */
     CHECK(read[0].track == 0);
     CHECK(read[0].zone[0] == '\0');
+    /* Migration replaces the old trigger, even for an existing event. */
+    CHECK(knvr_store_add_detection(store, &read[0]));
     /* And the new table is there to be written to. */
     {
         knvr_object object;
@@ -628,6 +632,156 @@ static bool test_review_severity(void)
     CHECK(knvr_store_events(store, &query, &event, 1, &count) && count == 1);
     CHECK(strcmp(event.severity, "alert") == 0);
     CHECK(strcmp(event.best_label, "person") == 0);
+    knvr_store_close(store);
+    return true;
+}
+
+static bool check_severity(knvr_store *store, int64_t id, const char *value)
+{
+    knvr_event event;
+    CHECK(knvr_store_get_event(store, id, &event));
+    CHECK(strcmp(event.severity, value) == 0);
+    return true;
+}
+
+static bool test_car_repeat_interval(void)
+{
+    knvr_store *store = NULL;
+    knvr_camera policy = {.name = "front", .alert_labels = "person,car",
+                          .car_repeat_seconds = 300};
+    knvr_detection car = {.label = "car", .x = 40, .y = 60, .w = 180, .h = 120,
+                          .zone = "gate", .track = 7, .score = 0.81, .at = NOW};
+    knvr_detection found[3];
+    knvr_query query;
+    knvr_event events[4];
+    size_t count;
+
+    CHECK(fresh(&store));
+    CHECK(knvr_store_event_open_policy(store, &policy, KNVR_TRIGGER_MOTION, car.at, &car.event));
+    CHECK(knvr_store_add_detection(store, &car));
+    CHECK(check_severity(store, car.event, "alert"));
+    int64_t first = car.event;
+    CHECK(knvr_store_event_close(store, first, NOW + 5));
+    CHECK(knvr_store_set_reviewed(store, first, true, NOW + 6));
+    knvr_store_close(store);
+
+    /* A recent alert survives a restart and its review mark. A new track
+     * across events can be the same car in the same parking space. */
+    CHECK(knvr_store_open(&store, STORE));
+    car.at = NOW + 20;
+    car.track++;
+    car.x += 8;
+    CHECK(knvr_store_event_open_policy(store, &policy, KNVR_TRIGGER_MOTION, car.at, &car.event));
+    policy.car_repeat_seconds = 0;
+    CHECK(knvr_store_add_detection(store, &car));
+    car.at++;
+    CHECK(knvr_store_add_detection(store, &car));
+    CHECK(knvr_store_event_close(store, car.event, car.at + 5));
+    CHECK(check_severity(store, car.event, "detection"));
+    CHECK(knvr_store_detections(store, car.event, found, 3, &count) && count == 2);
+    knvr_query_init(&query);
+    query.review_only = true;
+    strcpy(query.severity, "detection");
+    CHECK(knvr_store_events(store, &query, events, 4, &count) && count == 1);
+    CHECK(events[0].id == car.event && events[0].reviewed == 0);
+    CHECK(strcmp(events[0].best_label, "car") == 0);
+
+    /* Opting out applies on the next event and does not seed a cooldown. */
+    car.at = NOW + 200;
+    CHECK(knvr_store_event_open_policy(store, &policy, KNVR_TRIGGER_MOTION, car.at, &car.event));
+    CHECK(knvr_store_add_detection(store, &car));
+    CHECK(check_severity(store, car.event, "alert"));
+    CHECK(knvr_store_event_close(store, car.event, car.at + 1));
+    policy.car_repeat_seconds = 300;
+    car.at = NOW + 299;
+    CHECK(knvr_store_event_open_policy(store, &policy, KNVR_TRIGGER_MOTION, car.at, &car.event));
+    CHECK(knvr_store_add_detection(store, &car));
+    CHECK(check_severity(store, car.event, "detection"));
+    car.at++;
+    CHECK(knvr_store_add_detection(store, &car));
+    CHECK(check_severity(store, car.event, "alert"));
+    CHECK(check_severity(store, first, "alert"));
+
+    /* Retiring events also removes their reference boxes. */
+    knvr_retention rule = {.camera = "front", .days = 1};
+    knvr_prune_result result;
+    CHECK(knvr_store_event_close(store, car.event, car.at + 1));
+    CHECK(knvr_store_prune_age(store, &rule, NOW + 2 * DAY, false, &result));
+    CHECK(result.events_removed == 4u);
+    knvr_store_close(store);
+    sqlite3 *db = NULL;
+    sqlite3_stmt *rows = NULL;
+    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db, "SELECT 1 FROM car_alert", -1, &rows, NULL) == SQLITE_OK);
+    CHECK(sqlite3_step(rows) == SQLITE_DONE);
+    CHECK(sqlite3_finalize(rows) == SQLITE_OK);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+    return true;
+}
+
+static bool test_car_repeat_exceptions(void)
+{
+    /* Every case starts with the same recently alerted car. */
+    for (int i = 0; i < 11; i++) {
+        knvr_store *store = NULL;
+        knvr_camera policy = {.name = "porch", .alert_labels = "car,person",
+                              .alert_zones = "drive,entry", .car_repeat_seconds = 300};
+        knvr_detection car = {.label = "car", .zone = "drive", .at = NOW,
+                              .x = 50, .y = 50, .w = 200, .h = 100, .score = 0.9, .track = 5};
+        CHECK(fresh(&store));
+        CHECK(knvr_store_event_open_policy(store, &policy, KNVR_TRIGGER_MOTION, car.at, &car.event));
+        CHECK(knvr_store_add_detection(store, &car));
+        CHECK(knvr_store_event_close(store, car.event, NOW + 3));
+        if (i == 0) strcpy(policy.name, "side");
+        car.at += 10;
+        CHECK(knvr_store_event_open_policy(store, &policy, KNVR_TRIGGER_MOTION, car.at, &car.event));
+        CHECK(knvr_store_add_detection(store, &car));
+        if (i == 0) {
+            CHECK(check_severity(store, car.event, "alert"));
+            knvr_store_close(store);
+            continue;
+        }
+        CHECK(check_severity(store, car.event, "detection"));
+        car.at++;
+        switch (i) {
+        case 1: strcpy(car.label, "person"); break;
+        case 2: strcpy(car.zone, "entry"); break;
+        case 3: car.x += 17; break;
+        case 4: car.y += 16; car.x += 1; break;
+        case 5: car.track++; break;
+        case 6: car.track = 0; break;
+        case 7: car.w = 0; break;
+        case 8: car.w = 130; car.x += 35; break;
+        case 9: strcpy(car.zone, "road"); car.x += 50; break;
+        case 10: car.w = 140; car.x += 30; break;
+        }
+        CHECK(knvr_store_add_detection(store, &car));
+        CHECK(check_severity(store, car.event, i >= 9 ? "detection" : "alert"));
+        knvr_store_close(store);
+    }
+    return true;
+}
+
+static bool test_moving_between_recent_car_alerts(void)
+{
+    knvr_store *store = NULL;
+    knvr_camera camera = {.name = "front", .alert_labels = "car", .car_repeat_seconds = 300};
+    knvr_detection car = {.label = "car", .x = 0, .y = 12, .w = 220, .h = 100,
+                          .score = 0.85, .track = 4};
+    CHECK(fresh(&store));
+    for (int i = 0; i < 3; i++) {
+        car.at = NOW + 10 * i;
+        car.x = i == 1 ? 25 : 0;
+        CHECK(knvr_store_event_open_policy(store, &camera, KNVR_TRIGGER_MOTION, car.at, &car.event));
+        CHECK(knvr_store_add_detection(store, &car));
+        CHECK(check_severity(store, car.event, i == 2 ? "detection" : "alert"));
+        if (i < 2) CHECK(knvr_store_event_close(store, car.event, car.at + 3));
+    }
+    /* The new box matches a prior alert but the track moved 19 pixels. */
+    car.at++;
+    car.x = 19;
+    CHECK(knvr_store_add_detection(store, &car));
+    CHECK(check_severity(store, car.event, "alert"));
     knvr_store_close(store);
     return true;
 }
@@ -789,36 +943,6 @@ static int trace_prune(sqlite3 *db, char **message, const sqlite3_api_routines *
     (void)message;
     (void)api;
     return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, start_overlapping_prune, NULL);
-}
-
-static bool test_motion_gap(void)
-{
-    knvr_store *store = NULL;
-    sqlite3 *db = NULL;
-    bool gap = true;
-    CHECK(fresh(&store));
-    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && !gap);
-    CHECK(knvr_store_pulse(store, "cam", 90, 0, 0));
-    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && !gap);
-    CHECK(knvr_store_pulse(store, "cam", 111, 0, 0));
-    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 9, &gap) && !gap);
-    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && gap);
-    CHECK(knvr_store_pulse(store, "cam", 100, 0, 0));
-    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && gap);
-    CHECK(knvr_store_pulse(store, "cam", 101, 0, 0));
-    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && !gap);
-    CHECK(!knvr_store_motion_gap(store, "cam", 101, 100, 0, &gap));
-    CHECK(!knvr_store_motion_gap(store, "cam", 100, 101, -1, &gap));
-
-    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
-    CHECK(sqlite3_exec(db, "INSERT INTO pulse(camera,at) VALUES('old',100),('old',102)",
-                       NULL, NULL, NULL) == SQLITE_OK);
-    CHECK(knvr_store_motion_gap(store, "old", 100, 102, 0, &gap) && !gap);
-    CHECK(sqlite3_exec(db, "DROP TABLE pulse", NULL, NULL, NULL) == SQLITE_OK);
-    CHECK(!knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap));
-    sqlite3_close(db);
-    knvr_store_close(store);
-    return true;
 }
 
 static bool test_pulse_expiry(void)
@@ -994,7 +1118,6 @@ main(void)
 {
     static const test_case tests[] = {
         {"pulse expiry across batches", test_pulse_expiry},
-        {"gaps between motion samples", test_motion_gap},
         {"test_concurrent_cap", test_concurrent_cap},
         {"test_retained_identity", test_retained_identity},
         {"test_read_status", test_read_status},
@@ -1016,6 +1139,9 @@ main(void)
         {"detections carry their track",
          test_detections_carry_their_track},
         {"review severity and zone membership", test_review_severity},
+        {"car alert repeat interval", test_car_repeat_interval},
+        {"car alert exceptions", test_car_repeat_exceptions},
+        {"movement between car alerts", test_moving_between_recent_car_alerts},
         {"review state", test_review_state},
         {"an older store is migrated", test_an_older_store_is_migrated},
         {"snapshots expire on their own clock",

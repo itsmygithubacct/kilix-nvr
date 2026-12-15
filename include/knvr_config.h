@@ -73,6 +73,7 @@ typedef struct knvr_camera {
     char alert_labels[192];
     char alert_zones[192];
     char detection_labels[192];
+    int car_repeat_seconds; /* same-position car alerts, zero disables filtering */
 
     /* Mask painted with kilix-mask, or empty for none.  Relative to the
      * config directory, so a data directory stays movable. */

@@ -97,6 +97,31 @@ The camera wall marks alerts on event cards, and the terminal review and
 event lists show severity. Existing events use the default person/car rule
 during migration.
 
+### Repeat car alerts
+
+To reduce alerts for cars parked in the same spot, set a repeat interval on
+the camera and reload the recorder. For example, the following setting uses
+five minutes.
+
+```sh
+kilix-nvr set front car_repeat_seconds=300
+```
+
+The interval accepts 0 to 3600 seconds. Zero is the default and disables
+this filter. A repeated car observation still appears in the event data.
+The event stays a detection, subject to the usual detection review filters.
+Recordings, motion masks and tracked objects are unchanged.
+
+The filter compares tracked car boxes in the same zone on the same camera.
+It requires at least 70% intersection over union and centers within 16 pixels
+of a car that raised an alert during the interval. It also checks the current
+track against the first car box of this event, with the same overlap and an
+18-pixel limit. Distances use the detection image. A new track within the
+event, movement outside those limits or another qualifying label can still
+raise an alert. Repeats do not reset the timer. The recorder compares
+positions, so another car occupying the same spot within the interval can
+look like a repeat.
+
 ### Reviewed and new
 
 Every alert and detection starts new and stays new until someone marks it

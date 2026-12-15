@@ -944,7 +944,9 @@ static bool sweep_camera(knvr_store *store, const knvr_camera *camera, int64_t n
         if (!aged_out(camera, segment, now)) {
             bool keep = true;
 
-            /* Inside the age window, apply the camera's activity filter. */
+            /* Inside the age window, the retain mode decides: "all"
+             * keeps everything, "motion" and "active_objects" keep a
+             * segment only if that happened while it was recording. */
             if (store == NULL || strcmp(mode, "all") == 0 || end > now - settle ||
                 start > end) {
                 continue;
@@ -952,13 +954,6 @@ static bool sweep_camera(knvr_store *store, const knvr_camera *camera, int64_t n
             if (!knvr_store_segment_activity(store, camera->name, start - PREROLL_SECONDS,
                                              end + PREROLL_SECONDS,
                                              strcmp(mode, "active_objects") == 0, &keep)) {
-                ok = false;
-                break;
-            }
-            /* A missing reading cannot establish that a recorded
-             * second was quiet. Keep its video without claiming motion. */
-            if (!keep && strcmp(mode, "motion") == 0 &&
-                !knvr_store_motion_gap(store, camera->name, start, end, PREROLL_SECONDS, &keep)) {
                 ok = false;
                 break;
             }
