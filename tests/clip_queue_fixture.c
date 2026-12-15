@@ -52,8 +52,13 @@ int __wrap_nanosleep(const struct timespec *req, struct timespec *remaining)
         if (getenv("FIXTURE_FAIRNESS") != NULL)
             (void)__real_nanosleep(&(struct timespec){0, 5000000}, NULL);
         tick++;
-        /* Leave one clip queued and a second event open. */
-        if (tick == 10 && getenv("FIXTURE_POWER_CUT")) _Exit(72);
+        if (tick == 1 && getenv("FIXTURE_EARLY_CUT")) _Exit(72);
+        /* The test releases us after it sees the final completed second
+         * on disk. Leave one clip queued and a second event open. */
+        if (tick == 10 && getenv("FIXTURE_POWER_CUT")) {
+            if (getchar() == EOF) _Exit(73);
+            _Exit(72);
+        }
         return 0;
     }
     return __real_nanosleep(req, remaining);

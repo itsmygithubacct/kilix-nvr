@@ -107,11 +107,14 @@ test_stale_events_are_closed(void)
     CHECK(fresh(&store));
     CHECK(knvr_store_event_open(store, "a", KNVR_TRIGGER_MOTION, NOW, &id));
     CHECK(knvr_store_event_open(store, "b", KNVR_TRIGGER_MOTION, NOW, &id));
-    CHECK(knvr_store_close_stale(store, "", NOW + 5));
+    /* No pulse survived for either event. Only one has later evidence. */
+    knvr_detection detection = {.label = "car", .event = id, .at = NOW + 4};
+    CHECK(knvr_store_add_detection(store, &detection));
+    CHECK(knvr_store_close_stale(store, "", NOW + DAY));
     CHECK(knvr_store_events(store, NULL, events, 8u, &count));
     CHECK(count == 2u);
     for (size_t i = 0u; i < count; i++) {
-        CHECK(events[i].ended == NOW + 5);
+        CHECK(events[i].ended == (events[i].id == id ? NOW + 4 : NOW + 1));
     }
     knvr_store_close(store);
     return true;

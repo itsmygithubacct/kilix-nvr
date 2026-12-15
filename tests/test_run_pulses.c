@@ -29,6 +29,7 @@ static sqlite3_vfs counting;
 static sqlite3_vfs *real_vfs;
 static int syncs;
 static int sync_delay_ms;
+static atomic_bool hold_sync, in_sync;
 static struct {
     const sqlite3_io_methods *real;
     sqlite3_io_methods wrapped;
@@ -52,6 +53,15 @@ static int counted_sync(sqlite3_file *file, int flags)
     const sqlite3_io_methods *real = real_methods(file->pMethods);
 
     syncs++;
+    if (atomic_load(&hold_sync)) {
+        const int64_t deadline = monotonic_ms() + 5000;
+
+        atomic_store(&in_sync, true);
+        while (atomic_load(&hold_sync) && monotonic_ms() < deadline) {
+            (void)nanosleep(&(struct timespec){0, 1000000L}, NULL);
+        }
+        atomic_store(&in_sync, false);
+    }
     if (sync_delay_ms > 0) {
         const struct timespec pause = {0, sync_delay_ms * 1000000L};
         (void)nanosleep(&pause, NULL);
@@ -128,6 +138,10 @@ static bool test_completed_seconds_share_one_commit(void)
     (void)remove(STORE);
     CHECK(knvr_store_open(&store, STORE));
 
+    /* A failed second open must keep the original connection usable. */
+    pulse_writer writer = {0};
+    CHECK(!start_pulses(&writer, store, "build/test-run-pulses.db/missing"));
+
     /* What one pulse committed on its own costs. */
     before = syncs;
     CHECK(knvr_store_pulse(store, "reference", second - 10, 0.0f, 0.0f));
@@ -152,7 +166,7 @@ static bool test_completed_seconds_share_one_commit(void)
     CHECK(elapsed_ms(started) < SYNC_DELAY_MS);
 
     /* Then the pass commits all of them together. */
-    flush_pulses(runs, CAMERAS, store);
+    flush_pulses(runs, CAMERAS, &writer);
     CHECK(syncs - before == one_commit);
     for (int i = 0; i < CAMERAS; i++) {
         CHECK(motion_at(store, runs[i].name, second, &motion));
@@ -162,7 +176,7 @@ static bool test_completed_seconds_share_one_commit(void)
 
     /* Nothing staged, nothing written. */
     before = syncs;
-    flush_pulses(runs, CAMERAS, store);
+    flush_pulses(runs, CAMERAS, &writer);
     CHECK(syncs == before);
 
     /* A camera that completes two seconds before the pass ends loses
@@ -171,12 +185,13 @@ static bool test_completed_seconds_share_one_commit(void)
     write_pulse(&runs[0], store, second + 1, 0.3f, 0.0f, false);
     write_pulse(&runs[0], store, second + 2, 0.4f, 0.0f, false);
     write_pulse(&runs[0], store, second + 3, 0.0f, 0.0f, false);
-    flush_pulses(runs, CAMERAS, store);
+    flush_pulses(runs, CAMERAS, &writer);
     CHECK(motion_at(store, "cam1", second + 1, &motion));
     CHECK(motion > 0.299f && motion < 0.301f);
     CHECK(motion_at(store, "cam1", second + 2, &motion));
     CHECK(motion > 0.399f && motion < 0.401f);
 
+    stop_pulses(&writer);
     knvr_store_close(store);
     (void)remove(STORE);
     return true;
@@ -232,11 +247,71 @@ static bool test_region_motion_survives_the_batch(void)
     write_pulse(&runs[1], store, second, 0.3f, 0.0f, false);
     write_pulse(&runs[0], store, second + 1, 0.0f, 0.0f, false);
     write_pulse(&runs[1], store, second + 1, 0.0f, 0.0f, false);
-    flush_pulses(runs, 2u, store);
+    pulse_writer writer = {.store = store};
+    flush_pulses(runs, 2u, &writer);
     CHECK(knvr_store_segment_activity(store, "inside", second, second, false, &keep));
     CHECK(keep);
     CHECK(knvr_store_segment_activity(store, "masked", second, second, false, &keep));
     CHECK(!keep);
+    knvr_store_close(store);
+    (void)remove(STORE);
+    return true;
+}
+
+/* Delay the real WAL sync, then fill every remaining slot while that
+ * first transaction is still in progress. After shutdown, all seconds
+ * and the region decisions must be readable on the original connection. */
+static bool test_slow_sync_keeps_accepting_seconds(void)
+{
+    static camera_run runs[CAMERAS];
+    const int64_t first = 1760000200;
+    const int seconds = PULSE_CAPACITY / CAMERAS;
+    knvr_store *store = NULL;
+    pulse_writer writer = {0};
+    bool keep = false;
+
+    if (!sqlite3_threadsafe()) return true;
+    (void)remove(STORE);
+    CHECK(knvr_store_open(&store, STORE));
+    CHECK(start_pulses(&writer, store, STORE));
+    (void)memset(runs, 0, sizeof(runs));
+    atomic_store(&hold_sync, true);
+    for (int i = 0; i < CAMERAS; i++) {
+        (void)snprintf(runs[i].name, sizeof(runs[i].name), "cam%d", i);
+        write_pulse(&runs[i], store, first, 0.25f, 0.5f, i == 0);
+    }
+    for (int s = 1; s <= seconds; s++) {
+        for (int i = 0; i < CAMERAS; i++) {
+            write_pulse(&runs[i], store, first + s, 0.75f, 0.125f, i == 0);
+        }
+        flush_pulses(runs, CAMERAS, &writer);
+        if (s == 1) {
+            const int64_t deadline = monotonic_ms() + 5000;
+
+            while (!atomic_load(&in_sync) && monotonic_ms() < deadline) {
+                (void)nanosleep(&(struct timespec){0, 1000000L}, NULL);
+            }
+        }
+    }
+    pthread_mutex_lock(&writer.mutex);
+    const bool filled = writer.queued == PULSE_CAPACITY && atomic_load(&in_sync);
+    pthread_mutex_unlock(&writer.mutex);
+    atomic_store(&hold_sync, false);
+    stop_pulses(&writer);
+    CHECK(filled);
+    for (int i = 0; i < CAMERAS; i++) {
+        knvr_pulse samples[PULSE_CAPACITY / CAMERAS];
+
+        CHECK(knvr_store_pulse_series(store, runs[i].name, first, first + seconds,
+                                      samples, (size_t)seconds));
+        for (int s = 0; s < seconds; s++) {
+            CHECK(samples[s].motion == (s == 0 ? 0.25f : 0.75f));
+            CHECK(samples[s].audio == (s == 0 ? 0.5f : 0.125f));
+        }
+        CHECK(knvr_store_segment_activity(store, runs[i].name, first, first + seconds,
+                                          false, &keep));
+        CHECK(keep == (i == 0));
+    }
     knvr_store_close(store);
     (void)remove(STORE);
     return true;
@@ -250,6 +325,8 @@ int main(void)
     } tests[] = {
         {"completed seconds share one commit",
          test_completed_seconds_share_one_commit},
+        {"the next seconds can queue during a slow sync",
+         test_slow_sync_keeps_accepting_seconds},
         {"a batch merges with what is stored",
          test_a_batch_merges_with_what_is_stored},
         {"region motion survives the batch",

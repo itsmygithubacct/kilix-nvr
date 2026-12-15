@@ -117,7 +117,19 @@ bool knvr_paths_state_file(char *out, size_t size, const char *leaf)
 
 bool knvr_paths_state_db(char *out, size_t size, const char *leaf)
 {
+    struct stat info;
+    int fd;
+
     if (!knvr_paths_state_file(out, size, leaf)) return false;
-    int fd = open(out, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    return fd >= 0 && close(fd) == 0;
+    /* Closing any descriptor for an existing database releases this
+     * process's POSIX record locks, including those held by SQLite on
+     * another connection. Only open a file here when creating it. */
+    fd = open(out, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) return close(fd) == 0;
+    if (errno != EEXIST || stat(out, &info) != 0) return false;
+    if (S_ISDIR(info.st_mode)) {
+        errno = EISDIR;
+        return false;
+    }
+    return access(out, R_OK | W_OK) == 0;
 }

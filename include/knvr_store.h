@@ -139,8 +139,8 @@ bool knvr_store_event_touch(knvr_store *store, int64_t event_id);
 bool knvr_store_event_close(
     knvr_store *store, int64_t event_id, int64_t at);
 
-/* Close interrupted events at the last recorded activity. The restart
- * time is the upper bound and the fallback for stores without samples. */
+/* Close interrupted events at the last recorded activity, bounded by
+ * the restart time. With no later evidence, keep the opening second. */
 bool knvr_store_close_stale(knvr_store *store, const char *camera,
                             int64_t at);
 

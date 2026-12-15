@@ -53,6 +53,15 @@ the luma plane of a frame that is already in memory; inference is milliseconds.
 Running the second only when the first finds something bounds the cost by how
 much actually happens rather than by camera count times frame rate.
 
+**Saving activity.** Once a second, the recorder hands the camera peaks
+and region flags to a writer with its own database connection. This lets
+the next frame reach the live view while the activity transaction commits.
+The queue holds up to 128 camera seconds, including the rows being written.
+The recorder waits for space when the queue fills and drains it on a clean
+shutdown. A failed batch gets one retry. If the worker cannot start, the
+recorder writes the batches directly. A power loss can discard activity
+still waiting to commit. Recovery uses the observations that reached disk.
+
 **Saving event images.** A single writer saves copies of frames while the
 recorder keeps stepping the cameras. The first still stays unmarked. A
 higher scoring detection can replace a waiting snapshot for the same event.

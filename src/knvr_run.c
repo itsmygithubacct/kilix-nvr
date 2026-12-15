@@ -2,8 +2,8 @@
  * Every camera at once, until told to stop.
  *
  * One pipeline per camera. The recorder thread steps every camera and
- * owns the event store. Inference, image writes and clip scans run in
- * workers while the next camera takes its turn.
+ * owns the event connection. Workers handle inference, image writes,
+ * activity history and clip scans while the next camera takes its turn.
  *
  * `watch` is this with one camera and the commentary turned on.  Two
  * recorders that drift apart is the failure this family is arranged to
@@ -35,6 +35,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sqlite3.h>
 #include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -783,41 +784,144 @@ static void write_pulse(camera_run *run, knvr_store *store, int64_t now,
     run->has_regions |= has_regions;
 }
 
-/*
- * Commit every camera's staged second together, once per pass: one WAL
- * sync for all of them rather than one each.  A failure is reported when
- * it starts and when it clears, not once per second.
- */
-static void flush_pulses(camera_run *runs, size_t count, knvr_store *store)
-{
-    static bool failing;
-    knvr_pulse_row rows[32];
-    size_t used = 0u;
-    bool ok = true;
+/* Activity has its own connection. A WAL sync or checkpoint can take
+ * several camera passes. Keep the in-flight rows in the queue until the
+ * write returns, and wait for space only at the limit. The names point
+ * into runs[] and stay fixed from camera startup through the final join. */
+#define PULSE_BATCH 32u
+#define PULSE_CAPACITY (4u * PULSE_BATCH)
 
-    for (size_t i = 0u; i <= count; i++) {
-        if (i < count && runs[i].pulse_staged) {
-            rows[used].camera = runs[i].name;
-            rows[used].pulse = runs[i].staged;
-            rows[used].has_regions = runs[i].staged_regions;
-            used++;
-            runs[i].pulse_staged = false;
-        }
-        if (used == sizeof(rows) / sizeof(rows[0]) ||
-            (i == count && used > 0u)) {
-            ok = knvr_store_pulses(store, rows, used) && ok;
-            used = 0u;
-        }
-    }
-    if (!ok && !failing) {
-        const char *error = knvr_store_error(store);
+typedef struct pulse_writer {
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    pthread_t thread;
+    knvr_store *store;
+    knvr_pulse_row rows[PULSE_CAPACITY];
+    size_t queued;
+    bool active, closing, failing;
+} pulse_writer;
+
+static bool commit_pulses(pulse_writer *writer, const knvr_pulse_row *rows,
+                          size_t count)
+{
+    const bool ok = knvr_store_pulses(writer->store, rows, count);
+
+    if (!ok && !writer->failing) {
+        const char *error = knvr_store_error(writer->store);
 
         (void)fprintf(stderr, "kilix-nvr: cannot record activity: %s\n",
                       error != NULL ? error : "unknown error");
-    } else if (ok && failing) {
+    } else if (ok && writer->failing) {
         (void)fprintf(stderr, "kilix-nvr: recording activity again\n");
     }
-    failing = !ok;
+    writer->failing = !ok;
+    return ok;
+}
+
+static void *write_pulses(void *arg)
+{
+    pulse_writer *writer = arg;
+
+    pthread_mutex_lock(&writer->mutex);
+    for (;;) {
+        while (writer->queued == 0u && !writer->closing) {
+            pthread_cond_wait(&writer->changed, &writer->mutex);
+        }
+        if (writer->queued == 0u) break;
+        const size_t count = writer->queued;
+
+        /* The producer can append while SQLite reads the prefix. */
+        pthread_mutex_unlock(&writer->mutex);
+        if (!commit_pulses(writer, writer->rows, count)) {
+            /* A concurrent writer can outlast the busy timeout. Retrying
+             * once is safe because each camera second merges by peak. */
+            (void)commit_pulses(writer, writer->rows, count);
+        }
+        pthread_mutex_lock(&writer->mutex);
+        writer->queued -= count;
+        if (writer->queued > 0u) {
+            memmove(writer->rows, writer->rows + count,
+                    writer->queued * sizeof(*writer->rows));
+        }
+        pthread_cond_signal(&writer->changed);
+    }
+    pthread_mutex_unlock(&writer->mutex);
+    return NULL;
+}
+
+/* If a second connection or the worker is unavailable the caller
+ * continues committing each pass on its original connection. */
+static bool start_pulses(pulse_writer *writer, knvr_store *store,
+                         const char *path)
+{
+    writer->store = store;
+    if (!sqlite3_threadsafe() || pthread_mutex_init(&writer->mutex, NULL) != 0)
+        return false;
+    if (pthread_cond_init(&writer->changed, NULL) == 0) {
+        if (knvr_store_open(&writer->store, path)) {
+            if (pthread_create(&writer->thread, NULL, write_pulses, writer) == 0) {
+                writer->active = true;
+                return true;
+            }
+            knvr_store_close(writer->store);
+        }
+        writer->store = store;
+        pthread_cond_destroy(&writer->changed);
+    }
+    pthread_mutex_destroy(&writer->mutex);
+    return false;
+}
+
+static void stop_pulses(pulse_writer *writer)
+{
+    if (!writer->active) return;
+    pthread_mutex_lock(&writer->mutex);
+    writer->closing = true;
+    pthread_cond_signal(&writer->changed);
+    pthread_mutex_unlock(&writer->mutex);
+    (void)pthread_join(writer->thread, NULL);
+    knvr_store_close(writer->store);
+    writer->active = false;
+    writer->store = NULL;
+    pthread_cond_destroy(&writer->changed);
+    pthread_mutex_destroy(&writer->mutex);
+}
+
+static void submit_pulses(pulse_writer *writer, const knvr_pulse_row *rows,
+                          size_t count)
+{
+    if (!writer->active) {
+        (void)commit_pulses(writer, rows, count);
+        return;
+    }
+    pthread_mutex_lock(&writer->mutex);
+    while (count > PULSE_CAPACITY - writer->queued) {
+        pthread_cond_wait(&writer->changed, &writer->mutex);
+    }
+    memcpy(writer->rows + writer->queued, rows, count * sizeof(*rows));
+    writer->queued += count;
+    pthread_cond_signal(&writer->changed);
+    pthread_mutex_unlock(&writer->mutex);
+}
+
+static void flush_pulses(camera_run *runs, size_t count, pulse_writer *writer)
+{
+    knvr_pulse_row rows[PULSE_BATCH];
+    size_t used = 0u;
+
+    for (size_t i = 0u; i < count; i++) {
+        if (!runs[i].pulse_staged) continue;
+        rows[used].camera = runs[i].name;
+        rows[used].pulse = runs[i].staged;
+        rows[used].has_regions = runs[i].staged_regions;
+        used++;
+        runs[i].pulse_staged = false;
+        if (used == PULSE_BATCH) {
+            submit_pulses(writer, rows, used);
+            used = 0u;
+        }
+    }
+    if (used) submit_pulses(writer, rows, used);
 }
 
 /* A slow disk must not stop the other cameras while a still or a better
@@ -1876,6 +1980,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
     camera_run *waiting = NULL;
     detector_job job = {0};
     image_writer images = {0};
+    pulse_writer pulses = {0};
     size_t turn = 0u;
     knvr_relay relay = {.fd = -1};
     int result = 0;
@@ -2002,6 +2107,9 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
         free(names);
     }
 
+    if (!start_pulses(&pulses, store, NULL)) {
+        (void)fprintf(stderr, "kilix-nvr: recording activity on the camera thread\n");
+    }
     deadline = options->seconds > 0 ? time(NULL) + options->seconds : 0;
     while (!stop_requested) {
         struct timespec pause = {0, 20 * 1000 * 1000};
@@ -2088,7 +2196,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
                 turn = (i + 1u) % count;
             }
         }
-        flush_pulses(runs, count, store);
+        flush_pulses(runs, count, &pulses);
         (void)nanosleep(&pause, NULL);
     }
     if (job.active) {
@@ -2106,7 +2214,8 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
             stage_pulse(&runs[i], store);
         }
     }
-    flush_pulses(runs, count, store);
+    flush_pulses(runs, count, &pulses);
+    stop_pulses(&pulses);
     for (size_t i = 0u; i < count; i++) {
         knvr_watch_stats stats;
 

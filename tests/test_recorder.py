@@ -110,6 +110,30 @@ dark = bytes"""))
         self.assertEqual((self.root / "cam1").read_text(), "1 explode")
         self.assertEqual((self.root / "cam2").read_text(), "2 normal")
 
+    def test_activity_reaches_reopened_readers(self):
+        self.command("set", "cam1", "record=off", "detect=off")
+        self.command("events")
+        database = self.nvr / "state/events.db"
+        with subprocess.Popen([BINARY, "run", "--no-publish"], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
+            try:
+                deadline = time.monotonic() + 10 * TIME_SCALE
+                while run.poll() is None and time.monotonic() < deadline:
+                    # Each view opens and closes its own connection. If
+                    # the recorder dropped its locks, a reader can retire
+                    # the WAL while the recorder is still writing to it.
+                    with database_connection(database) as db:
+                        seconds = db.execute("SELECT count(*) FROM pulse WHERE camera='cam1'").fetchone()[0]
+                    if seconds >= 3:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("fresh connections stopped seeing new camera activity")
+            finally:
+                run.terminate()
+                _, errors = run.communicate(timeout=10)
+            self.assertEqual(run.returncode, 0, errors)
+
     def test_stills_from_motion_without_inference(self):
         self.command("set", "cam1", "record=stills", "detect=off")
         self.command("run", "--no-publish", "--seconds", "2")
@@ -522,13 +546,27 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
     def test_restart_recovers_queued_and_open_clips_once(self):
         self.command("set", "cam1", "record=clips")
         args = [BINARY.with_name("clip-queue-fixture"), "run", "--no-publish", "--seconds", "12"]
-        crashed = subprocess.run(args, env={**self.env, "FIXTURE_POWER_CUT": "1"},
-                                 capture_output=True, timeout=10)
-        self.assertEqual(crashed.returncode, 72, crashed.stderr)
-        with database_connection(self.nvr / "state/events.db") as db:
+        self.command("events")
+        with database_connection(self.nvr / "state/events.db") as db, subprocess.Popen(
+                args, env={**self.env, "FIXTURE_POWER_CUT": "1"}, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as crashed:
+            deadline = time.monotonic() + 10 * TIME_SCALE
+            try:
+                while crashed.poll() is None and time.monotonic() < deadline:
+                    last = db.execute("SELECT max(at) FROM pulse WHERE camera='cam1'").fetchone()[0]
+                    if last == 1700000008:
+                        break
+                    time.sleep(.01)
+                else:
+                    self.fail("last completed second did not reach disk")
+                _, errors = crashed.communicate(input=b"x", timeout=10)
+                self.assertEqual(crashed.returncode, 72, errors)
+            finally:
+                if crashed.poll() is None:
+                    crashed.kill()
+                    crashed.communicate()
             self.assertEqual(db.execute("SELECT started,ended FROM event ORDER BY id").fetchall(),
                              [(1700000000, 1700000005), (1700000007, 0)])
-            last = db.execute("SELECT max(at) FROM pulse WHERE camera='cam1'").fetchone()[0]
         for count in (2, 0):
             run = subprocess.run(args, env={**self.env, "FIXTURE_RECOVERY": "1",
                                             "FIXTURE_STALLED_VIDEO": "1"},
@@ -538,6 +576,25 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
                                  [(1700000005,), (last + 1,)])
                 self.assertEqual(db.execute("SELECT event,kind FROM media ORDER BY event").fetchall(),
                                  [(1, "clip"), (2, "clip")])
+            self.assertEqual(run.stderr.count("recovered cut"), count)
+
+    def test_restart_before_first_activity_sample_excludes_downtime(self):
+        self.command("set", "cam1", "record=clips")
+        args = [BINARY.with_name("clip-queue-fixture"), "run", "--no-publish", "--seconds", "12"]
+        crashed = subprocess.run(args, env={**self.env, "FIXTURE_EARLY_CUT": "1"},
+                                 capture_output=True, timeout=10)
+        self.assertEqual(crashed.returncode, 72, crashed.stderr)
+        with database_connection(self.nvr / "state/events.db") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM pulse").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT started,ended FROM event").fetchall(),
+                             [(1700000000, 0)])
+        for count in (1, 0):
+            run = subprocess.run(args, env={**self.env, "FIXTURE_RECOVERY": "1",
+                                            "FIXTURE_STALLED_VIDEO": "1"},
+                                 text=True, capture_output=True, check=True, timeout=10)
+            with database_connection(self.nvr / "state/events.db") as db:
+                self.assertEqual(db.execute("SELECT ended FROM event").fetchall(), [(1700000001,)])
+                self.assertEqual(db.execute("SELECT event,kind FROM media").fetchall(), [(1, "clip")])
             self.assertEqual(run.stderr.count("recovered cut"), count)
 
     def test_pending_clip_scans_are_independent_of_frame_rate(self):

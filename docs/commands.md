@@ -61,8 +61,9 @@ these recordings. A manual cut still requires the end of the event.
 Neither mode joins footage across a gap inside an event.
 
 If recording stops unexpectedly, the next start closes interrupted events
-using the last saved camera second and any later detections. When no
-activity samples survived, the restart time is the fallback. In clips mode
+using the last saved camera second and any later detections. If the
+recorder stopped before it saved any activity, recovery keeps the
+opening second and any later observations. In clips mode
 the recorder also resumes outstanding cuts, including events that were
 waiting for a segment to close. A saved clip or partial clip completes the
 request. Recovery still needs the original footage.

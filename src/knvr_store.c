@@ -514,13 +514,14 @@ bool knvr_store_close_stale(knvr_store *store, const char *camera, int64_t at)
     if (store == NULL) {
         return false;
     }
-    /* Each committed pulse covers one complete second. A detection can
-     * already be durable while the next pulse is still in memory. */
+    /* Each committed pulse covers one complete second. A crash may leave
+     * the entire batch in memory. In that case the opening second and
+     * any saved observations are the only evidence of activity. */
     if (sqlite3_prepare_v2(
             store->db,
             "UPDATE event SET ended = MAX(started, MIN(?2, MAX("
             " COALESCE((SELECT MAX(at)+1 FROM pulse WHERE camera=event.camera "
-            "           AND at BETWEEN event.started-1 AND ?2), ?2),"
+            "           AND at BETWEEN event.started AND ?2), 0),"
             " started+1,"
             " COALESCE((SELECT MAX(at) FROM detection WHERE event=event.id),0),"
             " COALESCE((SELECT MAX(last_seen) FROM object WHERE event=event.id),0),"
