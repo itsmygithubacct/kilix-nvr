@@ -1,12 +1,9 @@
 /*
  * Every camera at once, until told to stop.
  *
- * One pipeline per camera, all in one process and all in one loop: a
- * camera that is quiet costs a borrow that returns nothing, and a camera
- * that is busy costs what it always cost.  Nothing here is threaded,
- * because the expensive things - decoding and inference - already are
- * their own processes, and the arithmetic between them is not what makes
- * a recorder slow.
+ * One pipeline per camera. The recorder thread steps every camera and
+ * owns the event store. Inference, image writes and clip scans run in
+ * workers while the next camera takes its turn.
  *
  * `watch` is this with one camera and the commentary turned on.  Two
  * recorders that drift apart is the failure this family is arranged to
@@ -80,7 +77,18 @@ static void on_signal(int signal_number)
     stop_requested = 1;
 }
 
+typedef struct image_writer image_writer;
+
+typedef struct clip_check {
+    pthread_t thread;
+    knvr_event event;
+    int64_t now;
+    bool active, ready;
+    atomic_bool finished;
+} clip_check;
+
 typedef struct camera_run {
+    image_writer *images;
     char name[KNVR_NAME_MAX];
     knvr_camera policy;
     knvr_watch *watch;
@@ -188,6 +196,7 @@ typedef struct camera_run {
     size_t clip_queued;
     int64_t resume_after;  /* Last recovered event, or -1 after the startup backlog. */
     int64_t clip_check_ms;
+    clip_check check;
     uint32_t clips_cut;
     uint32_t clips_dropped;
 
@@ -711,18 +720,28 @@ bool knvr_run_publish_frame(krtsp_frame *ring, const uint8_t *frame)
 static bool write_ppm(const char *path, const uint8_t *bgra, int width,
                       int height)
 {
-    FILE *file = fopen(path, "wb");
+    char temporary[KNVR_PATH_MAX + 4];
+    int n = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
+    FILE *file;
 
+    if (n <= 0 || (size_t)n >= sizeof(temporary)) return false;
+    /* A clip worker or a reconnect can start during this write. */
+    file = fopen(temporary, "wbe");
     if (file == NULL) {
         return false;
     }
     (void)fprintf(file, "P6\n%d %d\n255\n", width, height);
-    for (int i = 0; i < width * height; i++) {
+    for (size_t i = 0; i < (size_t)width * (size_t)height; i++) {
         (void)fputc(bgra[i * 4 + 2], file);
         (void)fputc(bgra[i * 4 + 1], file);
         (void)fputc(bgra[i * 4 + 0], file);
     }
-    return fclose(file) == 0;
+    const bool ok = !ferror(file);
+    if (fclose(file) != 0 || !ok || rename(temporary, path) != 0) {
+        (void)remove(temporary);
+        return false;
+    }
+    return true;
 }
 
 /*
@@ -801,88 +820,183 @@ static void flush_pulses(camera_run *runs, size_t count, knvr_store *store)
     failing = !ok;
 }
 
-static void save_still(knvr_store *store, camera_run *run,
-                       int64_t event, bool *saved, const uint8_t *frame)
-{
-    char directory[KNVR_PATH_MAX];
-    char path[KNVR_PATH_MAX];
+/* A slow disk must not stop the other cameras while a still or a better
+ * snapshot is being saved. Only the writer owns the copied pixels. The
+ * recorder thread owns the queue, the event state and the database. */
+#define IMAGE_QUEUE_MAX 16
 
-    /* One per event, not one per detection: twenty stills of the same
-     * person crossing the same yard is a directory nobody reads. */
-    if (*saved || event == 0) {
-        return;
+typedef struct image_job {
+    camera_run *owner;
+    knvr_snapshot shot;
+    char still[KNVR_PATH_MAX];
+    bool want_still;
+    bool wrote_still;
+    bool wrote_snapshot;
+    int width, height;
+    size_t count, best;
+    kod_box boxes[KOD_BOX_MAX];
+    atomic_bool finished;
+    uint8_t pixels[];
+} image_job;
+
+struct image_writer {
+    image_job *jobs[IMAGE_QUEUE_MAX];
+    size_t count;
+    pthread_t thread;
+    bool running;
+};
+
+static void *write_images(void *arg)
+{
+    image_job *job = arg;
+    knvr_snapshot *shot = &job->shot;
+    char directory[KNVR_PATH_MAX];
+
+    /* The event's first picture has no overlays. Draw on the private
+     * copy only after writing it, even when both use the same frame. */
+    if (job->want_still && knvr_paths_subdir(directory, sizeof(directory), "media")) {
+        int n = snprintf(job->still, sizeof(job->still), "%s/%s-%lld.ppm",
+                         directory, shot->camera, (long long)shot->event);
+
+        if (n > 0 && (size_t)n < sizeof(job->still)) {
+            job->wrote_still = write_ppm(job->still, job->pixels, job->width, job->height);
+        }
     }
-    if (!knvr_paths_subdir(directory, sizeof(directory), "media")) {
-        return;
+    if (job->count && knvr_paths_subdir(directory, sizeof(directory), "snapshots")) {
+        int n = snprintf(shot->path, sizeof(shot->path), "%s/%s-%lld.png",
+                         directory, shot->camera, (long long)shot->event);
+
+        for (size_t i = 0; i < job->count; i++) {
+            const knvr_detection_box box = knvr_detect_from(&job->boxes[i]);
+
+            knvr_png_draw_rect(job->pixels, job->width, job->height, box.x, box.y, box.w, box.h,
+                               2, i == job->best ? 0x30e070u : 0xe0c030u);
+        }
+        if (n > 0 && (size_t)n < sizeof(shot->path)) {
+            job->wrote_snapshot = knvr_png_write_bgra(shot->path, job->pixels,
+                                                      job->width, job->height);
+        }
     }
-    if (snprintf(path, sizeof(path), "%s/%s-%lld.ppm", directory, run->name,
-                 (long long)event) < 0) {
-        return;
+    atomic_store(&job->finished, true);
+    return NULL;
+}
+
+static void register_images(image_writer *writer, knvr_store *store)
+{
+    image_job *job = writer->jobs[0];
+    camera_run *run = job->owner;
+    const int64_t event = job->shot.event;
+
+    /* The event may have closed or the next one may already be open.
+     * Remember a successful save only for its original event. */
+    if (job->want_still && job->wrote_still &&
+        knvr_store_add_media(store, event, "still", job->still)) {
+        if (run->event_id == event) run->still_saved = true;
+        if (run->offered_event == event) run->offered_still_saved = true;
+    } else if (job->want_still) {
+        fprintf(stderr, "kilix-nvr: cannot save still for event %lld\n", (long long)event);
     }
-    if (write_ppm(path, frame, knvr_watch_width(run->watch),
-                  knvr_watch_height(run->watch))) {
-        (void)knvr_store_add_media(store, event, "still", path);
-        *saved = true;
+    if (job->count && job->wrote_snapshot && knvr_store_put_snapshot(store, &job->shot)) {
+        if (run->event_id == event) run->snapshot_score = job->shot.score;
+        if (run->offered_event == event) run->offered_snapshot_score = job->shot.score;
+    } else if (job->count) {
+        fprintf(stderr, "kilix-nvr: cannot save snapshot for event %lld\n", (long long)event);
+    }
+    free(job);
+    writer->count--;
+    memmove(writer->jobs, writer->jobs + 1, writer->count * sizeof(writer->jobs[0]));
+}
+
+/* Register a finished file before another update can replace it. Wait
+ * only when draining at shutdown or making room in a full queue. */
+static void images_step(image_writer *writer, knvr_store *store, bool wait)
+{
+    if (writer->running) {
+        if (!wait && !atomic_load(&writer->jobs[0]->finished)) return;
+        (void)pthread_join(writer->thread, NULL);
+        writer->running = false;
+        register_images(writer, store);
+    }
+    while (writer->count) {
+        if (pthread_create(&writer->thread, NULL, write_images, writer->jobs[0]) == 0) {
+            writer->running = true;
+            return;
+        }
+        /* Keep the image if this host cannot start another thread. */
+        (void)write_images(writer->jobs[0]);
+        register_images(writer, store);
     }
 }
 
-/*
- * Frigate's snapshot, here: the frame of the event's best detection with
- * every kept box drawn on it, as a PNG.  Rewritten only when a detection
- * beats the one already pictured, so the file is always the clearest look
- * the event got.
- */
-static void save_snapshot(knvr_store *store, camera_run *run,
-                          int64_t event, double *best_score,
-                          const kod_box *seen, size_t detections, int64_t at)
+static void save_images(knvr_store *store, camera_run *run, int64_t event,
+                        const uint8_t *frame, const kod_box *seen, size_t count, int64_t at)
 {
+    image_writer *writer = run->images;
+    const bool current = event == run->event_id;
+    bool still = !(current ? run->still_saved : run->offered_still_saved);
+    double score = current ? run->snapshot_score : run->offered_snapshot_score;
+    size_t best = 0, replace = IMAGE_QUEUE_MAX;
+    image_job *job;
+
+    if (!event || !frame || count > KOD_BOX_MAX || (!still && !count)) return;
+    for (size_t i = 1; i < count; i++) {
+        if (seen[i].score > seen[best].score) best = i;
+    }
+    /* Account for outstanding saves without marking anything saved
+     * before it succeeds. Failed writes can be retried on a later frame. */
+    for (size_t i = 0; i < writer->count; i++) {
+        const image_job *pending = writer->jobs[i];
+
+        if (pending->shot.event != event) continue;
+        if (pending->want_still) still = false;
+        /* The active job owns its frame. Preserve the first still as
+         * well. A waiting snapshot alone can yield to a better one. */
+        if (i > 0 && !pending->want_still) replace = i;
+        if (pending->shot.score > score) score = pending->shot.score;
+    }
+    if (count && (double)seen[best].score <= score) count = 0;
+    if (!still && !count) return;
+    if (!count) replace = IMAGE_QUEUE_MAX;
+    if (writer->count == IMAGE_QUEUE_MAX && replace == IMAGE_QUEUE_MAX) {
+        images_step(writer, store, true);
+    }
+
     const int width = knvr_watch_width(run->watch);
     const int height = knvr_watch_height(run->watch);
-    char directory[KNVR_PATH_MAX];
-    knvr_snapshot shot;
-    size_t best = 0u;
-    uint8_t *copy;
+    if (width <= 0 || height <= 0 ||
+        (size_t)width > (SIZE_MAX - sizeof(*job)) / 4 / (size_t)height) return;
+    const size_t bytes = (size_t)width * (size_t)height * 4u;
 
-    if (event == 0 || run->offered == NULL || detections == 0u) {
+    job = malloc(sizeof(*job) + bytes);
+    if (!job) {
+        fprintf(stderr, "kilix-nvr: cannot allocate event image\n");
         return;
     }
-    for (size_t i = 1u; i < detections; i++) {
-        if (seen[i].score > seen[best].score) {
-            best = i;
-        }
+    (void)memset(job, 0, sizeof(*job));
+    atomic_init(&job->finished, false);
+    job->owner = run;
+    job->width = width;
+    job->height = height;
+    job->want_still = still;
+    job->shot.event = event;
+    job->shot.at = at;
+    (void)snprintf(job->shot.camera, sizeof(job->shot.camera), "%s", run->name);
+    if (count) {
+        job->count = count;
+        job->best = best;
+        job->shot.score = (double)seen[best].score;
+        (void)snprintf(job->shot.label, sizeof(job->shot.label), "%s",
+                       kod_label(seen[best].class_id));
+        (void)memcpy(job->boxes, seen, count * sizeof(*seen));
     }
-    if ((double)seen[best].score <= *best_score) {
-        return;
+    (void)memcpy(job->pixels, frame, bytes);
+    if (replace < IMAGE_QUEUE_MAX) {
+        free(writer->jobs[replace]);
+        writer->jobs[replace] = job;
+    } else {
+        writer->jobs[writer->count++] = job;
     }
-    if (!knvr_paths_subdir(directory, sizeof(directory), "snapshots")) {
-        return;
-    }
-    copy = malloc((size_t)width * (size_t)height * 4u);
-    if (copy == NULL) {
-        return;
-    }
-    (void)memcpy(copy, run->offered, (size_t)width * (size_t)height * 4u);
-    for (size_t i = 0u; i < detections; i++) {
-        const knvr_detection_box box = knvr_detect_from(&seen[i]);
-
-        knvr_png_draw_rect(copy, width, height, box.x, box.y, box.w, box.h,
-                           2, i == best ? 0x30e070u : 0xe0c030u);
-    }
-    (void)memset(&shot, 0, sizeof(shot));
-    shot.event = event;
-    shot.at = at;
-    shot.score = (double)seen[best].score;
-    (void)snprintf(shot.camera, sizeof(shot.camera), "%s", run->name);
-    (void)snprintf(shot.label, sizeof(shot.label), "%s",
-                   kod_label(seen[best].class_id));
-    if (snprintf(shot.path, sizeof(shot.path), "%s/%s-%lld.png", directory,
-                 run->name, (long long)event) <
-            (int)sizeof(shot.path) &&
-        knvr_png_write_bgra(shot.path, copy, width, height) &&
-        knvr_store_put_snapshot(store, &shot)) {
-        *best_score = shot.score;
-    }
-    free(copy);
+    if (!writer->running) images_step(writer, store, false);
 }
 
 static int64_t monotonic_ms(void)
@@ -1179,11 +1293,7 @@ static void apply_detections(camera_run *run, knvr_store *store,
     }
     if (counted_count > 0u) run->bird_active_until = at + BIRDSEYE_ACTIVE_SECONDS;
     if (counted_count > 0u && run->policy.record != KNVR_RECORD_OFF) {
-        const bool current = run->event_id == run->offered_event;
-        bool *saved = current ? &run->still_saved : &run->offered_still_saved;
-        double *score = current ? &run->snapshot_score : &run->offered_snapshot_score;
-        save_still(store, run, run->offered_event, saved, run->offered);
-        save_snapshot(store, run, run->offered_event, score, counted, counted_count, at);
+        save_images(store, run, run->offered_event, run->offered, counted, counted_count, at);
     }
 }
 
@@ -1323,6 +1433,18 @@ static void enqueue_clip(camera_run *run, knvr_store *store, int64_t ended)
     memcpy(event->camera, run->name, sizeof(run->name));
 }
 
+/* Scanning a large recording directory can outlast many frame periods.
+ * One scan owns a copy of this camera's queue head. Only the recorder
+ * thread can remove it, after joining the scan. */
+static void *scan_clip(void *arg)
+{
+    clip_check *check = arg;
+
+    check->ready = knvr_clip_ready(&check->event, check->now, CLIP_PATIENCE_SECONDS);
+    atomic_store(&check->finished, true);
+    return NULL;
+}
+
 static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool draining)
 {
     if (run->clipper > 0) {
@@ -1354,13 +1476,22 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
     }
     if (run->clip_queued == 0u) return;
     const knvr_event *event = &run->clip_queue[0];
-    if (!draining) {
+    clip_check *check = &run->check;
+    if (check->active) {
+        if (!draining && !atomic_load(&check->finished)) return;
+        (void)pthread_join(check->thread, NULL);
+        check->active = false;
+        if (!draining && !check->ready) return;
+    } else if (!draining) {
         int64_t now_ms = monotonic_ms();
         if (now_ms < run->clip_check_ms) return;
-        if (!knvr_clip_ready(event, (int64_t)time(NULL), CLIP_PATIENCE_SECONDS)) {
-            run->clip_check_ms = now_ms + 1000;
-            return;
-        }
+        run->clip_check_ms = now_ms + 1000;
+        check->event = *event;
+        check->now = (int64_t)time(NULL);
+        atomic_init(&check->finished, false);
+        check->active = pthread_create(&check->thread, NULL, scan_clip, check) == 0;
+        if (check->active) return;
+        if (!knvr_clip_ready(event, check->now, CLIP_PATIENCE_SECONDS)) return;
     }
     run->clip_check_ms = 0;
     run->clipper = knvr_clip_record_start(event, run->clip_path, sizeof(run->clip_path));
@@ -1506,7 +1637,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
             (void)event_write(run, store, knvr_store_event_touch(store, run->event_id));
         }
         if (run->policy.record == KNVR_RECORD_STILLS) {
-            save_still(store, run, run->event_id, &run->still_saved, frame);
+            save_images(store, run, run->event_id, frame, NULL, 0, now);
         }
         run->last_motion = (time_t)now;
         if (options->verbose) {
@@ -1744,6 +1875,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
      * offer starts looking. */
     camera_run *waiting = NULL;
     detector_job job = {0};
+    image_writer images = {0};
     size_t turn = 0u;
     knvr_relay relay = {.fd = -1};
     int result = 0;
@@ -1882,6 +2014,8 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
         }
         bool offered = detector == NULL || job.active;
 
+        images_step(&images, store, false);
+
         if (!knvr_relay_alive(&relay)) {
             fprintf(stderr, "kilix-nvr: stream relay exited\n");
             result = 1;
@@ -1946,6 +2080,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
                 }
                 (void)fprintf(stderr, "kilix-nvr: %s: camera started on retry\n", runs[i].name);
             }
+            runs[i].images = &images;
             camera_step(&runs[i], detector, &job, custom, store, options, &took);
             if (took && !offered) {
                 offered = true;
@@ -1962,6 +2097,8 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
         (void)pthread_cancel(job.thread);
         (void)pthread_join(job.thread, NULL);
     }
+
+    while (images.count) images_step(&images, store, true);
 
     /* The seconds still open, with anything the last pass staged. */
     for (size_t i = 0u; i < count; i++) {

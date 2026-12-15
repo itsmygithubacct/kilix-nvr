@@ -90,7 +90,8 @@ bool knvr_png_write_bgra(const char *path, const uint8_t *bgra, int width,
     ihdr[10] = 0u;
     ihdr[11] = 0u;
     ihdr[12] = 0u;
-    file = fopen(temporary, "wb");
+    /* A recorder subprocess can start while the snapshot is being saved. */
+    file = fopen(temporary, "wbe");
     if (file == NULL) {
         free(packed);
         return false;

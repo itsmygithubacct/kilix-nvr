@@ -2,6 +2,10 @@
  * Both provider subprocesses, C wire readers, event store, tracker and zones
  * are production code. No camera, alarm, service or persistent configuration. */
 #include "knvr_watch.h"
+#include "knvr_clip.h"
+#include <png.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <time.h>
 #include <string.h>
 static time_t clock_value = 100;
@@ -21,6 +25,32 @@ static void replay_stats(const knvr_watch *watch, knvr_watch_stats *stats)
 { (void)watch; (void)memset(stats, 0, sizeof(*stats)); }
 static time_t replay_time(time_t *out)
 { if (out != NULL) *out = clock_value; return clock_value; }
+/* Pause two filesystem operations while another camera takes a turn.
+ * Limit the wait so a synchronous implementation can still fail the test. */
+static atomic_bool hold_io;
+static atomic_int waiting_io;
+static void wait_for_disk(void)
+{
+    const struct timespec interval = {0, 10000000};
+
+    atomic_fetch_add(&waiting_io, 1);
+    for (int i = 0; i < 500 && atomic_load(&hold_io); i++)
+        (void)nanosleep(&interval, NULL);
+    atomic_fetch_sub(&waiting_io, 1);
+}
+static FILE *fixture_open(const char *path, const char *mode)
+{
+    if (strstr(path, ".ppm") && mode[0] == 'w') wait_for_disk();
+    return fopen(path, mode);
+}
+static bool fixture_ready(const knvr_event *event, int64_t now, int patience)
+{
+    (void)event; (void)now; (void)patience;
+    wait_for_disk();
+    return false;
+}
+#define knvr_clip_ready fixture_ready
+#define fopen fixture_open
 #define knvr_watch_step replay_step
 #define knvr_watch_width replay_size
 #define knvr_watch_height replay_size
@@ -28,6 +58,8 @@ static time_t replay_time(time_t *out)
 #define time replay_time
 #include "../src/knvr_run.c"
 #undef time
+#undef fopen
+#undef knvr_clip_ready
 #include "kilix_mask.h"
 #include <math.h>
 
@@ -211,6 +243,97 @@ static bool provider_failure(void)
     knvr_store_close(store);
     return true;
 }
+static bool image_writes(void)
+{
+    char directory[] = "build/test-images-XXXXXX";
+    char cwd[KNVR_PATH_MAX], home[KNVR_PATH_MAX];
+    knvr_run_options options;
+    knvr_store *store = NULL;
+    knvr_media files[2];
+    knvr_snapshot shots[2];
+    size_t count = 0;
+    image_writer images = {0};
+    camera_run slow, other, pending = {0};
+    bool offered = false;
+    kod_box seen = {.class_id = 0, .score = .6f, .at = {5, 4, 12, 10}};
+
+    CHECK(getcwd(cwd, sizeof(cwd)) != NULL && mkdtemp(directory) != NULL);
+    CHECK(snprintf(home, sizeof(home), "%s/%s", cwd, directory) < (int)sizeof(home));
+    CHECK(setenv("KILIX_NVR_HOME", home, 1) == 0);
+    CHECK(knvr_store_open(&store, ":memory:"));
+    init_run(&slow);
+    init_run(&other);
+    strcpy(other.name, "second");
+    strcpy(other.policy.name, other.name);
+    slow.policy.record = KNVR_RECORD_STILLS;
+    slow.images = other.images = &images;
+    knvr_run_options_init(&options);
+
+    memset(pixels, 17, sizeof(pixels));
+    atomic_store(&hold_io, true);
+    pending.clip_queued = 1;
+    pending.clip_queue[0].id = 7;
+    clips_step(&pending, store, false, false);
+    motion_count = 1;
+    camera_step(&slow, NULL, NULL, NULL, store, &options, &offered);
+    int64_t event = slow.event_id;
+    for (int i = 0; i < 200 && atomic_load(&waiting_io) < 2; i++) pause_step();
+    clock_value++;
+    camera_step(&other, NULL, NULL, NULL, store, &options, &offered);
+    camera_step(&slow, NULL, NULL, NULL, store, &options, &offered);
+    images_step(&images, store, false);
+    clips_step(&pending, store, false, false);
+
+    /* Newer frames reuse the buffer. Only the best queued snapshot
+     * should survive, along with the untouched original still. */
+    memset(pixels, 27, sizeof(pixels));
+    save_images(store, &slow, event, pixels, &seen, 1, 101);
+    memset(pixels, 37, sizeof(pixels));
+    seen.score = .9f;
+    save_images(store, &slow, event, pixels, &seen, 1, 102);
+    memset(pixels, 47, sizeof(pixels));
+    seen.score = .8f;
+    save_images(store, &slow, event, pixels, &seen, 1, 103);
+    const bool live = atomic_load(&waiting_io) == 2 && other.event_id > 0 &&
+                      other.event_id != event && other.last_motion == 101;
+    const bool queued = images.count == 2 && !slow.still_saved && slow.snapshot_score == 0;
+    /* The detection may belong to an event that has just closed. */
+    slow.offered_event = event;
+    slow.event_id = 0;
+    atomic_store(&hold_io, false);
+    while (pending.check.active) {
+        clips_step(&pending, store, false, false);
+        if (pending.check.active) pause_step();
+    }
+    while (images.count) images_step(&images, store, true);
+    CHECK(live && queued && event > 0 && !images.running);
+    CHECK(pending.clip_queued == 1 && pending.clipper == 0);
+    CHECK(!slow.still_saved && slow.snapshot_score == 0);
+    CHECK(slow.offered_still_saved && slow.offered_snapshot_score == (double).9f);
+    CHECK(knvr_store_media(store, event, files, 2, &count) && count == 1);
+    CHECK(files[0].bytes == 320 * 320 * 3 + 15);
+    FILE *still = fopen(files[0].path, "rb");
+    CHECK(still != NULL && fseek(still, 15, SEEK_SET) == 0);
+    CHECK(fgetc(still) == 17 && fclose(still) == 0);
+    CHECK(knvr_store_snapshots(store, "", event, shots, 2, &count) && count == 1);
+    CHECK(shots[0].at == 102 && shots[0].score == (double).9f);
+    CHECK(pixels[0] == 47);
+    png_image image = {.version = PNG_IMAGE_VERSION};
+    CHECK(png_image_begin_read_from_file(&image, shots[0].path));
+    CHECK(image.width == 320 && image.height == 320);
+    image.format = PNG_FORMAT_RGB;
+    CHECK(png_image_finish_read(&image, NULL, pixels, 0, NULL));
+    png_image_free(&image);
+    CHECK(pixels[0] == 37 && pixels[(4 * 320 + 5) * 3] != 37);
+    knvr_store_close(store);
+    CHECK(unlink(files[0].path) == 0 && unlink(shots[0].path) == 0);
+    *strrchr(files[0].path, '/') = '\0';
+    *strrchr(shots[0].path, '/') = '\0';
+    CHECK(rmdir(files[0].path) == 0 && rmdir(shots[0].path) == 0);
+    CHECK(rmdir(home) == 0);
+    return true;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -218,7 +341,8 @@ int main(void)
         {"shared consumer and event capacity", shared_consumers},
         {"sound refreshes event quiet interval", quiet_interval},
         {"raw scores and per-event policy", sound_policy},
-        {"provider failure is distinct from negative detection", provider_failure}
+        {"provider failure is distinct from negative detection", provider_failure},
+        {"slow image writes and clip scans leave another camera live", image_writes}
     };
     for (size_t i = 0; i < sizeof(tests)/sizeof(tests[0]); ++i) {
         bool ok = tests[i].fn();

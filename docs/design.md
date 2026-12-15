@@ -53,6 +53,19 @@ the luma plane of a frame that is already in memory; inference is milliseconds.
 Running the second only when the first finds something bounds the cost by how
 much actually happens rather than by camera count times frame rate.
 
+**Saving event images.** A single writer saves copies of frames while the
+recorder keeps stepping the cameras. The first still stays unmarked. A
+higher scoring detection can replace a waiting snapshot for the same event.
+The recorder registers each file in the database after the write succeeds,
+even if the event closed in the meantime. A clean shutdown drains the queue.
+The queue holds up to 16 frames including the one being written. If it fills
+and a new image needs a slot, the recorder waits for the oldest write.
+
+Each camera can also check one pending clip at a time in the background.
+That check scans the segment index to see whether the end of the event has
+finished recording. If a worker cannot start, the recorder does its work
+on the camera loop.
+
 **Segments are Matroska.** mp4 cannot mux the `pcm_alaw` audio these cameras
 commonly carry — `-c copy` refuses outright — and MPEG-TS accepts it while
 silently dropping the audio stream. mkv keeps both streams byte-exact and
