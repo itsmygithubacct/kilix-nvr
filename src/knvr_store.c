@@ -1442,6 +1442,34 @@ bool knvr_store_segment_activity(knvr_store *store, const char *camera, int64_t 
     return ok;
 }
 
+bool knvr_store_motion_gap(knvr_store *store, const char *camera, int64_t from,
+                           int64_t to, int padding, bool *gap)
+{
+    sqlite3_stmt *statement = NULL;
+    /* (camera, at) is unique. Count only the segment's seconds and
+     * compare with the span between observed samples, clipped to that
+     * segment. Require explicit region flags so sparse legacy readings
+     * keep their old meaning. An empty span cannot establish a gap. */
+    const char *sql =
+        "SELECT COUNT(has_regions)=COUNT(*) AND "
+        "COUNT(CASE WHEN at BETWEEN ?2 AND ?3 THEN 1 END) < "
+        "MIN(MAX(at),?3)-MAX(MIN(at),?2)+1 "
+        "FROM pulse WHERE camera=?1 AND at BETWEEN ?2-?4 AND ?3+?4";
+    if (!store || !camera || !gap || from > to || padding < 0 ||
+        sqlite3_prepare_v2(store->db, sql, -1, &statement, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = sqlite3_bind_text(statement, 1, camera, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+              sqlite3_bind_int64(statement, 2, from) == SQLITE_OK &&
+              sqlite3_bind_int64(statement, 3, to) == SQLITE_OK &&
+              sqlite3_bind_int(statement, 4, padding) == SQLITE_OK &&
+              sqlite3_step(statement) == SQLITE_ROW;
+    if (ok) {
+        *gap = sqlite3_column_int(statement, 0) != 0;
+    }
+    return sqlite3_finalize(statement) == SQLITE_OK && ok;
+}
+
 static const char PREVIEW_TABLE[] =
     "CREATE TEMP TABLE IF NOT EXISTS prune_excluded(id INTEGER PRIMARY KEY);";
 

@@ -326,6 +326,58 @@ static bool test_activity_retention(void)
     return true;
 }
 
+static bool test_missing_motion_samples(void)
+{
+    knvr_config *config = NULL;
+    knvr_store *store = NULL;
+    knvr_camera policy;
+    knvr_prune_result preview = {0}, removed = {0};
+    const int64_t start = NOW - HOUR;
+    const bool kept[] = {false, true, true, true, false, true, false, false};
+    char names[8][32];
+    bool active = true;
+
+    CHECK(knvr_config_open(&config, ":memory:"));
+    CHECK(knvr_store_open(&store, ":memory:"));
+    CHECK(camera(config, "porch", KNVR_RECORD_MOTION, 1));
+    for (int i = 0; i < 8; i++) {
+        time_t at = (time_t)(start + i * 60);
+        CHECK(strftime(names[i], sizeof(names[i]), "%Y-%m-%d_%H.%M.%S.mkv", localtime(&at)));
+        CHECK(segment("porch", names[i], at + 59));
+    }
+    /* Miss the first, last and two interior seconds, then a whole
+     * minute. The final segment has no history following it. */
+    for (int i = 0; i < 420; i++) {
+        bool missing = i == 60 || i == 179 || i == 217 || i == 218 ||
+                       (i >= 300 && i < 360);
+        CHECK(knvr_store_motion_sample(store, missing ? "yard" : "porch",
+                                       start + i, 0.1f, 0, false));
+    }
+    CHECK(segment("porch", "expired", start - 2 * DAY));
+    CHECK(knvr_store_pulse(store, "porch", start - 2 * DAY - 50, 0, 0));
+    CHECK(knvr_store_pulse(store, "porch", start - 2 * DAY - 48, 0, 0));
+    CHECK(knvr_clip_prune_segments_with_store(config, store, NOW, true, &preview));
+    CHECK(preview.media_removed == 5 && preview.bytes_freed == 50);
+    CHECK(exists("porch", "expired"));
+    for (int i = 0; i < 8; i++) CHECK(exists("porch", names[i]));
+    CHECK(knvr_clip_prune_segments_with_store(config, store, NOW, false, &removed));
+    CHECK(removed.media_removed == preview.media_removed && removed.bytes_freed == 50);
+    CHECK(!exists("porch", "expired"));
+    for (int i = 0; i < 8; i++) CHECK(exists("porch", names[i]) == kept[i]);
+
+    /* Protecting footage must never manufacture motion or an object. */
+    CHECK(knvr_store_segment_activity(store, "porch", start, start + 479, false, &active));
+    CHECK(!active);
+    CHECK(knvr_config_get(config, "porch", &policy));
+    CHECK(knvr_camera_set(&policy, "retain_mode=active_objects", NULL));
+    CHECK(knvr_config_put(config, &policy));
+    CHECK(knvr_clip_prune_segments_with_store(config, store, NOW, false, NULL));
+    for (int i = 0; i < 8; i++) CHECK(!exists("porch", names[i]));
+    knvr_config_close(config);
+    knvr_store_close(store);
+    return true;
+}
+
 static bool test_segment_names(void)
 {
     char path[KNVR_PATH_MAX];
@@ -940,6 +992,7 @@ int main(void)
         {"retention spares live segments", test_retention_spares_live_segments},
         {"a dry run removes nothing", test_a_dry_run_removes_nothing},
         {"activity and padding", test_activity_retention},
+        {"missing motion samples", test_missing_motion_samples},
         {"segment candidates", test_segment_names},
         {"cut across segments of one session", test_cut_across_segments_of_one_session},
         {"cut during a video gap", test_cut_during_video_gap},

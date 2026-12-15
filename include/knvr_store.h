@@ -131,6 +131,11 @@ bool knvr_store_event_open_policy(knvr_store *store, const struct knvr_camera *p
 bool knvr_store_segment_activity(knvr_store *store, const char *camera, int64_t from,
                                  int64_t to, bool active_objects, bool *keep);
 
+/* Missing samples between known readings inside [from, to]. Padding can
+ * supply a reading on either side, but gaps in padding alone do not count. */
+bool knvr_store_motion_gap(knvr_store *store, const char *camera, int64_t from,
+                           int64_t to, int padding, bool *gap);
+
 /* Note another frame of movement against the open event. */
 bool knvr_store_event_touch(knvr_store *store, int64_t event_id);
 

@@ -791,6 +791,36 @@ static int trace_prune(sqlite3 *db, char **message, const sqlite3_api_routines *
     return sqlite3_trace_v2(db, SQLITE_TRACE_STMT, start_overlapping_prune, NULL);
 }
 
+static bool test_motion_gap(void)
+{
+    knvr_store *store = NULL;
+    sqlite3 *db = NULL;
+    bool gap = true;
+    CHECK(fresh(&store));
+    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && !gap);
+    CHECK(knvr_store_pulse(store, "cam", 90, 0, 0));
+    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && !gap);
+    CHECK(knvr_store_pulse(store, "cam", 111, 0, 0));
+    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 9, &gap) && !gap);
+    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && gap);
+    CHECK(knvr_store_pulse(store, "cam", 100, 0, 0));
+    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && gap);
+    CHECK(knvr_store_pulse(store, "cam", 101, 0, 0));
+    CHECK(knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap) && !gap);
+    CHECK(!knvr_store_motion_gap(store, "cam", 101, 100, 0, &gap));
+    CHECK(!knvr_store_motion_gap(store, "cam", 100, 101, -1, &gap));
+
+    CHECK(sqlite3_open(STORE, &db) == SQLITE_OK);
+    CHECK(sqlite3_exec(db, "INSERT INTO pulse(camera,at) VALUES('old',100),('old',102)",
+                       NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(knvr_store_motion_gap(store, "old", 100, 102, 0, &gap) && !gap);
+    CHECK(sqlite3_exec(db, "DROP TABLE pulse", NULL, NULL, NULL) == SQLITE_OK);
+    CHECK(!knvr_store_motion_gap(store, "cam", 100, 101, 10, &gap));
+    sqlite3_close(db);
+    knvr_store_close(store);
+    return true;
+}
+
 static bool test_pulse_expiry(void)
 {
     knvr_store *store = NULL;
@@ -964,6 +994,7 @@ main(void)
 {
     static const test_case tests[] = {
         {"pulse expiry across batches", test_pulse_expiry},
+        {"gaps between motion samples", test_motion_gap},
         {"test_concurrent_cap", test_concurrent_cap},
         {"test_retained_identity", test_retained_identity},
         {"test_read_status", test_read_status},
