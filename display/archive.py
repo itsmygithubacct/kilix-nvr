@@ -244,32 +244,81 @@ def scan_segments(folder, now=None):
 CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
 
 
+def check_packets(seconds, size):
+    """Probe unusually short or small files, without scanning ordinary video."""
+    return seconds <= 1 or size <= 8192
+
+
+def _single_picture(path):
+    # A truncated keyframe can yield only the decoder's gray replacement
+    # image. Keep clean uniform pictures and damaged but visible frames.
+    frame = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-filter_threads", "1",
+        "-i", path, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=64:36:flags=neighbor",
+        "-vsync", "0", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+        capture_output=True, timeout=10)
+    return (frame.returncode == 0 and bool(frame.stdout)
+            and (not frame.stderr or len(set(frame.stdout)) > 1))
+
+
 @lru_cache(maxsize=4096)
-def video_info(path, modified, size):
-    """Duration, dimensions and sound for a readable recording, or None.
+def video_info(path, modified, size, packets=False):
+    """Duration, dimensions, sound and early video flag, or None.
 
     A file can be replaced at the same path. Include its write time and
     length in the cache key, including for an incomplete file.
     """
     try:
-        data = subprocess.check_output([
-            "ffprobe", "-v", "error", "-show_entries",
-            "format=duration:stream=codec_type,width,height", "-of", "json", path],
+        entries = "format=duration,start_time:stream=index,codec_type,width,height"
+        args = ["ffprobe", "-v", "error"]
+        limit = 256
+        if packets:
+            args.extend(["-read_intervals", f"%+#{limit}"])
+            entries += ":packet=stream_index,pts_time,duration_time"
+        data = subprocess.check_output(
+            [*args, "-show_entries", entries, "-of", "json", path],
             timeout=10, stderr=subprocess.DEVNULL)
         info = json.loads(data)
-        duration = float(info["format"]["duration"])
         video = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
-        if not video or not math.isfinite(duration) or duration <= 0:
+        if not video:
+            return None
+        container = info.get("format", {})
+        duration = float(container.get("duration", 0))
+        early = False
+        if packets:
+            # The container can name a video track but hold only audio.
+            sample = info.get("packets", [])
+            pictures = [p for p in sample if p["stream_index"] == video["index"]]
+            if not pictures and len(sample) < limit:
+                return None
+            if pictures and len(sample) < limit:
+                if len(pictures) == 1 and not _single_picture(path):
+                    return None
+                # Matroska may have closed before the duration was written.
+                # Use a complete packet span, never the end of a sample.
+                if all("pts_time" in p for p in pictures):
+                    first = min(float(p["pts_time"]) for p in pictures)
+                    # A delayed audio track may be reported as the start
+                    # of the file even when a video packet exists at zero.
+                    early = first == 0 and float(container.get("start_time", 0)) > 0
+                    last = max(pictures, key=lambda p: float(p["pts_time"]))
+                    step = float(last.get("duration_time", 0))
+                    if step > 0:
+                        duration = float(last["pts_time"]) + step - first
+        elif not duration:
+            return video_info(path, modified, size, True)
+        if not math.isfinite(duration) or duration <= 0:
             return None
         width, height = int(video["width"]), int(video["height"])
         if width > 0 and height > 0:
-            return duration, width, height, any(s["codec_type"] == "audio" for s in info["streams"])
+            audio = any(s["codec_type"] == "audio" for s in info["streams"])
+            return duration, width, height, audio, early
     except (subprocess.CalledProcessError, KeyError, TypeError, ValueError, OverflowError):
         pass
     return None
 
 
-def recordings(camera):
+def recordings(camera, since=None):
     """(start, end, path) of a camera's finished full-video segments, oldest first.
 
     Times come from the recorder's index; a numbered segment counts once its
@@ -283,6 +332,13 @@ def recordings(camera):
     except OSError:
         return rows
     for segment in found:
+        # Avoid opening old interrupted files on each frame lookup. Allow
+        # the browser's two-minute lookback for files without an index.
+        if since is not None:
+            if segment.legacy and segment.start + 120 <= since:
+                continue
+            if not segment.legacy and segment.start < segment.end <= since:
+                continue
         try:
             info = segment.path.stat()
             if not info.st_size:
@@ -290,21 +346,28 @@ def recordings(camera):
         except OSError:
             continue
         if segment.legacy:
-            if segment.start < now - 65:
-                rows.append((segment.start, segment.start + 60, str(segment.path)))
+            if segment.start >= now - 65:
+                continue
+            end = segment.start + 60
         elif segment.finalized:
             end = segment.end
-            if end <= segment.start:
-                # At shutdown a file can be opened and last written in the
-                # same clock tick. Distinguish a playable frame from a header.
-                try:
-                    details = video_info(segment.path, info.st_mtime_ns, info.st_size)
-                except (OSError, subprocess.TimeoutExpired):
-                    continue
-                if not details:
-                    continue
-                end = segment.start + details[0]
-            rows.append((segment.start, end, str(segment.path)))
+        else:
+            continue
+        span = segment.end - segment.start
+        if check_packets((span or 60) if segment.legacy else span, info.st_size):
+            try:
+                details = video_info(segment.path, info.st_mtime_ns, info.st_size, True)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if not details:
+                continue
+            measured = segment.start + details[0]
+            # A single write may have no clock span at all. Otherwise a
+            # positive indexed end still bounds the session's coverage.
+            end = measured if segment.legacy or end <= segment.start else min(end, measured)
+        if since is not None and not segment.legacy and end <= since:
+            continue
+        rows.append((segment.start, end, str(segment.path)))
     return rows
 
 
@@ -339,7 +402,7 @@ def candidates(camera, spec):
     step = max(1.0, float(parts[4])) if len(parts) > 4 and parts[4] else 30.0
     if kinds - set(CANDIDATE_KINDS) or limit < 1 or end < start:
         raise ValueError("candidates: START,END[,KINDS[,LIMIT[,STEP]]]")
-    video = recordings(camera)
+    video = recordings(camera, start)
     clips = []
     rows = []
 
@@ -501,7 +564,7 @@ def clip_start_time(path):
 def footage_at(camera, at, exact=False):
     """(path, offset) of the retained video holding moment `at`: a full-video
     segment, else an event clip; (None, 0) when none is kept."""
-    hit = segment_at(recordings(camera), at)
+    hit = segment_at(recordings(camera, at), at)
     if hit:
         return hit
     db = ROOT / "state/events.db"
@@ -534,6 +597,11 @@ def jpeg_filter(width=None):
     return f"scale={size}out_range=full,format=yuvj420p"
 
 
+def picture_seek(offset):
+    """At the beginning, decode the first picture even if audio starts later."""
+    return ["-ss", "%.3f" % offset] if offset > 0 else ["-vsync", "0"]
+
+
 def finding_thumbnail(camera, at):
     """A small JPEG of the moment a custom detector reported, for the camera
     wall's Custom detections panel."""
@@ -542,7 +610,7 @@ def finding_thumbnail(camera, at):
     if not path:
         raise FileNotFoundError("no retained video at that moment")
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "%.3f" % max(0.0, offset),
+        ["ffmpeg", "-nostdin", "-loglevel", "error", *picture_seek(offset),
          "-i", path, "-frames:v", "1", "-vf", jpeg_filter(240), "-threads", "1",
          "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"],
         timeout=10, check=True)
@@ -559,7 +627,7 @@ def frame(spec):
     if not target.is_relative_to(ROOT.resolve()) or not target.is_file():
         raise ValueError("frame: not a recorder file")
     data = subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", "%.3f" % max(0.0, float(offset)),
+        ["ffmpeg", "-nostdin", "-loglevel", "error", *picture_seek(float(offset)),
          "-i", str(target), "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"],
         capture_output=True, timeout=30, check=True).stdout
     if not data:

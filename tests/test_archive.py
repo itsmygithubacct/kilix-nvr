@@ -1,9 +1,11 @@
 """Camera URLs reach ffmpeg through a private manifest, never argv."""
+import json
 import os
 import secrets
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "display"))
 runtime = tempfile.mkdtemp()
@@ -69,7 +71,8 @@ with tempfile.TemporaryDirectory() as folder:
     for i, (start, stop) in enumerate(((100, 105), (120, 274))):
         session = f"20260101T010203Z-{i:08x}"
         path = directory / f"{session}-000000.mkv"
-        path.write_bytes(b"indexed")
+        # Ordinary recordings use the index without opening the media.
+        path.write_bytes(b"indexed".ljust(16384, b"\0"))
         paths.append(str(path))
         (directory / f".{session}.kseg").write_text(
             f"kilix-segments 1 {session}\ndone 0 {start}000000000 {stop}000000000\n")
@@ -98,3 +101,43 @@ with tempfile.TemporaryDirectory() as folder:
     candidate, = archive.candidates(camera, "100,120,detection")
     assert candidate["path"] == str(clip) and candidate["offset"] == 2.
 print("ok archive uses the indexed end for frames and training samples")
+
+# An interrupted writer may have declared a picture stream but written
+# only audio packets. The same name can later hold a completed recording.
+with tempfile.TemporaryDirectory() as folder:
+    archive.ROOT = Path(folder)
+    directory = archive.ROOT / "segments" / "camera"
+    directory.mkdir(parents=True)
+    legacy = directory / "2000-01-01_01.02.03.mkv"
+    legacy.write_bytes(b"incomplete")
+    assert not archive.recordings("camera")
+    legacy.unlink()
+    session = "20260101T010203Z-00000002"
+    path = directory / f"{session}-000000.mkv"
+    path.write_bytes(b"unfinished")
+    (directory / f".{session}.kseg").write_text(
+        f"kilix-segments 1 {session}\ndone 0 100000000000 100040000000\n")
+    data = {"format": {"duration": "1.4"},
+            "streams": [{"index": 0, "codec_type": "audio"},
+                        {"index": 1, "codec_type": "video", "width": 64, "height": 48}],
+            "packets": [{"stream_index": 0, "pts_time": "0", "duration_time": "1.4"}]}
+    with patch.object(archive.subprocess, "check_output",
+                      side_effect=lambda *a, **kw: json.dumps(data)) as probe:
+        assert not archive.recordings("camera")
+        assert not archive.recordings("camera")
+        assert probe.call_count == 1
+        data["packets"].append({"stream_index": 1, "pts_time": "0", "duration_time": "0.1"})
+        # A decoder error with nothing but a blank replacement picture is
+        # different from a real single frame in a damaged or dark recording.
+        picture = Mock(returncode=0, stdout=b"\x80" * 9, stderr=b"decoder error")
+        with patch.object(archive.subprocess, "run", return_value=picture):
+            path.write_bytes(b"damaged frame")
+            assert not archive.recordings("camera")
+            picture.stdout += b"\x70\x70\x70"
+            path.write_bytes(b"visible frame data")
+            assert archive.footage_at("camera", 100.01) == (str(path), 100.01 - 100)
+            assert archive.footage_at("camera", 100.05) == (None, 0.)
+            picture.stdout, picture.stderr = b"\0" * 9, b""
+            path.write_bytes(b"dark frame")
+            assert len(archive.recordings("camera")) == 1
+print("ok archive checks short files for recorded pictures")

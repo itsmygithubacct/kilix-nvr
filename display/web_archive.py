@@ -182,7 +182,7 @@ def ffmpeg(*args, timeout=300, **kwargs):
 
 
 def picture(path, offset, width=320):
-    data = ffmpeg("-ss", str(offset), "-i", path, "-frames:v", "1",
+    data = ffmpeg(*archive.picture_seek(offset), "-i", path, "-frames:v", "1",
                   "-vf", archive.jpeg_filter(width),
                   "-threads", "1", "-c:v", "mjpeg", "-f", "image2pipe", "-",
                   stdout=subprocess.PIPE).stdout
@@ -192,7 +192,7 @@ def picture(path, offset, width=320):
 
 
 def recordings(camera, start, end):
-    segments = archive.recordings(camera)
+    segments = archive.recordings(camera, start)
     rows = []
     for i, (at, stop, path) in enumerate(segments):
         if at >= end:
@@ -202,7 +202,7 @@ def recordings(camera, start, end):
         legacy = archive.SEGMENT_LEGACY.match(Path(path).name)
         if legacy and i + 1 < len(segments):
             following = segments[i + 1][0]
-            if 0 < following - at <= 120:
+            if at < following < stop:
                 stop = following
         # Keep the old playback lookback for date-named files. Their
         # measured length can exceed the final minute shown in a day view.
@@ -219,7 +219,7 @@ def recordings(camera, start, end):
 
 def cuts(camera, start, end, source=""):
     """The retained footage between start and end, as (begin, finish, file,
-    file start, width, height, has audio) in time order: segments wherever
+    file start, width, height, early video, has audio) in time order: segments wherever
     they cover an instant, clips filling the rest, gaps left out."""
     if not (math.isfinite(start) and math.isfinite(end) and end > start):
         raise ValueError("End must be after start")
@@ -234,10 +234,14 @@ def cuts(camera, start, end, source=""):
             info = file.stat()
         except FileNotFoundError:
             continue
-        details = archive.video_info(file, info.st_mtime_ns, info.st_size)
+        try:
+            details = archive.video_info(file, info.st_mtime_ns, info.st_size,
+                                         archive.check_packets(stop - at, info.st_size))
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
         if not details:
             continue
-        length, width, height, audio = details
+        length, width, height, audio, early = details
         # Older event clips contain up to ten seconds of pre-roll without
         # a stored media start time. Recover it from a complete clip.
         if kind == "clip":
@@ -247,7 +251,7 @@ def cuts(camera, start, end, source=""):
         if not source and kind == "segment" and archive.SEGMENT_NUMBERED.match(file.name):
             finish = min(finish, stop)
         if finish > begin:
-            available.append((kind, begin, finish, file, at, width, height, audio))
+            available.append((kind, begin, finish, file, at, width, height, early, audio))
         if source:
             break
 
@@ -255,19 +259,19 @@ def cuts(camera, start, end, source=""):
     # uncovered intervals from retained clips, omitting gaps and overlaps.
     cuts = []
     covered = []
-    for kind, begin, finish, file, at, width, height, audio in sorted(
+    for kind, begin, finish, file, at, width, height, early, audio in sorted(
             available, key=lambda r: (r[0] != "segment", r[1])):
         cursor = begin
         for left, right in covered:
             if left >= finish:
                 break
             if cursor < left:
-                cuts.append((cursor, left, file, at, width, height, audio))
+                cuts.append((cursor, left, file, at, width, height, early, audio))
             cursor = max(cursor, right)
             if cursor >= finish:
                 break
         if cursor < finish:
-            cuts.append((cursor, finish, file, at, width, height, audio))
+            cuts.append((cursor, finish, file, at, width, height, early, audio))
         # The next interval only needs the union of coverage.
         merged = []
         for left, right in sorted([*covered, (begin, finish)]):
@@ -287,9 +291,12 @@ def export(camera, start, end, folder, source=""):
     w, h = (v + v % 2 for v in pieces_of[0][4:6])
     with_audio = any(cut[-1] for cut in pieces_of)
     pieces = []
-    for begin, finish, file, at, _, _, audio in pieces_of:
+    for begin, finish, file, at, _, _, early, audio in pieces_of:
         part = folder / f"{len(pieces)}.mp4"
-        inputs = ["-ss", str(begin-at), "-i", file]
+        # A relative seek of zero can discard the only picture when the
+        # muxer reported the later audio timestamp as the file's start.
+        seek = ["-copyts"] if early and begin == at else ["-ss", str(begin-at)]
+        inputs = [*seek, "-i", file]
         mapping = ["-map", "0:v:0"]
         if with_audio:
             if not audio:

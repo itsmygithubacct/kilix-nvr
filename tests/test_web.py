@@ -214,7 +214,7 @@ class WebTests(unittest.TestCase):
         # The first file has a longer media clock than its indexed span.
         # The two interrupted files have equal start and end times.
         for i, (start, end, frames) in enumerate([
-                (0, 2, 30), (5, 5, 0), (10, 10, 1), (15, 17, 0), (30, 32, 20)]):
+                (0, 2, 30), (5, 5, 0), (10, 10, 1), (15, 17, 0), (20, 22, 0), (30, 32, 20)]):
             session = f"20260101T010203Z-{i:08x}"
             path = directory / f"{session}-000000.mkv"
             if frames:
@@ -223,16 +223,16 @@ class WebTests(unittest.TestCase):
                                 "-c:v", "libx264", path], check=True)
                 rows.append((base + start, base + end if end > start else base + start + 0.1))
             else:
-                path.write_bytes(b"incomplete recording")
+                path.write_bytes(b"incomplete recording" * (1000 if start == 20 else 1))
             (directory / f".{session}.kseg").write_text(
                 f"kilix-segments 1 {session}\n"
                 f"done 0 {base + start}000000000 {base + end}000000000\n")
         q = urlencode(dict(camera=self.camera, date=day.isoformat()))
         items = json.loads(self.request("/api/recordings?" + q)[1])
-        # Day views need no media probe for a positive indexed span.
+        # A larger file with an ordinary indexed span is only probed on play.
         self.assertEqual([(r["start"], r["end"]) for r in items],
-                         sorted(rows + [(base + 15, base + 17)]))
-        for delta in (5, 15):
+                         sorted(rows + [(base + 20, base + 22)]))
+        for delta in (5, 15, 20):
             res, _ = self.request(f"/api/play?{q}&source=segment&start={base + delta}")
             self.assertEqual(res.status, 404)
         res, _ = self.request(f"/api/play?{q}&source=segment&start={base + 10}")
@@ -248,6 +248,56 @@ class WebTests(unittest.TestCase):
         self.assertEqual(int(frames), 41)
         res, _ = self.request(f"/api/export?{q}&start={base + 2}&end={base + 10}")
         self.assertEqual(res.status, 404)
+
+    def test_short_recording_without_container_duration(self):
+        day = datetime.date.fromtimestamp(self.at) - datetime.timedelta(days=3)
+        at = int(datetime.datetime.combine(day, datetime.time(12)).timestamp())
+        directory = self.store / "segments" / self.camera
+        session = "20260101T010203Z-0000eeee"
+        path = directory / f"{session}-000000.mkv"
+        # The streaming Matroska muxer does not write a final duration.
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=black:s=64x48:r=10", "-frames:v", "5", "-c:v", "libx264",
+                        "-bf", "0", "-live", "1", path], check=True)
+        (directory / f".{session}.kseg").write_text(
+            f"kilix-segments 1 {session}\ndone 0 {at}000000000 {at}500000000\n")
+        q = urlencode(dict(camera=self.camera, date=day.isoformat()))
+        item, = json.loads(self.request("/api/recordings?" + q)[1])
+        self.assertEqual((item["start"], item["end"]), (at, at + .5))
+        res, data = self.request(f"/api/export?{q}&start={at}&end={at + 1}")
+        self.assertEqual(res.status, 200, data[:200])
+        movie = self.root / "short.mp4"
+        movie.write_bytes(data)
+        frames = subprocess.check_output(["ffprobe", "-v", "error", "-count_frames",
+                                          "-select_streams", "v:0", "-show_entries",
+                                          "stream=nb_read_frames", "-of", "csv=p=0", movie])
+        self.assertEqual(int(frames), 5)
+
+    def test_first_video_packet_precedes_reported_start(self):
+        day = datetime.date.fromtimestamp(self.at) - datetime.timedelta(days=4)
+        at = int(datetime.datetime.combine(day, datetime.time(12)).timestamp())
+        directory = self.store / "segments" / self.camera
+        session = "20260101T010203Z-0000aaaa"
+        path = directory / f"{session}-000000.mkv"
+        # With one picture and delayed audio, Matroska can report the audio
+        # start as the beginning of the entire file. Seeking to it loses video.
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=blue:s=64x48:r=10:d=0.1", "-itsoffset", "1.5",
+                        "-f", "lavfi", "-i", "sine=sample_rate=8000:duration=0.5",
+                        "-c:v", "libx264", "-c:a", "pcm_s16le", "-bf", "0", path], check=True)
+        (directory / f".{session}.kseg").write_text(
+            f"kilix-segments 1 {session}\ndone 0 {at}000000000 {at}040000000\n")
+        q = urlencode(dict(camera=self.camera, date=day.isoformat(), start=at))
+        for route in (f"/api/play?{q}&source=segment", f"/api/export?{q}&end={at + 1}"):
+            res, data = self.request(route)
+            self.assertEqual(res.status, 200, data[:200])
+            movie = self.root / "first.mp4"
+            movie.write_bytes(data)
+            frame = subprocess.check_output(["ffmpeg", "-v", "error", "-i", movie,
+                                             "-vf", "scale=1:1", "-pix_fmt", "rgb24",
+                                             "-f", "rawvideo", "-"])
+            self.assertEqual(len(frame), 3)
+            self.assertGreater(frame[2], 200)
 
     def test_live_ring(self):
         lib = c.CDLL(str(BINARY.parent/"display/frames.so"))
