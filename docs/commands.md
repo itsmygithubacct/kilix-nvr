@@ -53,12 +53,19 @@ began while the recorder was restarting, before its new session's first
 segment, is cut from where that footage begins.
 
 When video ends early, automatic recording keeps the available portion
-if it includes video from the event itself. The recorder logs the short
-cut and indexes it as `partial` in a separate `.partial.mkv` file.
+if it includes video from the event itself. The recorder checks the last
+video packet before the requested end. Audio can continue through a
+camera outage, and pictures can resume later in the same file.
+The recorder logs a short cut and indexes it as `partial` in a separate
+`.partial.mkv` file.
 `play <event>` prefers a complete clip and warns before playing a partial
 one. The JSON event fields `has_partial_clip` and `has_clip` distinguish
 these recordings. A manual cut still requires the end of the event.
-Neither mode joins footage across a gap inside an event.
+Neither mode joins separate recording sessions across a gap inside an
+event. A single stream can still have missing or damaged frames.
+In the wall's **Camera recordings** panel, expand the camera and select
+**Partial** to watch a clip with a known start and video end. The wall
+lists it separately from complete motion clips.
 
 If recording stops unexpectedly, the next start closes interrupted events
 using the last saved camera second and any later detections. If the

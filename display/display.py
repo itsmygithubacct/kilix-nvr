@@ -24,7 +24,7 @@ import weakref
 from collections import OrderedDict
 from pathlib import Path
 
-from archive import read_archive
+from archive import clip_times, read_archive
 from export_media import copy_media, media_item, suggested_name
 import screensaver
 
@@ -544,6 +544,7 @@ class Player:
         self.frame = None
         self.status = ""
         self.position = self.duration = 0.0
+        self.media_start = None
         self.proc = None
         self.lock = threading.Condition()
         self.paused = False
@@ -656,20 +657,25 @@ class Player:
     def play(self, row, seek=0):
         self.paused, self.speed = False, 1.0
         self.loop_from = seek
-        self.start(row, seek)
+        self.start(row, seek, initial=True)
 
-    def start(self, row, seek):
+    def wall_time(self, row):
+        start = self.media_start if self.row == row and self.media_start is not None else row[0]
+        return start + self.position
+
+    def start(self, row, seek, initial=False):
         self.stop(row[3] if row[4] == "Kilix" and self.sources.host else None)
         generation = self.generation
         self.row, self.ended = row, False
+        self.media_start = row[0]
         self.position = seek
         self.duration = max(0, row[1] - row[0])
         self.status = "Opening recording…"
         threading.Thread(
-            target=self.decode, args=(generation, row, seek), daemon=True
+            target=self.decode, args=(generation, row, seek, initial), daemon=True
         ).start()
 
-    def decode(self, generation, row, seek):
+    def decode(self, generation, row, seek, initial):
         from PIL import Image
 
         _, _, _, path, origin = row
@@ -686,6 +692,25 @@ class Player:
                     if generation != self.generation:
                         return
             if origin == "Kilix":
+                if row[2] == "Motion clip":
+                    start, end = clip_times(path)
+                elif row[2] == "Partial clip":
+                    start, end = row[:2]
+                else:
+                    start, end = None, None
+                with self.lock:
+                    if generation != self.generation:
+                        return
+                    if start is not None:
+                        self.media_start = start
+                        # A detection starts at a wall time. Playback controls
+                        # and loop restarts already use positions in the file.
+                        if initial and seek > 0:
+                            seek += row[0] - start
+                            if seek < 0 or (end is not None and seek >= end - start):
+                                self.status = "Footage unavailable"
+                                return
+                            self.position = self.loop_from = seek
                 duration = subprocess.run(
                     [
                         "ffprobe",
@@ -706,10 +731,12 @@ class Player:
                     try:
                         info = json.loads(duration.stdout)
                         seconds = float(info.get("format", {}).get("duration", "nan"))
-                        if math.isfinite(seconds) and seconds > 0:
-                            self.duration = seconds
                         with self.lock:
                             if generation == self.generation:
+                                if end is not None:
+                                    self.duration = end - start
+                                elif math.isfinite(seconds) and seconds > 0:
+                                    self.duration = seconds
                                 self.has_audio = any(stream.get("codec_type") == "audio"
                                                      for stream in info.get("streams", ()))
                                 self.audio_path = path
@@ -1110,7 +1137,7 @@ class Wall:
                 key=lambda pair: -pair[1][0],
             )
             self.recordings = [
-                (cam, row) for cam, row in indexed if row[2] == "Recording"
+                (cam, row) for cam, row in indexed if row[2] in ("Recording", "Partial clip")
             ]
             self.history = [row for cam, row in indexed if cam == self.camera]
             by_camera = {}
@@ -1146,6 +1173,7 @@ class Wall:
                     key=lambda r: (
                         max(r[0] - self.anchor, self.anchor - r[1], 0),
                         r[2] != "Motion clip",
+                        r[2] == "Partial clip",
                         abs(r[0] - self.anchor),
                     ),
                 )
@@ -1460,7 +1488,7 @@ class Wall:
             return selection[1].copy(), selection[1].info.get("received_at", time.time())
         if (selection[0] == "row" and selection[1] == self.selected
                 and self.player.frame is not None and self.camera == camera):
-            return self.player.frame.copy(), selection[1][0] + self.player.position
+            return self.player.frame.copy(), self.player.wall_time(selection[1])
         return None, None
 
     def start_drawing(self, camera, selection, detector, label):
@@ -1896,8 +1924,7 @@ class Wall:
                 if self.player.frame:
                     placed = picture(self.player.frame, (pad, line * 3, split - pad, bottom), self.camera)
                     if self.selected:
-                        overlay(placed, self.boxes_at(self.camera,
-                                                      self.selected[0] + self.player.position),
+                        overlay(placed, self.boxes_at(self.camera, self.player.wall_time(self.selected)),
                                 self.camera)
                 text(pad, bottom, self.player.status, muted)
                 label = "● Live"
@@ -2307,7 +2334,8 @@ class Wall:
                 continue
             self.media_targets.append(((x0, y, x1, y + line), cam, ("row", row)))
             stamp = dt.datetime.fromtimestamp(row[0]).strftime("%m/%d %H:%M:%S")
-            d.text((x0 + pad, y), f"  {stamp}  {row[4]}", font=self.record_font,
+            label = "Partial" if row[2] == "Partial clip" else row[4]
+            d.text((x0 + pad, y), f"  {stamp}  {label}", font=self.record_font,
                    fill=accent if row == self.selected else ink)
             self.targets.append(
                 ((x0, y, x1, y + line), self.open_recording, (cam, row))

@@ -2,6 +2,7 @@
 import json
 import os
 import secrets
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -100,7 +101,74 @@ with tempfile.TemporaryDirectory() as folder:
     assert archive.footage_at(camera, 111) == (str(clip), 2.)
     candidate, = archive.candidates(camera, "100,120,detection")
     assert candidate["path"] == str(clip) and candidate["offset"] == 2.
+    # An event may have begun well before the requested label or replay.
+    # The continuous copy has already expired at the end of this event.
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("UPDATE event SET ended=5800 WHERE id=1")
+        db.execute("INSERT INTO detection VALUES(1, 5600, 'animal')")
+    assert archive.footage_at(camera, 5600) == (str(clip), 5491.)
+    candidate, = archive.candidates(camera, "5590,5610,detection")
+    assert candidate["path"] == str(clip) and candidate["offset"] == 5491.
+    assert archive.footage_at(camera, 5900) == (None, 0.)
 print("ok archive uses the indexed end for frames and training samples")
+
+# A partial event has video for its first second and two seconds of
+# pre-roll. Audio continued through the gap. Only the pictures count.
+with tempfile.TemporaryDirectory() as folder:
+    archive.ROOT = Path(folder)
+    (archive.ROOT / "state").mkdir()
+    source = archive.ROOT / "sample.mkv"
+    partial = archive.ROOT / "sample.partial.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=s=64x48:r=10:d=3", "-f", "lavfi", "-i", "anullsrc=d=8",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le",
+                    source], check=True)
+    packet = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+        "-show_data_hash", "sha256", "-show_entries", "packet=data_hash",
+        "-of", "csv=p=0", source], text=True).strip()
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", source, "-c", "copy",
+                    "-metadata", f"kilix_anchor=100.25|{packet}", partial], check=True)
+    camera = "pausecam"
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("CREATE TABLE event(id, camera, started, ended)")
+        db.execute("CREATE TABLE media(event, path, kind)")
+        db.execute("CREATE TABLE detection(event, at, label)")
+        db.execute("INSERT INTO event VALUES(1, ?, 102, 108)", (camera,))
+        db.execute("INSERT INTO media VALUES(1, ?, 'partial')", (str(partial),))
+        db.executemany("INSERT INTO detection VALUES(1, ?, ?)", [(102.5, "animal"), (104, "car")])
+    with patch.object(archive, "cameras", return_value=[camera]):
+        assert archive.read_archive("history", camera) == [
+            [100.25, 103.25, "Partial clip", str(partial)]]
+    assert web_archive.recordings(camera, 99, 101) == [
+        (100.25, 103.25, "partial", str(partial))]
+    assert web_archive.recordings(camera, 103.25, 108) == []
+    assert archive.footage_at(camera, 102.5, exact=True) == (str(partial), 2.25)
+    assert archive.footage_at(camera, 103.25) == (None, 0.)
+    hit, = archive.candidates(camera, "99,108,detection")
+    assert hit["path"] == str(partial) and hit["offset"] == 2.25
+    assert web_archive.cuts(camera, 100.25, 101, "partial")[0][:2] == (100.25, 103.25)
+    assert web_archive.cuts(camera, 102, 108)[0][:2] == (102, 103.25)
+    try:
+        web_archive.cuts(camera, 104, 108)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("Audio was offered as missing video")
+    # Older recorders could call this file complete. Respect its actual
+    # video end even if the event index still covers the missing seconds.
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("UPDATE media SET kind='clip'")
+    assert archive.footage_at(camera, 102.5, exact=True) == (str(partial), 2.25)
+    assert archive.footage_at(camera, 104) == (None, 0.)
+    assert web_archive.cuts(camera, 102, 108)[0][:2] == (102, 103.25)
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("UPDATE media SET kind='partial'")
+    # Replacing a file invalidates the timing, even with a cached path.
+    source.replace(partial)
+    assert not web_archive.recordings(camera, 99, 108)
+    assert archive.footage_at(camera, 102.5) == (None, 0.)
+print("ok partial clips expose only their anchored video")
 
 # An interrupted writer may have declared a picture stream but written
 # only audio packets. The same name can later hold a completed recording.

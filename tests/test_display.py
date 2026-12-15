@@ -452,6 +452,28 @@ class DisplayTests(unittest.TestCase):
         self.assertIsNone(wall.selected)
         self.assertEqual(wall.player.status, "Footage unavailable")
 
+    def test_partial_recording_is_listed_and_plays_only_within_its_span(self):
+        wall = display.Wall(display.Sources({}))
+        self.addCleanup(wall.pool.shutdown)
+        partial = (100.25, 103.25, "Partial clip", "part.mkv", "Kilix")
+        original = (99, 110, "Recording", "full.mkv", "Kilix")
+        data = {"Kilix cameras": ["cam1"], ("history", "cam1", "Kilix"): [partial]}
+        wall.update = lambda key, *args: data.get(key)
+        wall.player.play = Mock()
+        wall.toggle_recordings("cam1")
+        wall.open_clip(("cam1", 102, "motion"), 0)
+        wall.tick()
+        self.assertIn(("cam1", partial), wall.record_rows)
+        wall.player.play.assert_called_once_with(partial, 1.75)
+        wall.open_clip(("cam1", 104, "motion"), 0)
+        wall.tick()
+        self.assertIsNone(wall.selected)
+        self.assertEqual(wall.player.status, "Footage unavailable")
+        data["history", "cam1", "Kilix"] = [partial, original]
+        wall.open_clip(("cam1", 102, "motion"), 0)
+        wall.tick()
+        wall.player.play.assert_called_with(original, 3)
+
     def test_remote_transfer_releases_files_on_stop_and_failure(self):
         source = Mock(ssh=["sh", "-c"])
         with tempfile.TemporaryDirectory() as folder:
@@ -601,6 +623,34 @@ class DisplayTests(unittest.TestCase):
         ):
             (row,) = source.history("front", "Frigate")
         self.assertTrue(row[3].endswith("/start/100.0/end/109.125/clip.mp4"))
+
+    def test_anchored_picture_time_and_detection_seek(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "colors.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "color=red:s=64x48:r=8:d=2", "-f", "lavfi", "-i",
+                            "color=blue:s=64x48:r=8:d=2", "-filter_complex", "concat=n=2:v=1:a=0",
+                            "-c:v", "libx264", path], check=True)
+            row = (102, 105, "Motion clip", str(path), "Kilix")
+            player = display.Player(display.Sources({}))
+            with patch.object(display, "clip_times", return_value=(100.25, 104.25)):
+                try:
+                    player.play(row, .25)
+                    for expected, channel in [(2, 2), (.5, 0)]:
+                        if channel == 0:
+                            player.seek(.5)
+                        deadline = time.monotonic() + 5
+                        while player.frame is None and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        with player.lock:
+                            self.assertIsNotNone(player.frame, player.status)
+                            self.assertGreater(player.frame.getpixel((320, 180))[channel], 200)
+                            self.assertAlmostEqual(player.position, expected, delta=.5)
+                            self.assertEqual(player.wall_time(row), 100.25 + player.position)
+                            self.assertEqual(player.duration, 4)
+                            self.assertEqual(player.loop_from, 2)
+                finally:
+                    player.stop()
 
     def test_transport_for_clips_and_recordings(self):
         def wait_until(predicate):

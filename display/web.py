@@ -264,15 +264,16 @@ class Handler(BaseHTTPRequestHandler):
         speed = 1.0 if route == "/api/play" else float(q.get("speed", "1"))
         name = "recording.mp4" if speed == 1 else f"timelapse-x{speed:g}.mp4"
         disposition = "inline" if route == "/api/play" else f'attachment; filename="{name}"'
-        return self.send_export(camera, at, end, source, disposition, speed)
+        moment = float(q["at"]) if route == "/api/play" and "at" in q else None
+        return self.send_export(camera, at, end, source, disposition, speed, moment)
 
-    def send_export(self, camera, at, end, source, disposition, speed=1.0):
+    def send_export(self, camera, at, end, source, disposition, speed=1.0, moment=None):
         if not self.server.encoders.acquire(False):
             return self.reply("Another export is running. Try again shortly.", status=429)
         try:
             with tempfile.TemporaryDirectory(dir=archive.ROOT / "state") as tmp:
                 if speed == 1:
-                    output = media.export(camera, at, end, Path(tmp), source)
+                    output = media.export(camera, at, end, Path(tmp), source, moment)
                 else:
                     output = Path(tmp) / "timelapse.mp4"
                     fast_export.render(camera, at, end, speed, output)

@@ -206,6 +206,81 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request("/api/export?"+q+"&start=0&end=10")[0].status, 404)
         self.assertEqual(self.request("/api/export?"+q+"&start=1&end=0")[0].status, 400)
 
+    def test_timeline_seek_uses_the_file_clock_including_preroll(self):
+        day = datetime.date.fromtimestamp(self.at) - datetime.timedelta(days=13)
+        base = int(datetime.datetime.combine(day, datetime.time(12)).timestamp())
+        folder = self.store / "segments" / self.camera
+        # Two H.264 rotations, red then blue. Retain just the real worker's
+        # output so a surviving source segment cannot hide a bad clock.
+        work = self.store / "colors"
+        parts = work / "segments" / self.camera
+        parts.mkdir(parents=True)
+        (work / "clips").mkdir()
+        session = "20260101T010203Z-0000aabb"
+        index = f"kilix-segments 1 {session}\n"
+        for i, delta in enumerate((0, 2)):
+            name = datetime.datetime.fromtimestamp(self.at + delta).strftime("%Y-%m-%d_%H.%M.%S.mkv")
+            (parts / f"{session}-{i:06d}.mkv").write_bytes((folder / name).read_bytes())
+            index += f"done {i} {base + delta}250000000 {base + delta + 2}250000000\n"
+        (parts / f".{session}.kseg").write_text(index)
+        subprocess.run([BINARY, "--clip-worker", self.camera, "31", str(base + 1), str(base + 5)],
+                       env={**self.env, "KILIX_NVR_HOME": str(work)}, check=True)
+        clip = work / "clips" / f"{self.camera}-31.mkv"
+        with closing(sqlite3.connect(self.store / "state/events.db")) as db:
+            with db:
+                ident = db.execute("INSERT INTO event(camera,started,ended) VALUES(?,?,?)",
+                                   (self.camera, base + 1, base + 5)).lastrowid
+                db.execute("INSERT INTO media(event,path,kind) VALUES(?,?,'clip')", (ident, str(clip)))
+            try:
+                route = "/api/play?" + urlencode(dict(camera=self.camera, source="clip", start=base+1))
+                for query, channel in [("", 0), (f"&at={base + 2.25}", 2)]:
+                    res, data = self.request(route + query)
+                    self.assertEqual(res.status, 200, data[:200])
+                    movie = self.root / "color-play.mp4"
+                    movie.write_bytes(data)
+                    first = subprocess.check_output([
+                        "ffmpeg", "-loglevel", "error", "-i", movie, "-frames:v", "1",
+                        "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                    self.assertGreater(first[channel], 200)
+                self.assertEqual(self.request(route + f"&at={base + 4.25}")[0].status, 404)
+                self.assertEqual(self.request(route + "&at=nan")[0].status, 400)
+            finally:
+                with db:
+                    db.execute("DELETE FROM media WHERE event=?", (ident,))
+                    db.execute("DELETE FROM event WHERE id=?", (ident,))
+
+    def test_partial_playback_uses_the_video_clock(self):
+        day = datetime.date.fromtimestamp(self.at) - datetime.timedelta(days=12)
+        base = int(datetime.datetime.combine(day, datetime.time(12)).timestamp())
+        name = datetime.datetime.fromtimestamp(self.at).strftime("%Y-%m-%d_%H.%M.%S.mkv")
+        source = self.store / "segments" / self.camera / name
+        clip = self.store / "short.partial.mkv"
+        packet = subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+            "-show_data_hash", "sha256", "-show_entries", "packet=data_hash",
+            "-of", "csv=p=0", source], text=True).strip()
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", source, "-c", "copy",
+                        "-metadata", f"kilix_anchor={base}.25|{packet}", clip], check=True)
+        with closing(sqlite3.connect(self.store / "state/events.db")) as db:
+            with db:
+                ident = db.execute("INSERT INTO event(camera,started,ended) VALUES(?,?,?)",
+                                   (self.camera, base + 1, base + 9)).lastrowid
+                db.execute("INSERT INTO media(event,path,kind) VALUES(?,?,'partial')",
+                           (ident, str(clip)))
+            try:
+                q = urlencode(dict(camera=self.camera, date=day.isoformat()))
+                rows = json.loads(self.request("/api/recordings?" + q)[1])
+                self.assertEqual(rows, [dict(start=base + .25, end=base + 2.25, source="partial")])
+                res, data = self.request(f"/api/play?{q}&source=partial&start={base}.25")
+                self.assertEqual(res.status, 200, data[:200])
+                self.assertIn(b"ftyp", data[:16])
+                res, _ = self.request(f"/api/export?{q}&start={base+3}&end={base+8}")
+                self.assertEqual(res.status, 404)
+            finally:
+                with db:
+                    db.execute("DELETE FROM media WHERE event=?", (ident,))
+                    db.execute("DELETE FROM event WHERE id=?", (ident,))
+
     def test_recording_bounds_and_interrupted_files(self):
         day = datetime.date.fromtimestamp(self.at) - datetime.timedelta(days=2)
         base = int(datetime.datetime.combine(day, datetime.time(12)).timestamp())

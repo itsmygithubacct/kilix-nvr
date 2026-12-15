@@ -157,47 +157,53 @@ async function recordings() {
         ctx.fillRect((r.start-first)/(last-first)*track.width, 0,
                      Math.max(1,(r.end-r.start)/(last-first)*track.width), track.height);
     }
-    seek.type = "range"; seek.min = first; seek.max = last; seek.step = 1;
+    seek.type = "range"; seek.min = first; seek.max = last; seek.step = "any";
     seek.setAttribute("aria-label","Recording time"); seek.id = "times";
-    let playOffset = 0;
+    let playAt = null;
     function seekTime(at) {
         seek.value = at; position.value = clock(at);
-        const index = rows.findIndex(r => r.start <= at && at < r.end);
+        let index = -1;
+        for (const source of ["segment", "clip", "partial"]) {
+            index = rows.findIndex(r => r.source === source && r.start <= at && at < r.end);
+            if (index >= 0) break;
+        }
         list.selectedIndex = index;
         play.disabled = index < 0;
-        playOffset = index < 0 ? 0 : at - rows[index].start;
+        playAt = index < 0 ? null : at;
         if (index < 0) position.value += " · No recording";
         else range(false);
     }
     seek.oninput = () => seekTime(Number(seek.value));
-    track.onclick = e => seekTime(Math.round(first + (last-first)*e.offsetX/track.clientWidth));
+    track.onclick = e => seekTime(first + (last-first)*e.offsetX/track.clientWidth);
     const picker = node("label","Recording");
     picker.append(list);
     const play = node("button","Play"), row = node("div",undefined,"row");
     row.append(picker,play);
     const form = node("form"), inputs = ["From","Until"].map(title => {
         const label = node("label",title), input = node("input");
-        input.type = "datetime-local"; input.required = true; input.step = 1;
+        input.type = "datetime-local"; input.required = true; input.step = .001;
         label.append(input); form.append(label); return input;
     });
     function range(reset=true) {
         const r = rows[list.selectedIndex];
-        if (reset) { seek.value = r.start; position.value = clock(r.start); playOffset = 0; play.disabled = false; }
+        if (reset) { seek.value = r.start; position.value = clock(r.start); playAt = null; play.disabled = false; }
         [r.start,r.end].forEach((v,i) => {
             const d = new Date(v*1000);
-            inputs[i].value = new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,19);
+            inputs[i].value = new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,23);
         });
     }
     list.onchange = range; range();
     play.onclick = run(async () => {
         play.disabled = true; $("status").textContent = "Preparing playback…";
         try {
-            const r = rows[list.selectedIndex], blob = await (await api("play",{camera,start:r.start,source:r.source})).blob();
+            const r = rows[list.selectedIndex], params = {camera,start:r.start,source:r.source};
+            if (playAt !== null) params.at = playAt;
+            const blob = await (await api("play",params)).blob();
             if (version !== g) return;
             if (movie) URL.revokeObjectURL(movie);
-            movie = URL.createObjectURL(blob); player.src = movie; player.currentTime = playOffset;
+            movie = URL.createObjectURL(blob); player.src = movie;
             $("status").textContent = ""; await player.play();
-        } finally { play.disabled = false; }
+        } finally { play.disabled = list.selectedIndex < 0; }
     });
     const speedLabel = node("label","Speed"), speed = node("select");
     for (const [value,text] of [["1","Real time"],["10","10× timelapse"],["60","60× timelapse"],

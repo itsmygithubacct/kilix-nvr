@@ -423,6 +423,7 @@ def candidates(camera, spec):
         raise ValueError("candidates: START,END[,KINDS[,LIMIT[,STEP]]]")
     video = recordings(camera, start)
     clips = []
+    partials = []
     rows = []
 
     def locate(at):
@@ -432,25 +433,32 @@ def candidates(camera, spec):
             return hit
         for clip_start, clip_end, path in clips:
             if clip_start <= at <= max(clip_end, clip_start + 1):
-                origin = clip_start_time(path)
-                return path, at - (clip_start if origin is None else origin)
+                offset = clip_offset(path, at, clip_start)
+                if offset is not None:
+                    return path, offset
+        for begin, stop, path in partials:
+            if begin <= at < stop:
+                return path, at - begin
         return None, 0.0
 
     db = ROOT / "state/events.db"
     if db.exists():
         with reader(db) as con:
+            # A long event can begin hours before the requested window.
             for started, ended, path in con.execute(
                     """SELECT e.started, e.ended, m.path FROM event e JOIN media m ON m.event=e.id
-                    WHERE e.camera=? AND m.kind='clip' AND e.started BETWEEN ? AND ?
-                    ORDER BY e.started""", (camera, start - 600, end)):
+                    WHERE e.camera=? AND m.kind='clip' AND e.started<=?
+                    AND (e.ended>=? OR e.started>=?)
+                    ORDER BY e.started""", (camera, end, start, start - 1)):
                 if Path(path).is_file():
                     clips.append((started, ended, path))
             if "motion" in kinds:
                 for started, ended, path in clips:
                     if start <= started <= end:
                         middle = min(2.0, max(0, (ended or started) - started) / 2)
-                        origin = clip_start_time(path)
-                        offset = middle if origin is None else started + middle - origin
+                        offset = clip_offset(path, started + middle, started)
+                        if offset is None:
+                            continue
                         rows.append({"kind": "motion", "at": started + middle, "path": path,
                                      "offset": offset, "label": ""})
             queries = []
@@ -461,6 +469,8 @@ def candidates(camera, spec):
             if "finding" in kinds:
                 queries.append(("finding", """SELECT at, label || ' (' || detector || ')'
                     FROM finding WHERE camera=? AND at BETWEEN ? AND ? ORDER BY at"""))
+            if queries:
+                partials = list(partial_recordings(con, camera, start))
             for kind, query in queries:
                 last = {}
                 try:
@@ -550,34 +560,130 @@ def verdicts(con, detector=""):
     return out
 
 
+def _h264_picture_hash(packet, width):
+    """Hash a length-prefixed H.264 packet without SPS and PPS units."""
+    if width not in (1, 2, 4):
+        return None
+    digest = hashlib.sha256()
+    offset = 0
+    picture = False
+    while offset < len(packet):
+        start = offset + width
+        size = int.from_bytes(packet[offset:start], "big")
+        end = start + size
+        if not size or end > len(packet):
+            return None
+        kind = packet[start] & 31
+        if kind not in (7, 8):
+            digest.update(packet[offset:end])
+        picture |= kind == 5
+        offset = end
+    return "SHA256:" + digest.hexdigest() if picture else None
+
+
+def _h264_matches(path, packets, stream, fingerprint):
+    # Joining H.264 rotations can insert parameter sets in a keyframe.
+    # Keep those in the recording for decoder changes. Only use this
+    # fallback when the unmodified packet hash could not be found.
+    if stream.get("codec_name") != "h264":
+        return []
+    width = int(stream["nal_length_size"])
+    sizes = [int(p["size"]) for p in packets]
+    if not sizes or min(sizes) <= 0 or sum(sizes) > 32 * 1024 * 1024:
+        return []
+    data = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0",
+        "-c:v", "copy", "-frames:v", str(len(sizes)), "-f", "data", "pipe:1"],
+        capture_output=True, check=True, timeout=15).stdout
+    if len(data) != sum(sizes):
+        return []
+    offset = 0
+    hits = []
+    for p, size in zip(packets, sizes):
+        if "K" in p["flags"]:
+            packet = memoryview(data)[offset:offset + size]
+            if ("SHA256:" + hashlib.sha256(packet).hexdigest() == p["data_hash"]
+                    and _h264_picture_hash(packet, width) == fingerprint):
+                hits.append(float(p["pts_time"]))
+        offset += size
+    return hits
+
+
 @lru_cache(maxsize=256)
-def clip_origin(path, version):
-    """Match a timestamped source packet against its stream-copied packet."""
-    def probe(entries, *extra):
-        result = subprocess.run(["ffprobe", "-v", "error", *extra, "-show_entries", entries,
-                                 "-of", "json", path], capture_output=True, check=True, timeout=15)
-        return json.loads(result.stdout)
+def _clip_times(path, version):
+    """Recover the file clock from a source packet and the end from video alone."""
+    limit = 1024
     try:
-        info = probe("format=start_time:format_tags=kilix_anchor")["format"]
+        result = subprocess.run([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", f"%+#{limit}", "-show_data_hash", "sha256",
+            "-show_entries", "format=start_time:format_tags=kilix_anchor:stream_tags=duration:"
+                             "stream=codec_name,nal_length_size:packet=pts_time,duration_time,data_hash,size,flags",
+            "-of", "json", path], capture_output=True, check=True, timeout=15)
+        data = json.loads(result.stdout)
+        info, packets = data["format"], data["packets"]
         tags = {k.lower(): v for k, v in info.get("tags", {}).items()}
         epoch, fingerprint = tags["kilix_anchor"].split("|")
-        packets = probe("packet=pts_time,data_hash", "-select_streams", "v:0",
-                        "-read_intervals", "%+#1024", "-show_data_hash", "sha256")
-        matches = [float(p["pts_time"]) for p in packets["packets"]
-                   if p.get("data_hash") == fingerprint and "pts_time" in p]
-        if len(matches) == 1:
-            return float(epoch) - matches[0] + float(info["start_time"])
-    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+        hits = [float(p["pts_time"]) for p in packets
+                if p.get("data_hash") == fingerprint and "pts_time" in p]
+        if not hits and data.get("streams"):
+            hits = _h264_matches(path, packets, data["streams"][0], fingerprint)
+        match, = hits
+        zero = float(epoch) - match
+        origin = zero + float(info["start_time"])
+        if not math.isfinite(origin):
+            return None, None
+    except (KeyError, TypeError, ValueError):
+        return None, None
+    # Short clips fit in the probe. For longer files, use Matroska's
+    # video track end. Neither the event nor trailing audio bounds video.
+    try:
+        if len(packets) < limit:
+            last = max(packets, key=lambda p: float(p["pts_time"]))
+            end = zero + float(last["pts_time"]) + float(last.get("duration_time", 0))
+        else:
+            tags = {k.lower(): v for k, v in data["streams"][0]["tags"].items()}
+            h, m, s = tags["duration"].split(":")
+            end = zero + int(h) * 3600 + int(m) * 60 + float(s)
+        if math.isfinite(end) and end > origin:
+            return origin, end
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError):
         pass
-    return None
+    return origin, None
+
+
+def clip_times(path):
+    try:
+        return _clip_times(path, _media_version(path, os.stat(path)))
+    except (OSError, subprocess.SubprocessError):
+        return None, None
 
 
 def clip_start_time(path):
-    try:
-        version = _media_version(path, os.stat(path))
-    except OSError:
-        return None
-    return clip_origin(path, version)
+    return clip_times(path)[0]
+
+
+def clip_offset(path, at, fallback=None):
+    origin, stop = clip_times(path)
+    if origin is None:
+        origin = fallback
+    if origin is not None and at >= origin and (stop is None or at < stop):
+        return at - origin
+    return None
+
+
+def partial_recordings(db, camera, since=0):
+    """Only place a partial clip on the timeline when both bounds are known."""
+    paths = db.execute("""SELECT DISTINCT m.path FROM media m JOIN event e ON e.id=m.event
+                          WHERE e.camera=? AND m.kind='partial' AND (e.ended>=? OR e.ended=0)""",
+                       (camera, since)).fetchall()
+    for path, in paths:
+        file = Path(path)
+        if not file.is_file() or not file.resolve().is_relative_to(ROOT.resolve()):
+            continue
+        begin, stop = clip_times(path)
+        if stop is not None:
+            yield begin, stop, path
 
 
 def footage_at(camera, at, exact=False):
@@ -591,14 +697,16 @@ def footage_at(camera, at, exact=False):
         with reader(db) as con:
             for started, ended, path in con.execute(
                     """SELECT e.started, e.ended, m.path FROM event e JOIN media m ON m.event=e.id
-                    WHERE e.camera=? AND m.kind='clip' AND e.started <= ? AND e.started >= ?
-                    ORDER BY e.started DESC""", (camera, at, at - 3600)):
+                    WHERE e.camera=? AND m.kind='clip' AND e.started<=?
+                    AND (e.ended>=? OR e.started>=?)
+                    ORDER BY e.started DESC""", (camera, at, at, at - 1)):
                 if at <= max(ended, started + 1) and Path(path).is_file():
-                    origin = clip_start_time(path)
-                    if origin is not None:
-                        return path, at - origin
-                    if not exact:
-                        return path, at - started
+                    offset = clip_offset(path, at, None if exact else started)
+                    if offset is not None:
+                        return path, offset
+            for begin, stop, path in partial_recordings(con, camera, at):
+                if begin <= at < stop:
+                    return path, at - begin
     return None, 0.0
 
 
@@ -1101,7 +1209,8 @@ def read_archive(action, camera="", stamp=""):
                     row = None
                 row = row or con.execute(
                     """SELECT m.path FROM media m JOIN event e ON e.id=m.event
-                    WHERE e.camera=? AND e.started=? AND m.kind='clip' LIMIT 1""",
+                    WHERE e.camera=? AND e.started=? AND m.kind IN ('clip','partial')
+                    ORDER BY m.kind='clip' DESC LIMIT 1""",
                     (camera, float(stamp)),
                 ).fetchone()
                 if not row:
@@ -1206,6 +1315,8 @@ def read_archive(action, camera="", stamp=""):
             ):
                 if Path(path).is_file():
                     rows.append([start, end, "Motion clip", path])
+            rows.extend([start, end, "Partial clip", path]
+                        for start, end, path in partial_recordings(con, camera))
     if action in ("events", "subjects", "findings", "verdicts", "unjudged", "retrain",
                   "boxes", "detector_labels"):
         return []

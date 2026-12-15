@@ -82,16 +82,23 @@ recorder.example {
   label, zone and date filters list. Marks are shared with `kilix-nvr
   reviewed`, the terminal review and the camera wall.
 - **Recordings** opens a camera and date. The green timeline shows retained
-  intervals. Select a time or choose a recording, then press **Play**. The
-  player seeks within the prepared MP4. Segment markers use the recorder's
+  intervals. Select a time or choose a recording, then press **Play**.
+  Choosing a recording plays the whole file, including pre-roll. Selecting
+  a time prepares the MP4 from that moment using the file's clock. This
+  also avoids converting the beginning of a long clip when you only need
+  the end. Segment markers use the recorder's
   rotation times and the nominal minute length when the next boundary is unknown.
+  An entry marked **partial** spans the saved video, including pre-roll.
+  The timeline includes a partial clip only when the recorder can place
+  both ends. Individual frames can still be missing within a recording.
 - **Export MP4** downloads the retained parts between **From** and **Until**.
   The fields accept a range across midnight. Calendar filters use recorder
   dates and displayed times use the browser's local timezone. The server
   probes actual video lengths, trims partial segments, joins across rotations
-  and skips recording gaps. Continuous segments take precedence where clips
-  overlap. Older event clips omit their exact pre-roll start in the index,
-  so the server estimates it from the event duration and clip length.
+  and skips recording gaps. Where sources overlap, the server prefers
+  continuous segments, then complete clips, then partial clips. It uses a
+  saved packet timestamp to align clips. For older complete clips without
+  one, it estimates pre-roll from the event duration and clip length.
   Exports transcode to H.264 with AAC when audio is present. **Speed**
   turns the range into a silent timelapse at 10x to 1800x (see
   [timelapse](timelapse.md#a-stretch-of-footage-sped-up)); the download is

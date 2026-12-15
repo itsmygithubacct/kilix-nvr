@@ -165,7 +165,8 @@ def thumbnail(kind, ident, width=320):
                 if row and Path(row[0]).is_file():
                     return picture(media_path(row[0]), 0, width)
             for path, in db.execute("""SELECT path FROM media WHERE event=?
-                    AND kind IN ('clip','still') ORDER BY kind='still' DESC""", (ident,)):
+                    AND kind IN ('clip','still','partial')
+                    ORDER BY kind='still' DESC, kind='clip' DESC""", (ident,)):
                 if Path(path).is_file():
                     return picture(media_path(path), 0, width)
             row = db.execute("SELECT camera,started FROM event WHERE id=?", (ident,)).fetchone()
@@ -214,6 +215,9 @@ def recordings(camera, start, end):
                 SELECT e.started,e.ended,m.path FROM media m JOIN event e ON e.id=m.event
                 WHERE e.camera=? AND m.kind='clip' AND e.started<? AND e.ended>?""",
                 (camera, end, start)) if Path(path).is_file())
+            rows.extend((at, stop, "partial", path)
+                        for at, stop, path in archive.partial_recordings(db, camera, start)
+                        if at < end and stop > start)
     return sorted(rows)
 
 
@@ -223,7 +227,7 @@ def cuts(camera, start, end, source=""):
     they cover an instant, clips filling the rest, gaps left out."""
     if not (math.isfinite(start) and math.isfinite(end) and end > start):
         raise ValueError("End must be after start")
-    if source not in ("", "segment", "clip"):
+    if source not in ("", "segment", "clip", "partial"):
         raise ValueError("Unknown recording type")
     available = []
     for at, stop, kind, path in recordings(camera, start, end):
@@ -242,13 +246,20 @@ def cuts(camera, start, end, source=""):
         if not details:
             continue
         length, width, height, audio, early = details
-        # Older event clips contain up to ten seconds of pre-roll without
-        # a stored media start time. Recover it from a complete clip.
+        # A keyframe seek can include more than the nominal pre-roll.
+        # Estimate it only for older clips without a packet anchor.
         if kind == "clip":
-            at -= min(10, max(0, length - (stop-at)))
+            origin, video_end = archive.clip_times(path)
+            if origin is None:
+                at -= min(10, max(0, length - (stop-at)))
+            else:
+                at = origin
+                if video_end is not None:
+                    length = min(length, video_end - origin)
         begin = at if source else max(start, at)
         finish = at+length if source else min(end, at+length)
-        if not source and kind == "segment" and archive.SEGMENT_NUMBERED.match(file.name):
+        if kind == "partial" or (not source and kind == "segment"
+                                 and archive.SEGMENT_NUMBERED.match(file.name)):
             finish = min(finish, stop)
         if finish > begin:
             available.append((kind, begin, finish, file, at, width, height, early, audio))
@@ -260,7 +271,7 @@ def cuts(camera, start, end, source=""):
     cuts = []
     covered = []
     for kind, begin, finish, file, at, width, height, early, audio in sorted(
-            available, key=lambda r: (r[0] != "segment", r[1])):
+            available, key=lambda r: (r[0] != "segment", r[0] == "partial", r[1])):
         cursor = begin
         for left, right in covered:
             if left >= finish:
@@ -286,8 +297,17 @@ def cuts(camera, start, end, source=""):
     return cuts
 
 
-def export(camera, start, end, folder, source=""):
+def export(camera, start, end, folder, source="", moment=None):
     pieces_of = cuts(camera, start, end, source)
+    if moment is not None:
+        # The list identifies a clip by its event time. A timeline seek
+        # needs the measured file clock, including any keyframe pre-roll.
+        if not source or not math.isfinite(moment):
+            raise ValueError("Choose a recording and a finite playback time")
+        begin, finish, *details = pieces_of[0]
+        if not begin <= moment < finish:
+            raise FileNotFoundError("No retained footage at this time")
+        pieces_of = [(moment, finish, *details)]
     w, h = (v + v % 2 for v in pieces_of[0][4:6])
     with_audio = any(cut[-1] for cut in pieces_of)
     pieces = []

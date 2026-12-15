@@ -240,9 +240,10 @@ static bool segment_preceding(const char *camera, int64_t at, char *out,
     return found;
 }
 
-/* Determine the end of the video stream itself. A container can have
- * trailing audio and can lack a duration in its header. */
-static double video_seconds(const char *path)
+/* A camera can skip several seconds and resume in the same file while
+ * audio continues. Count only video before the exclusive outpoint.
+ * Probe the whole stream because packets can arrive out of PTS order. */
+static double video_seconds(const char *path, double outpoint, bool *trim)
 {
     int pipefd[2];
     if (pipe(pipefd) < 0) return 0;
@@ -263,9 +264,10 @@ static double video_seconds(const char *path)
         char line[160];
         while (fgets(line, sizeof(line), output)) {
             double pts, length = 0;
-            if (sscanf(line, "%lf,%lf", &pts, &length) >= 1 &&
-                isfinite(pts) && isfinite(length) && pts + length > end)
-                end = pts + length;
+            if (sscanf(line, "%lf,%lf", &pts, &length) < 1 ||
+                !isfinite(pts) || !isfinite(length) || !isfinite(pts + length)) continue;
+            if (trim && (pts >= outpoint || pts + length > outpoint)) *trim = true;
+            if (pts < outpoint && pts + length > end) end = pts + length;
         }
         fclose(output);
     } else {
@@ -285,7 +287,10 @@ bool knvr_clip_segment_at(const char *camera, int64_t at, char *out,
 
     if (!segment_preceding(camera, at, out, size, &began)) return false;
     if (start != NULL) *start = began;
-    return (double)(at - began) < video_seconds(out);
+    /* A later packet in this file does not prove the requested second
+     * contains a picture. */
+    const double offset = (double)at - (double)began;
+    return offset < video_seconds(out, offset + 1, NULL);
 }
 
 bool knvr_clip_segment_covering(const char *camera, int64_t at, char *out, size_t size)
@@ -399,7 +404,7 @@ static bool session_successor(const krtsp_segment *previous, const krtsp_segment
  * is refused. */
 static bool clip_manifest(FILE *list, const char *camera, const char *first,
                           long offset, int64_t trigger, int64_t end, int why,
-                          char *opening, size_t opening_size, int64_t *opening_start, bool *partial)
+                          char *opening, size_t opening_size, double *opening_start, bool *partial)
 {
     char directory[KNVR_PATH_MAX];
     const char *slash = strrchr(first, '/');
@@ -425,8 +430,15 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
         if (started && at < (double)end && !strchr(name, '\n') && !strchr(name, '\r')) {
             char path[KNVR_PATH_MAX];
             int n = snprintf(path, sizeof(path), "%s/%s", directory, name);
+            /* The manifest uses microseconds. Round the exclusive end up
+             * so a packet just before it survives, including at a whole
+             * millisecond. Subtract whole seconds before scaling. */
+            const double seconds = (double)end - (double)all[i].start;
+            const int64_t fraction_us = all[i].start_ns % 1000000000LL / 1000;
+            const double outpoint = (seconds * 1e6 - (double)fraction_us) / 1e6;
+            bool trim = false;
             double stop = (n >= 0 && (size_t)n < sizeof(path))
-                              ? at + video_seconds(path) : at;
+                              ? at + video_seconds(path, outpoint, &trim) : at;
             bool first_file = strcmp(name, slash + 1) == 0;
             /* In the file's own media time, as the inpoint is. */
             double seek = first_file ? (double)offset : 0;
@@ -460,7 +472,7 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
                 }
                 if (!wrote) {
                     (void)snprintf(opening, opening_size, "%s", path);
-                    *opening_start = (int64_t)all[i].start;
+                    *opening_start = at;
                 }
                 if (stop > covered) covered = stop;
                 previous = &all[i];
@@ -473,8 +485,7 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
                 fputs("'\n", list);
                 if (first_file && offset > 0)
                     fprintf(list, "inpoint %ld\n", offset);
-                if (stop > (double)end)
-                    fprintf(list, "outpoint %.3f\n", (double)end - at);
+                if (trim) fprintf(list, "outpoint %.6f\n", outpoint);
             }
         }
     }
@@ -494,7 +505,8 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
         *partial = true;
         if (!ferror(list) && fseek(list, 0, SEEK_SET) == 0) return true;
         tell(why, "cannot rewind the cut's segment list: %s", strerror(errno));
-    } else if (covered + JOIN_TOLERANCE_SECONDS < (double)end) {
+    } else if (covered <= (double)trigger ||
+               covered + JOIN_TOLERANCE_SECONDS < (double)end) {
         clock_text(covered, from, sizeof(from));
         tell(why, "footage ends at %s, %.1f s before the event does", from,
              (double)end - covered);
@@ -510,7 +522,7 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
  * Preserve a reference video packet and its wall-clock time, so readers
  * can recover the clip timeline even after the source segment expires.
  * Failure to probe must never prevent recording the event. */
-static void clip_anchor(const char *segment, int64_t epoch, int64_t event_at,
+static void clip_anchor(const char *segment, double epoch, int64_t event_at,
                         char *tag, size_t size)
 {
     char interval[64], response[256], hash[65];
@@ -521,7 +533,8 @@ static void clip_anchor(const char *segment, int64_t epoch, int64_t event_at,
     if (pipe(p) != 0) {
         return;
     }
-    (void)snprintf(interval, sizeof(interval), "%lld%%+#1", (long long)(event_at - epoch));
+    const int64_t seek = event_at > (int64_t)epoch ? event_at - (int64_t)epoch : 0;
+    (void)snprintf(interval, sizeof(interval), "%lld%%+#1", (long long)seek);
     probe = fork();
     if (probe == 0) {
         (void)close(p[0]);
@@ -555,7 +568,7 @@ static void clip_anchor(const char *segment, int64_t epoch, int64_t event_at,
         sscanf(response, "%lf SHA256:%64[0-9a-f] %lf", &pts, hash, &origin) == 3 &&
         strlen(hash) == 64 && isfinite(pts) && isfinite(origin)) {
         (void)snprintf(tag, size, "kilix_anchor=%.6f|SHA256:%s",
-                       (double)epoch + pts - origin, hash);
+                       epoch + pts - origin, hash);
     }
 }
 
@@ -591,7 +604,7 @@ static _Noreturn void execute_cut(const knvr_event *event, const char *segment,
     int64_t end = event->ended > event->started ? event->ended :
                   event->started + PREROLL_SECONDS;
     char opening[KNVR_PATH_MAX];
-    int64_t opening_start = first;
+    double opening_start = (double)first;
     if (list == NULL) {
         tell(why, "cannot make the cut's segment list: %s", strerror(errno));
         _exit(1);
@@ -601,9 +614,7 @@ static _Noreturn void execute_cut(const knvr_event *event, const char *segment,
                        opening, sizeof(opening), &opening_start, salvage ? &partial : NULL))
         _exit(1);
     char tag[160] = "kilix_anchor=";
-    clip_anchor(opening, opening_start,
-                event->started > opening_start ? event->started : opening_start,
-                tag, sizeof(tag));
+    clip_anchor(opening, opening_start, event->started, tag, sizeof(tag));
     /* -ss before -i, so ffmpeg seeks by keyframe instead of decoding
      * and discarding everything up to the offset. */
     char temporary[KNVR_PATH_MAX];
@@ -645,7 +656,7 @@ static _Noreturn void execute_cut(const knvr_event *event, const char *segment,
     if (waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
         char short_path[KNVR_PATH_MAX];
         if (partial && (!partial_path(output, short_path, sizeof(short_path)) ||
-                        video_seconds(temporary) <= 0)) {
+                        video_seconds(temporary, INFINITY, NULL) <= 0)) {
             unlink(temporary);
             tell(why, "cannot save a playable partial clip");
             _exit(1);

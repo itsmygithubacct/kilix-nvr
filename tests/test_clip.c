@@ -8,8 +8,8 @@
  * that deletes video needs to be shown deleting the right video and, more
  * importantly, not the wrong one.
  *
- * The cut itself is not tested here: it is ffmpeg copying a stream, and a
- * test of it would be a test of ffmpeg.
+ * The cut fixtures exercise the recorder's choice of packets and its
+ * handling of gaps, restarts and partial files.
  */
 
 #include "knvr_clip.h"
@@ -708,7 +708,91 @@ static bool test_cut_across_segments_of_one_session(void)
     return true;
 }
 
-/* The clip's anchor tag: the wall-clock second its first packet was shown. */
+/* A camera can resume in the same file. Pictures after the cut and an
+ * uninterrupted audio track must not make a short video look complete. */
+static bool test_cut_during_video_gap(void)
+{
+    const char *session = "20200101T010000Z-00000025";
+    char dir[KNVR_PATH_MAX], cmd[3 * KNVR_PATH_MAX + 512], records[160];
+    char path[KNVR_PATH_MAX];
+    const int64_t base = SHAPE_BASE * 1000000000LL;
+    CHECK(knvr_paths_subdir(dir, sizeof(dir), "segments"));
+    int length = snprintf(cmd, sizeof(cmd),
+        "mkdir -p '%s/pausecam' && ffmpeg -nostdin -v error -y "
+        "-f lavfi -i testsrc2=s=160x90:r=10:d=21 -f lavfi -i anullsrc=d=21 "
+        "-vf 'select=lt(n\\,30)+gte(n\\,150)' -vsync 0 -c:v libx264 "
+        "-preset ultrafast -g 10 -c:a pcm_s16le '%s/pausecam/%s-000000.mkv'",
+        dir, dir, session);
+    CHECK(length > 0 && (size_t)length < sizeof(cmd) && system(cmd) == 0);
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n",
+                   (long long)base, (long long)(base + 21000000000LL));
+    CHECK(index_file("pausecam", session, records));
+    CHECK(knvr_clip_segment_covering("pausecam", SHAPE_BASE + 2, path, sizeof(path)));
+    CHECK(!knvr_clip_segment_covering("pausecam", SHAPE_BASE + 14, path, sizeof(path)));
+    CHECK(knvr_clip_segment_covering("pausecam", SHAPE_BASE + 15, path, sizeof(path)));
+    knvr_event event = {.id = 85, .camera = "pausecam", .started = SHAPE_BASE + 1,
+                        .ended = SHAPE_BASE + 8};
+    bool ok = false;
+    pid_t child = knvr_clip_start(&event, path, sizeof(path));
+    CHECK(child > 0);
+    while (!knvr_clip_finish(NULL, child, event.id, path, &ok)) usleep(20000);
+    CHECK(!ok && strstr(knvr_clip_error(), "5.0 s before the event does"));
+    knvr_store *store = NULL;
+    knvr_media media[2];
+    size_t count = 0;
+    CHECK(knvr_store_open(&store, ":memory:"));
+    CHECK(knvr_store_event_open(store, event.camera, KNVR_TRIGGER_SOUND,
+                                event.started, &event.id));
+    CHECK(knvr_store_event_close(store, event.id, event.ended));
+    child = knvr_clip_record_start(&event, path, sizeof(path));
+    CHECK(child > 0);
+    while (!knvr_clip_finish(store, child, event.id, path, &ok)) usleep(20000);
+    CHECK(ok && knvr_store_media(store, event.id, media, 2, &count));
+    CHECK(count == 1 && !strcmp(media[0].kind, "partial"));
+    CHECK(strstr(media[0].path, ".partial.mkv") && access(path, F_OK) < 0);
+    CHECK(unlink(media[0].path) == 0);
+
+    /* The packet exactly at the exclusive end cannot rescue pre-roll. */
+    event.started = SHAPE_BASE + 5;
+    event.ended = SHAPE_BASE + 15;
+    child = knvr_clip_record_start(&event, path, sizeof(path));
+    CHECK(child > 0);
+    while (!knvr_clip_finish(store, child, event.id, path, &ok)) usleep(20000);
+    CHECK(!ok && strstr(knvr_clip_error(), "footage ends at"));
+    knvr_store_close(store);
+    /* A gap confined to the pre-roll leaves the event intact. */
+    event.started = SHAPE_BASE + 16;
+    event.ended = SHAPE_BASE + 20;
+    CHECK(cut(&event, path, sizeof(path)));
+    CHECK(unlink(path) == 0);
+
+    /* The one-second join tolerance cannot turn pre-roll into an event. */
+    event.started = SHAPE_BASE + 3;
+    event.ended = SHAPE_BASE + 4;
+    CHECK(!cut(&event, path, sizeof(path)));
+
+    /* The last picture starts 28 microseconds before the requested end.
+     * Rounding the outpoint to milliseconds used to drop that packet. */
+    (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n",
+                   (long long)(base + 999972000), (long long)(base + 21999972000LL));
+    CHECK(index_file("pausecam", session, records));
+    event.started = SHAPE_BASE + 1;
+    event.ended = SHAPE_BASE + 3;
+    CHECK(cut(&event, path, sizeof(path)));
+    length = snprintf(cmd, sizeof(cmd),
+        "ffprobe -v error -count_packets -select_streams v:0 -show_entries "
+        "stream=nb_read_packets -of csv=p=0 '%s'", path);
+    CHECK(length > 0 && (size_t)length < sizeof(cmd));
+    FILE *probe = popen(cmd, "r");
+    CHECK(probe != NULL);
+    int packets = 0;
+    int parsed = fscanf(probe, "%d", &packets);
+    CHECK(pclose(probe) == 0 && parsed == 1 && packets == 21);
+    CHECK(unlink(path) == 0);
+    return true;
+}
+
+/* The clip's anchor tag gives the wall time of a reference video packet. */
 static bool anchor_of(const char *path, char *out, size_t size)
 {
     char command[KNVR_PATH_MAX + 128];
@@ -746,13 +830,13 @@ static bool test_cut_after_a_restart(void)
     } cases[] = {
         /* Down for longer than the pre-roll: nothing of the old session
          * is within ten seconds of the event. */
-        {90250, SHAPE_BASE + 88, SHAPE_BASE + 100, 61335333333LL, "1577840490.000000|SHA256:"},
+        {90250, SHAPE_BASE + 88, SHAPE_BASE + 100, 61335333333LL, "1577840490.250000|SHA256:"},
         /* Back sooner: the old session's tail is in the pre-roll, but the
          * event itself began in the hole. */
-        {70250, SHAPE_BASE + 66, SHAPE_BASE + 80, 61335333333LL, "1577840470.000000|SHA256:"},
+        {70250, SHAPE_BASE + 66, SHAPE_BASE + 80, 61335333333LL, "1577840470.250000|SHA256:"},
         /* The old writer buffered more media time than its wall-clock
          * lifetime. Its final write still predates the trigger. */
-        {60250, SHAPE_BASE + 59, SHAPE_BASE + 70, 54000000000LL, "1577840460.000000|SHA256:"},
+        {60250, SHAPE_BASE + 59, SHAPE_BASE + 70, 54000000000LL, "1577840460.250000|SHA256:"},
     };
 
     CHECK(setenv("TZ", "UTC0", 1) == 0);
@@ -858,6 +942,7 @@ int main(void)
         {"activity and padding", test_activity_retention},
         {"segment candidates", test_segment_names},
         {"cut across segments of one session", test_cut_across_segments_of_one_session},
+        {"cut during a video gap", test_cut_during_video_gap},
         {"cut after a restart", test_cut_after_a_restart},
         {"an event without a start is refused", test_an_event_without_a_start_is_refused},
         {"rejections", test_rejections}

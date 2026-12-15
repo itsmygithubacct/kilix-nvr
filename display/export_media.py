@@ -28,7 +28,8 @@ def media_item(sources, camera, selection, local_events):
         matching = [r for r in rows if r[0] <= stamp < r[1]]
         if not matching:
             raise FileNotFoundError("The footage for this detection is no longer available.")
-        row = min(matching, key=lambda r: (r[2] != "Motion clip", abs(r[0] - stamp)))
+        row = min(matching, key=lambda r: (r[2] != "Motion clip", r[2] == "Partial clip",
+                                           abs(r[0] - stamp)))
     else:
         row = selection[1]
     return row[4], row[3], Path(row[3]).suffix or ".mkv"
