@@ -354,6 +354,7 @@ class DisplayTests(unittest.TestCase):
 
     def test_private_preview_in_spaced_directory(self):
         import gc
+        import warnings
         source = display.Sources({})
         with tempfile.TemporaryDirectory(prefix="runtime space ") as tmp:
             def render(args, **kwargs):
@@ -367,9 +368,12 @@ class DisplayTests(unittest.TestCase):
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
                 self.assertNotEqual(path.parent, Path(tmp))
                 self.assertEqual(count, 1)
-                del preview
-                gc.collect()
+                with warnings.catch_warnings(record=True) as emitted:
+                    warnings.simplefilter("always", ResourceWarning)
+                    del preview
+                    gc.collect()
                 self.assertFalse(path.exists())
+                self.assertFalse([w for w in emitted if "kilix-preview-" in str(w.message)])
 
     def test_discard_obsolete_timelapse(self):
         from concurrent.futures import Future
@@ -447,6 +451,22 @@ class DisplayTests(unittest.TestCase):
         wall.tick()
         self.assertIsNone(wall.selected)
         self.assertEqual(wall.player.status, "Footage unavailable")
+
+    def test_remote_transfer_releases_files_on_stop_and_failure(self):
+        source = Mock(ssh=["sh", "-c"])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sample clip.mkv"
+            path.write_bytes(b"movie")
+            transfer = display.RemoteClip(source, str(path))
+            self.assertEqual(Path(transfer.ready()).read_bytes(), b"movie")
+            transfer.cancel()
+            self.assertFalse(transfer.local.parent.exists())
+            path.unlink()
+            failed = display.RemoteClip(source, str(path))
+            with self.assertRaises(OSError):
+                failed.ready()
+            self.assertFalse(failed.local.parent.exists())
+            failed.cancel()
 
     def test_reuse_remote_transfer_on_seek(self):
         import threading

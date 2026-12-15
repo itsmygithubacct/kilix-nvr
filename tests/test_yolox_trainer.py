@@ -49,7 +49,15 @@ out.mkdir(parents=True)
                 cuda=SimpleNamespace(is_available=lambda:False))}))
             args = SimpleNamespace(dataset="dataset", model="model", base="base.pth",
                                    arch="tiny", size=(32,32), epochs=2, batch=1)
-            trainer.train(args)
+            launch = trainer.subprocess.Popen
+            children = []
+            def record_child(*argv, **options):
+                child = launch(*argv, **options)
+                children.append(child)
+                return child
+            with patch.object(trainer.subprocess, "Popen", record_child):
+                trainer.train(args)
+            self.assertTrue(children[-1].stdout.closed)
             self.assertEqual((root/"model/checkpoint.pth").read_bytes(), b"trained")
 
     def test_evaluation_maps_model_channels_to_validation_categories(self):

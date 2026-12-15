@@ -180,15 +180,15 @@ def train(args):
         argv.append("--fp16")
     say(0.0, f"training {len(classes)} classes for {args.epochs} epochs")
     epoch = re.compile(r"epoch: (\d+)/(\d+), iter: (\d+)/(\d+)")
-    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                               env=env, cwd=str(model / "work"), bufsize=1)
-    for line in process.stdout:
-        sys.stdout.write(line)
-        found = epoch.search(line)
-        if found:
-            e, es, i, its = (int(v) for v in found.groups())
-            say(((e - 1) + i / its) / es * 0.98, f"epoch {e}/{es}")
-    if process.wait() != 0:
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          env=env, cwd=str(model / "work"), bufsize=1) as process:
+        for line in process.stdout:
+            sys.stdout.write(line)
+            found = epoch.search(line)
+            if found:
+                e, es, i, its = (int(v) for v in found.groups())
+                say(((e - 1) + i / its) / es * 0.98, f"epoch {e}/{es}")
+    if process.returncode != 0:
         sys.exit(f"training failed ({process.returncode})")
     runs = model / "work" / "runs" / "train"
     best = runs / "best_ckpt.pth"

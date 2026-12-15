@@ -1,4 +1,6 @@
 """Backup and restore of a recorder home, event history included."""
+from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,7 +58,7 @@ class Backup(unittest.TestCase):
         plain.executescript("")
         plain.close()
         (self.scratch / "plain.db").write_bytes((self.home / "state/events.db").read_bytes())
-        with sqlite3.connect(self.scratch / "plain.db") as copy:
+        with closing(sqlite3.connect(self.scratch / "plain.db")) as copy:
             self.assertEqual(copy.execute("SELECT count(*) FROM event").fetchone(), (0,))
 
         backup = self.scratch / "backup"
@@ -81,19 +83,51 @@ class Backup(unittest.TestCase):
         link = self.home / "state/events.db"
         db = link.rename(self.scratch / "ssd.db")
         link.symlink_to(db)
-        with sqlite3.connect(db) as live:
+        with closing(sqlite3.connect(db)) as live:
             live.execute("UPDATE event SET motion_frames=42")
             live.commit()
             target = self.scratch / "backup"
             self.cli("backup", target)
             copy = target / "home/state/events.db"
             self.assertFalse(copy.is_symlink())
-            with sqlite3.connect(copy) as saved:
+            with closing(sqlite3.connect(copy)) as saved:
                 self.assertEqual(saved.execute("SELECT motion_frames FROM event").fetchone(), (42,))
-            saved.close()
-        live.close()
         db.unlink()
         self.cli("restore", "--check", target)
+
+    def test_backup_preserves_literal_database_paths(self):
+        # A camera library and backup folder can contain URI punctuation.
+        self.live.close()
+        link = self.home / "state/events.db"
+        db = link.rename(self.scratch / "library #1 (100%).db")
+        link.symlink_to(db)
+        target = self.scratch / "backup #2"
+        self.cli("backup", target)
+        self.cli("restore", "--check", target)
+        with closing(sqlite3.connect(target / "home/state/events.db")) as copy:
+            self.assertEqual(copy.execute("SELECT id FROM event").fetchall(), [(self.event,)])
+
+    def test_empty_sqlite_copy_is_not_a_recorder_database(self):
+        # An older backup could have a valid checksum for a newly created
+        # SQLite file if a URI delimiter truncated the name of the source.
+        empty = self.scratch / "empty.db"
+        with closing(sqlite3.connect(empty)) as db:
+            db.execute("PRAGMA user_version=1")
+        data = empty.read_bytes()
+        for name, table in (("events.db", "event"), ("cameras.db", "camera")):
+            with self.subTest(name=name):
+                target = self.scratch / table
+                self.cli("backup", target)
+                relative = f"state/{name}"
+                (target / "home" / relative).write_bytes(data)
+                manifest = target / "manifest.json"
+                contents = json.loads(manifest.read_text())
+                entry = next(e for e in contents["entries"] if e["path"] == relative)
+                entry.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                manifest.write_text(json.dumps(contents))
+                result = self.cli("restore", "--check", target, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"missing the {table} table", result.stderr)
 
     def test_refuses_to_overwrite_or_relocate(self):
         backup = self.scratch / "backup"

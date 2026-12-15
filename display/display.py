@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 
@@ -159,9 +160,12 @@ SEEK_KEYS = {0xE006: -5, 0xE007: 5}  # Left / Right arrow
 class PreviewFile:
     """Keep a private local preview alive while a player or export uses it."""
     def __init__(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="kilix-preview-",
+        directory = tempfile.TemporaryDirectory(prefix="kilix-preview-",
             dir=os.environ.get("XDG_RUNTIME_DIR") or None)
-        self.path = Path(self.directory.name) / "preview.mp4"
+        # Both the player and an export can own the same preview. Release
+        # its directory only when the last user has dropped the preview.
+        self.cleanup = weakref.finalize(self, directory.cleanup)
+        self.path = Path(directory.name) / "preview.mp4"
 
     def __fspath__(self):
         return os.fspath(self.path)
@@ -295,7 +299,7 @@ class Sources:
             count = subprocess.run(listing, capture_output=True, timeout=30, check=True)
             return preview, len(count.stdout.splitlines())
         except BaseException:
-            preview.directory.cleanup()
+            preview.cleanup()
             raise
 
     def archive(self, action, camera="", stamp=""):
@@ -500,11 +504,18 @@ class RemoteClip:
     """One cancellable transfer shared by decoders seeking in the same file."""
     def __init__(self, sources, path):
         self.path = path
-        self.directory = tempfile.TemporaryDirectory(prefix="kilix-replay-")
-        self.local = Path(self.directory.name) / "clip.mkv"
-        with self.local.open("wb") as out:
-            self.proc = subprocess.Popen(sources.ssh + [shlex.join(["cat", "--", path])],
-                                         stdout=out, stderr=subprocess.DEVNULL)
+        directory = tempfile.TemporaryDirectory(prefix="kilix-replay-")
+        # Seeking may leave several decoders waiting on this transfer.
+        # Cleanup must run only once, even when wait and cancel race.
+        self._cleanup = weakref.finalize(self, directory.cleanup)
+        self.local = Path(directory.name) / "clip.mkv"
+        try:
+            with self.local.open("wb") as out:
+                self.proc = subprocess.Popen(sources.ssh + [shlex.join(["cat", "--", path])],
+                                             stdout=out, stderr=subprocess.DEVNULL)
+        except BaseException:
+            self._cleanup()
+            raise
         self.deadline = time.monotonic() + 25
 
     def ready(self):
@@ -514,6 +525,7 @@ class RemoteClip:
             self.cancel()
             raise
         if rc:
+            self._cleanup()
             raise OSError("Recording transfer failed")
         return str(self.local)
 
@@ -521,6 +533,7 @@ class RemoteClip:
         if self.proc.poll() is None:
             self.proc.kill()
         self.proc.wait()
+        self._cleanup()
 
 
 class Player:

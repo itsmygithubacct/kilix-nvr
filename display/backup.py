@@ -29,10 +29,12 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from contextlib import closing
 
 FORMAT = 1
 MANIFEST = "manifest.json"
 DATA = "home"
+STATE_TABLES = {Path("state/events.db"): "event", Path("state/cameras.db"): "camera"}
 SQLITE_MAGIC = b"SQLite format 3\0"
 # Live companions of a database; the online backup already holds their rows.
 SIDECARS = ("-wal", "-shm", "-journal")
@@ -86,27 +88,29 @@ def copy_file(source, target):
     return size, hasher.hexdigest()
 
 
-def integrity(path):
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        result = db.execute("PRAGMA integrity_check").fetchall()
-    finally:
-        db.close()
-    if result != [("ok",)]:
-        raise Problem(f"{path.name} failed SQLite's integrity check")
+def read_database(path):
+    # Quote the whole filesystem path before adding SQLite URI parameters.
+    # Otherwise a literal # or ? can select a different, empty database.
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30))
 
 
-def copy_database(source, target):
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
-    dst = sqlite3.connect(target)
-    try:
+def integrity(path, relative):
+    with read_database(path) as db:
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise Problem(f"{path.name} failed SQLite's integrity check")
+        # A new, empty SQLite file also passes integrity_check.
+        table = STATE_TABLES.get(relative)
+        if table and not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            raise Problem(f"{relative} is missing the {table} table")
+
+
+def copy_database(source, target, relative):
+    with read_database(source) as src, closing(sqlite3.connect(target)) as dst:
         src.backup(dst)
-        # One self-contained file: no write-ahead log to carry beside it.
+        # Keep the backup self-contained without a separate write-ahead log.
         dst.execute("PRAGMA journal_mode=DELETE")
-    finally:
-        dst.close()
-        src.close()
-    integrity(target)
+    integrity(target, relative)
     with open(target, "rb") as stream:
         os.fsync(stream.fileno())
     return digest(target)
@@ -182,8 +186,12 @@ def backup(destination, out=sys.stdout):
                     continue
                 if not stat.S_ISREG(info.st_mode) or sidecar(name, names):
                     continue
-                kind = "db" if is_database(path) else "file"
-                size, sha = (copy_database if kind == "db" else copy_file)(path, target)
+                if relative / name in STATE_TABLES or is_database(path):
+                    kind = "db"
+                    size, sha = copy_database(path, target, relative / name)
+                else:
+                    kind = "file"
+                    size, sha = copy_file(path, target)
             except FileNotFoundError:
                 # Retention removed it while we walked; it was due to go.
                 vanished += 1
@@ -249,8 +257,8 @@ def verify(source, manifest):
                 raise Problem(f"{relative} is missing from the backup")
             if digest(path) != (entry["size"], entry["sha256"]):
                 raise Problem(f"{relative} does not match the backup manifest")
-            if kind == "db":
-                integrity(path)
+            if kind == "db" or relative in STATE_TABLES:
+                integrity(path, relative)
         else:
             raise Problem(f"backup manifest has an unknown entry kind {kind!r}")
     for current, directories, files in os.walk(data):
