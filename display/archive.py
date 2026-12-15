@@ -242,11 +242,23 @@ def scan_segments(folder, now=None):
 
 
 CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
+SMALL_RECORDING_BYTES = 8192
 
 
 def check_packets(seconds, size):
     """Probe unusually short or small files, without scanning ordinary video."""
-    return seconds <= 1 or size <= 8192
+    return seconds <= 1 or size <= SMALL_RECORDING_BYTES
+
+
+def _media_version(path, info):
+    # Restores can preserve the modification time and length. Tiny files
+    # can even be rewritten in place within one filesystem clock tick.
+    digest = None
+    if info.st_size <= SMALL_RECORDING_BYTES:
+        with open(path, "rb") as file:
+            digest = hashlib.sha256(file.read(SMALL_RECORDING_BYTES)).digest()
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+            info.st_size, digest)
 
 
 def _single_picture(path):
@@ -261,13 +273,20 @@ def _single_picture(path):
             and (not frame.stderr or len(set(frame.stdout)) > 1))
 
 
-@lru_cache(maxsize=4096)
 def video_info(path, modified, size, packets=False):
-    """Duration, dimensions, sound and early video flag, or None.
+    """Duration, dimensions, sound and early video flag, or None."""
+    try:
+        info = os.stat(path)
+        if info.st_mtime_ns != modified or info.st_size != size:
+            return None
+        version = _media_version(path, info)
+    except OSError:
+        return None
+    return _video_info(path, version, packets)
 
-    A file can be replaced at the same path. Include its write time and
-    length in the cache key, including for an incomplete file.
-    """
+
+@lru_cache(maxsize=4096)
+def _video_info(path, version, packets):
     try:
         entries = "format=duration,start_time:stream=index,codec_type,width,height"
         args = ["ffprobe", "-v", "error"]
@@ -306,7 +325,7 @@ def video_info(path, modified, size, packets=False):
                     if step > 0:
                         duration = float(last["pts_time"]) + step - first
         elif not duration:
-            return video_info(path, modified, size, True)
+            return _video_info(path, version, True)
         if not math.isfinite(duration) or duration <= 0:
             return None
         width, height = int(video["width"]), int(video["height"])
@@ -532,7 +551,7 @@ def verdicts(con, detector=""):
 
 
 @lru_cache(maxsize=256)
-def clip_origin(path, modified, size):
+def clip_origin(path, version):
     """Match a timestamped source packet against its stream-copied packet."""
     def probe(entries, *extra):
         result = subprocess.run(["ffprobe", "-v", "error", *extra, "-show_entries", entries,
@@ -555,10 +574,10 @@ def clip_origin(path, modified, size):
 
 def clip_start_time(path):
     try:
-        info = os.stat(path)
+        version = _media_version(path, os.stat(path))
     except OSError:
         return None
-    return clip_origin(path, info.st_mtime_ns, info.st_size)
+    return clip_origin(path, version)
 
 
 def footage_at(camera, at, exact=False):

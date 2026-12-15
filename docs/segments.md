@@ -104,6 +104,11 @@ duration from packet timestamps. A file with only one video packet also
 gets a decoding check. A decoding error that produces only a uniform gray
 picture is treated as missing video. Clean single frames remain available.
 
+Cached probe results follow the file's identity, size and change and
+modification times. For files up to 8 KiB the reader also checks the
+contents. This lets a completed recording replace an incomplete one even
+when the name, length and timestamps stay the same.
+
 When the indexed times coincide, the reader uses the measured duration.
 A positive indexed end still limits coverage. Range exports skip unreadable
 headers and intervals without video. The original files and indexes stay

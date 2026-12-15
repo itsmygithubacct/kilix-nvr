@@ -114,7 +114,15 @@ with tempfile.TemporaryDirectory() as folder:
     legacy.unlink()
     session = "20260101T010203Z-00000002"
     path = directory / f"{session}-000000.mkv"
-    path.write_bytes(b"unfinished")
+    # A restored or rapidly rewritten file can keep its timestamp.
+    # The unfinished and complete dark frames also have the same length.
+    def replace(data):
+        path.write_bytes(data)
+        os.utime(path, (100, 100))
+
+    replace(b"unfinished")
+    original = path.stat()
+    initial = archive._media_version(path, original)
     (directory / f".{session}.kseg").write_text(
         f"kilix-segments 1 {session}\ndone 0 100000000000 100040000000\n")
     data = {"format": {"duration": "1.4"},
@@ -131,13 +139,36 @@ with tempfile.TemporaryDirectory() as folder:
         # different from a real single frame in a damaged or dark recording.
         picture = Mock(returncode=0, stdout=b"\x80" * 9, stderr=b"decoder error")
         with patch.object(archive.subprocess, "run", return_value=picture):
-            path.write_bytes(b"damaged frame")
+            replace(b"damaged frame")
             assert not archive.recordings("camera")
             picture.stdout += b"\x70\x70\x70"
-            path.write_bytes(b"visible frame data")
+            replace(b"visible frame data")
             assert archive.footage_at("camera", 100.01) == (str(path), 100.01 - 100)
             assert archive.footage_at("camera", 100.05) == (None, 0.)
             picture.stdout, picture.stderr = b"\0" * 9, b""
-            path.write_bytes(b"dark frame")
+            replace(b"dark frame")
+            # Simulate a filesystem with no visible timestamp change.
+            assert path.stat().st_size == original.st_size
+            assert archive._media_version(path, original) != initial
             assert len(archive.recordings("camera")) == 1
+            assert archive.footage_at("camera", 100) == (str(path), 0.)
+            sample, = archive.candidates("camera", "100,101,recording")
+            assert sample["at"] == 100 and sample["path"] == str(path)
+            cut, = web_archive.cuts("camera", 100, 101)
+            assert cut[:3] == (100, 100.04, path)
+            assert probe.call_count == 4
+            data["packets"].pop()
+            replace(b"unfinished")
+            assert not web_archive.recordings("camera", 100, 101)
+            assert not archive.candidates("camera", "100,101,recording")
+
+        # A restored larger file may keep the length and timestamp too.
+        replace(bytes(16384))
+        assert not archive.recordings("camera")
+        other = directory / "replacement"
+        other.write_bytes(b"x" * 16384)
+        os.utime(other, (100, 100))
+        other.replace(path)
+        data["packets"] = [{"stream_index": 1}, {"stream_index": 1}]
+        assert len(archive.recordings("camera")) == 1
 print("ok archive checks short files for recorded pictures")
