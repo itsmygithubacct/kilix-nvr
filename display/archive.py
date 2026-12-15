@@ -1,5 +1,6 @@
 """Read-only Kilix archive adapter; may also run on the recorder via SSH."""
 
+from bisect import bisect_right
 import configparser
 from contextlib import closing
 import datetime
@@ -8,6 +9,8 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
+from operator import itemgetter
 import os
 import re
 import select
@@ -241,6 +244,31 @@ def scan_segments(folder, now=None):
 CANDIDATE_KINDS = ("motion", "detection", "finding", "recording")
 
 
+@lru_cache(maxsize=4096)
+def video_info(path, modified, size):
+    """Duration, dimensions and sound for a readable recording, or None.
+
+    A file can be replaced at the same path. Include its write time and
+    length in the cache key, including for an incomplete file.
+    """
+    try:
+        data = subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries",
+            "format=duration:stream=codec_type,width,height", "-of", "json", path],
+            timeout=10, stderr=subprocess.DEVNULL)
+        info = json.loads(data)
+        duration = float(info["format"]["duration"])
+        video = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
+        if not video or not math.isfinite(duration) or duration <= 0:
+            return None
+        width, height = int(video["width"]), int(video["height"])
+        if width > 0 and height > 0:
+            return duration, width, height, any(s["codec_type"] == "audio" for s in info["streams"])
+    except (subprocess.CalledProcessError, KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def recordings(camera):
     """(start, end, path) of a camera's finished full-video segments, oldest first.
 
@@ -256,7 +284,8 @@ def recordings(camera):
         return rows
     for segment in found:
         try:
-            if not segment.path.stat().st_size:
+            info = segment.path.stat()
+            if not info.st_size:
                 continue
         except OSError:
             continue
@@ -264,13 +293,34 @@ def recordings(camera):
             if segment.start < now - 65:
                 rows.append((segment.start, segment.start + 60, str(segment.path)))
         elif segment.finalized:
-            rows.append((segment.start, segment.end, str(segment.path)))
+            end = segment.end
+            if end <= segment.start:
+                # At shutdown a file can be opened and last written in the
+                # same clock tick. Distinguish a playable frame from a header.
+                try:
+                    details = video_info(segment.path, info.st_mtime_ns, info.st_size)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if not details:
+                    continue
+                end = segment.start + details[0]
+            rows.append((segment.start, end, str(segment.path)))
     return rows
 
 
 def segments(camera):
     """(start, path) of a camera's retained full-video segments, oldest first."""
     return [(start, path) for start, _, path in recordings(camera)]
+
+
+def segment_at(video, at):
+    """Look up a moment in sorted recording intervals with exclusive ends."""
+    i = bisect_right(video, at, key=itemgetter(0)) - 1
+    if i >= 0:
+        start, end, path = video[i]
+        if at < end:
+            return path, at - start
+    return None
 
 
 def candidates(camera, spec):
@@ -289,17 +339,15 @@ def candidates(camera, spec):
     step = max(1.0, float(parts[4])) if len(parts) > 4 and parts[4] else 30.0
     if kinds - set(CANDIDATE_KINDS) or limit < 1 or end < start:
         raise ValueError("candidates: START,END[,KINDS[,LIMIT[,STEP]]]")
-    video = segments(camera)
+    video = recordings(camera)
     clips = []
     rows = []
 
     def locate(at):
         """The segment, else the event clip, holding moment `at`."""
-        for seg_start, path in reversed(video):
-            if seg_start <= at < seg_start + 60:
-                return path, at - seg_start
-            if seg_start <= at:
-                break
+        hit = segment_at(video, at)
+        if hit:
+            return hit
         for clip_start, clip_end, path in clips:
             if clip_start <= at <= max(clip_end, clip_start + 1):
                 origin = clip_start_time(path)
@@ -346,12 +394,12 @@ def candidates(camera, spec):
                         rows.append({"kind": kind, "at": float(at), "path": path,
                                      "offset": offset, "label": label})
     if "recording" in kinds:
-        for seg_start, path in video:
-            if seg_start + 60 < start or seg_start > end:
+        for seg_start, seg_end, path in video:
+            if seg_end <= start or seg_start >= end:
                 continue
             at = max(start, seg_start)
             at = seg_start + step * -(-(at - seg_start) // step)
-            while at < min(end, seg_start + 60):
+            while at < min(end, seg_end):
                 rows.append({"kind": "recording", "at": at, "path": path,
                              "offset": at - seg_start, "label": ""})
                 at += step
@@ -453,11 +501,9 @@ def clip_start_time(path):
 def footage_at(camera, at, exact=False):
     """(path, offset) of the retained video holding moment `at`: a full-video
     segment, else an event clip; (None, 0) when none is kept."""
-    for seg_start, path in reversed(segments(camera)):
-        if seg_start <= at < seg_start + 60:
-            return path, at - seg_start
-        if seg_start <= at:
-            break
+    hit = segment_at(recordings(camera), at)
+    if hit:
+        return hit
     db = ROOT / "state/events.db"
     if db.exists():
         with reader(db) as con:

@@ -10,6 +10,7 @@ runtime = tempfile.mkdtemp()
 os.chmod(runtime, 0o700)
 os.environ["XDG_RUNTIME_DIR"] = runtime
 import archive  # noqa: E402
+import web_archive  # noqa: E402
 
 password = secrets.token_hex(8) + "@'"
 args, manifest = archive.private_input(f"rtsp://cam1:{password}@example.invalid/ch1")
@@ -56,3 +57,44 @@ with closing(sqlite3.connect(":memory:")) as db:
     assert len(archive.read_findings(db, 'a', 'busy')) == 2006
     assert len(archive.read_findings(db, 'b', 'busy')) == 1
 print("ok archive isolates camera and detector history")
+
+# A session can end before a minute, or a segment can run beyond one.
+# The wall, frame picker and training samples must share its coverage.
+with tempfile.TemporaryDirectory() as folder:
+    archive.ROOT = Path(folder)
+    camera = "camera"
+    directory = archive.ROOT / "segments" / camera
+    directory.mkdir(parents=True)
+    paths = []
+    for i, (start, stop) in enumerate(((100, 105), (120, 274))):
+        session = f"20260101T010203Z-{i:08x}"
+        path = directory / f"{session}-000000.mkv"
+        path.write_bytes(b"indexed")
+        paths.append(str(path))
+        (directory / f".{session}.kseg").write_text(
+            f"kilix-segments 1 {session}\ndone 0 {start}000000000 {stop}000000000\n")
+    assert archive.footage_at(camera, 104.5) == (paths[0], 4.5)
+    assert archive.footage_at(camera, 105) == (None, 0.)
+    assert archive.footage_at(camera, 265) == (paths[1], 145.)
+    assert archive.footage_at(camera, 274) == (None, 0.)
+    assert web_archive.recordings(camera, 105, 120) == []
+    assert web_archive.recordings(camera, 265, 280) == [(120, 274, "segment", paths[1])]
+    rows = archive.candidates(camera, "100,280,recording,100,10")
+    assert [r["at"] for r in rows] == [100, *range(120, 274, 10)]
+    assert all(r["path"] == paths[1] for r in rows[1:])
+
+    # A real clip in the gap takes precedence over an expired segment.
+    clip = archive.ROOT / "clip.mkv"
+    clip.write_bytes(b"clip")
+    (archive.ROOT / "state").mkdir()
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("CREATE TABLE event(id, camera, started, ended)")
+        db.execute("CREATE TABLE media(event, path, kind)")
+        db.execute("CREATE TABLE detection(event, at, label)")
+        db.execute("INSERT INTO event VALUES(1, ?, 109, 114)", (camera,))
+        db.execute("INSERT INTO media VALUES(1, ?, 'clip')", (str(clip),))
+        db.execute("INSERT INTO detection VALUES(1, 111, 'animal')")
+    assert archive.footage_at(camera, 111) == (str(clip), 2.)
+    candidate, = archive.candidates(camera, "100,120,detection")
+    assert candidate["path"] == str(clip) and candidate["offset"] == 2.
+print("ok archive uses the indexed end for frames and training samples")

@@ -1,11 +1,9 @@
 """Queries shared by the browser and its local HTTP API."""
 import datetime as dt
-import json
 import math
 import sqlite3
 import subprocess
 from contextlib import contextmanager
-from functools import lru_cache
 from pathlib import Path
 
 import archive
@@ -193,30 +191,22 @@ def picture(path, offset, width=320):
     return data
 
 
-@lru_cache(maxsize=4096)
-def probe(path, mtime):
-    data = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
-        "-of", "json", path], timeout=10, stderr=subprocess.DEVNULL)
-    info = json.loads(data)
-    video = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
-    if not video:
-        raise FileNotFoundError("Recording has no video")
-    return (float(info["format"]["duration"]), video["width"], video["height"],
-            any(s["codec_type"] == "audio" for s in info["streams"]))
-
-
 def recordings(camera, start, end):
-    # Day views use filename markers; only playback/export probe video headers.
-    segments = archive.segments(camera)
+    segments = archive.recordings(camera)
     rows = []
-    for i, (at, path) in enumerate(segments):
-        stop = at + 60
-        if i+1 < len(segments):
-            following = segments[i+1][0]
-            if following - at <= 120:
+    for i, (at, stop, path) in enumerate(segments):
+        if at >= end:
+            break
+        # Only the old date-named files lack an indexed end. A later
+        # session's first frame cannot fill a gap in a numbered recording.
+        legacy = archive.SEGMENT_LEGACY.match(Path(path).name)
+        if legacy and i + 1 < len(segments):
+            following = segments[i + 1][0]
+            if 0 < following - at <= 120:
                 stop = following
-        if at < end and at + 120 > start:
+        # Keep the old playback lookback for date-named files. Their
+        # measured length can exceed the final minute shown in a day view.
+        if stop > start or (legacy and at + 120 > start):
             rows.append((at, stop, "segment", path))
     with index() as db:
         if db:
@@ -239,14 +229,23 @@ def cuts(camera, start, end, source=""):
     for at, stop, kind, path in recordings(camera, start, end):
         if source and (source != kind or at != start):
             continue
-        file = media_path(path)
-        length, width, height, audio = probe(file, file.stat().st_mtime_ns)
+        try:
+            file = media_path(path)
+            info = file.stat()
+        except FileNotFoundError:
+            continue
+        details = archive.video_info(file, info.st_mtime_ns, info.st_size)
+        if not details:
+            continue
+        length, width, height, audio = details
         # Older event clips contain up to ten seconds of pre-roll without
         # a stored media start time. Recover it from a complete clip.
         if kind == "clip":
             at -= min(10, max(0, length - (stop-at)))
         begin = at if source else max(start, at)
         finish = at+length if source else min(end, at+length)
+        if not source and kind == "segment" and archive.SEGMENT_NUMBERED.match(file.name):
+            finish = min(finish, stop)
         if finish > begin:
             available.append((kind, begin, finish, file, at, width, height, audio))
         if source:

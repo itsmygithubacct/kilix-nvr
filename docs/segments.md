@@ -94,3 +94,12 @@ directory, take the session from the file name, and for each line matching
 to `[start_ns, end_ns)`, skipping numbers whose file is gone. C programs can
 call `krtsp_segments_list()` from kilix-rtsp instead, which applies all of
 the rules above.
+
+The archive and browser use the indexed end when looking up a frame or
+displaying a numbered recording. A short file at the end of a session
+can have equal start and end timestamps. In that case the reader checks
+the file with FFprobe and uses its duration if there is readable video.
+This keeps single frames available and leaves empty files off the timeline.
+Range exports skip files whose media headers cannot be read. The original
+files and indexes stay unchanged. A time span in the index does not
+guarantee that the camera supplied every frame in it.
