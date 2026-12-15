@@ -74,7 +74,8 @@ for i in range(200):
             reached = False
             try:
                 while run.poll() is None and time.monotonic() < deadline:
-                    if db.execute(condition).fetchone()[0]:
+                    ready = condition(db) if callable(condition) else db.execute(condition).fetchone()[0]
+                    if ready:
                         reached = True
                         break
                     time.sleep(.1)
@@ -263,16 +264,34 @@ dark = bytes"""))
         self.command("set", "cam2", "record=off")
         self.command("set", "cam1", "record=off", "detect=always")
         model = self.root / "model"
-        # The detector stays blocked for longer than the whole run, and the run is
-        # long enough that a slow start on a busy machine still leaves samples.
-        model.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(12)\n")
+        # Start measuring when the detector receives its first byte.
+        # Never drain the crop, so its writer stays blocked throughout.
+        self.ffmpeg.write_text(self.ffmpeg.read_text().replace("range(200)", "range(2000)"))
+        model.write_text("""#!/usr/bin/env python3
+import os, time
+from pathlib import Path
+if os.read(0, 1):
+    (Path(os.environ["KILIX_NVR_HOME"]) / "blocked").touch()
+    time.sleep(30 * float(os.environ.get("KILIX_TEST_TIME_SCALE") or 1))
+""")
         model.chmod(0o700)
         self.env["KILIX_OBJECT_DETECTOR"] = str(model)
-        self.command("run", "--no-publish", "--seconds", "8")
-        with database_connection(self.nvr / "state/events.db") as db:
-            samples = db.execute("SELECT at FROM pulse WHERE camera='cam2' ORDER BY at").fetchall()
-            self.assertGreaterEqual(len(samples), 3)
+        blocked = self.nvr / "blocked"
+
+        def other_camera_progress(db):
+            if not blocked.exists():
+                return False
+            start = int(blocked.stat().st_mtime)
+            samples = db.execute("SELECT at,has_regions FROM pulse "
+                                 "WHERE camera='cam2' AND at>=? ORDER BY at", (start,)).fetchall()
+            if len(samples) < 5:
+                return False
+            self.assertLessEqual(samples[0][0], start + 1)
             self.assertEqual(samples[-1][0] - samples[0][0], len(samples) - 1)
+            self.assertTrue(any(moved for _, moved in samples[1:]))
+            return True
+
+        self.record_until(other_camera_progress)
 
     def test_event_write_failure_is_visible_and_recovers(self):
         self.command("events")
