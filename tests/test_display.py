@@ -669,7 +669,9 @@ class DisplayTests(unittest.TestCase):
 
             def launched(count):
                 """The count'th ffplay's arguments, once it has written them."""
-                wait_until(lambda: len(calls()) >= count)
+                # A child can write the log before Popen returns to the
+                # decoder and the player records its process handle.
+                wait_until(lambda: len(calls()) >= count and playing())
                 self.assertEqual(len(calls()), count)
                 return calls()[-1]
 
