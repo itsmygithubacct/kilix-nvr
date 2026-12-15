@@ -1,6 +1,7 @@
 """Read-only Kilix archive adapter; may also run on the recorder via SSH."""
 
 import configparser
+from contextlib import closing
 import datetime
 from functools import lru_cache
 import hashlib
@@ -27,6 +28,12 @@ import fcntl
 ROOT = Path(
     os.environ.get("KILIX_NVR_HOME") or "~/.local/gpu_terminal/kilix-nvr"
 ).expanduser()
+
+
+def reader(path):
+    # A connection's own context manager ends a transaction but leaves
+    # the handle open. The wall polls these stores throughout the day.
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True))
 
 
 DETECTOR_NAME = re.compile(r"[a-z0-9_-]{1,31}")
@@ -66,7 +73,7 @@ def custom_detectors():
     policy = ROOT / "state/cameras.db"
     if policy.exists():
         try:
-            with sqlite3.connect(policy.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            with reader(policy) as con:
                 for camera, name in con.execute(
                         "SELECT camera, name FROM detector ORDER BY camera, name"):
                     attached.setdefault(camera, []).append(name)
@@ -301,7 +308,7 @@ def candidates(camera, spec):
 
     db = ROOT / "state/events.db"
     if db.exists():
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+        with reader(db) as con:
             for started, ended, path in con.execute(
                     """SELECT e.started, e.ended, m.path FROM event e JOIN media m ON m.event=e.id
                     WHERE e.camera=? AND m.kind='clip' AND e.started BETWEEN ? AND ?
@@ -453,7 +460,7 @@ def footage_at(camera, at, exact=False):
             break
     db = ROOT / "state/events.db"
     if db.exists():
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+        with reader(db) as con:
             for started, ended, path in con.execute(
                     """SELECT e.started, e.ended, m.path FROM event e JOIN media m ON m.event=e.id
                     WHERE e.camera=? AND m.kind='clip' AND e.started <= ? AND e.started >= ?
@@ -906,7 +913,7 @@ def read_archive(action, camera="", stamp=""):
         policy = ROOT / "state/cameras.db"
         if not policy.exists():
             return {}
-        with sqlite3.connect(policy.resolve().as_uri() + "?mode=ro", uri=True) as con:
+        with reader(policy) as con:
             return {name: {"motion": bool(motion)}
                     for name, motion in con.execute("SELECT name, motion FROM camera")}
     if action == "detectors":
@@ -923,7 +930,7 @@ def read_archive(action, camera="", stamp=""):
         if sep:
             stamp = moment
             db = ROOT / "state/events.db"
-            with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+            with reader(db) as con:
                 row = con.execute("SELECT mode FROM finding WHERE id=? AND camera=? AND at=?",
                                   (int(finding), camera, float(stamp))).fetchone()
             if not row:
@@ -941,7 +948,7 @@ def read_archive(action, camera="", stamp=""):
     db = ROOT / "state/events.db"
     rows = []
     if db.exists():
-        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as con:
+        with reader(db) as con:
             if action == "thumbnail":
                 row = None
                 stamp, _, plain = str(stamp).partition("|")

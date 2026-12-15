@@ -1,6 +1,7 @@
 """Camera wall coverage without a network, camera or desktop session."""
 
 import fcntl
+from contextlib import closing
 import json
 import os
 import pty
@@ -56,6 +57,9 @@ class DisplayTests(unittest.TestCase):
         def producer(fill):
             proc = launch([str(producer_binary), "cam1", str(fill)],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(proc.stdout.close)
+            self.addCleanup(proc.stdin.close)
+            self.addCleanup(proc.wait, timeout=5)
             self.addCleanup(proc.kill)
             self.assertEqual(proc.stdout.readline().strip(), b"ready")
             return proc
@@ -880,12 +884,26 @@ class DisplayTests(unittest.TestCase):
         finally:
             wall.pool.shutdown()
 
+    def test_archive_polls_release_the_database(self):
+        import archive
+        with tempfile.TemporaryDirectory() as tmp, patch.object(archive, "ROOT", Path(tmp)):
+            path = Path(tmp) / "state/cameras.db"
+            path.parent.mkdir()
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("CREATE TABLE camera(name, motion); INSERT INTO camera VALUES('cam1',1);")
+            connection = sqlite3.connect(path)
+            self.addCleanup(connection.close)
+            with patch.object(archive.sqlite3, "connect", return_value=connection):
+                self.assertEqual(archive.read_archive("policies"), {"cam1": {"motion": True}})
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
     def test_archive_reports_review_state(self):
         import archive
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, KILIX_NVR_HOME=tmp)
             subprocess.run([BINARY, "events"], env=env, check=True, capture_output=True)
-            with sqlite3.connect(Path(tmp) / "state/events.db") as db:
+            with closing(sqlite3.connect(Path(tmp) / "state/events.db")) as db, db:
                 db.execute("INSERT INTO event(id,camera,started,severity) VALUES(5,'front',100,'alert')")
                 db.execute("INSERT INTO media(event,kind,path) VALUES(5,'clip','/tmp/clip.mkv')")
                 db.execute("INSERT INTO detection(event,at,label,score,x,y,w,h) "
@@ -1193,6 +1211,7 @@ class DisplayTests(unittest.TestCase):
     def test_archive_boxes_are_fractions_of_the_frame(self):
         import sqlite3
         con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
         con.executescript("""
             CREATE TABLE event (id INTEGER PRIMARY KEY, camera TEXT);
             CREATE TABLE detection (event INTEGER, at INTEGER, label TEXT, score REAL,
