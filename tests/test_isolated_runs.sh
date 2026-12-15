@@ -3,12 +3,16 @@
 # directories, must not share fixtures, rings or binaries.
 set -eu
 root=$(pwd)
-build=$(cd "$root" && mkdir -p "${BUILD_DIR:-build}" && cd "${BUILD_DIR:-build}" && pwd)
+build_dir=${BUILD_DIR:-build}
+build=$(cd "$root" && mkdir -p "$build_dir" && cd "$build_dir" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Make needs the same target spelling as its rule, even on a clean tree.
+# Use the absolute path only when running from the temporary directory.
+make --no-print-directory BUILD_DIR="$build_dir" "$build_dir/test-run" >/dev/null
+
 # Concurrent cross-process ring tests must not attach to each other's ring.
-make --no-print-directory "$build/test-run" >/dev/null
 mkdir "$work/ring"
 i=0
 while test "$i" -lt 8; do

@@ -417,7 +417,15 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
         self.assertFalse((self.nvr / "state/events.db").exists())
         self.assertEqual(self.command("detector", "list", "--tsv").stdout, "")
 
+    def use_synthetic_source(self, stream="main"):
+        # The fixture supplies both video and sound. An RTSP source with
+        # sound enabled would start a real relay and wait for its probes.
+        source = self.root / "synthetic.mkv"
+        source.touch()
+        self.sources.write_text(f'[camera "cam1"]\n{stream} = {source}\n')
+
     def test_audio_peaks_and_separate_outages(self):
+        self.use_synthetic_source()
         self.command("set", "cam1", "record=off", "sound_events=on")
         run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run",
                               "--no-publish", "--seconds", "19"], env=self.env,
@@ -530,7 +538,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertLessEqual(scans, 5)
 
     def test_substream_audio_event_expires_while_video_is_stalled(self):
-        self.sources.write_text('[camera "cam1"]\nsub = rtsp://example.invalid/cam1\n')
+        self.use_synthetic_source("sub")
         self.command("set", "cam1", "record=off", "sound_events=on")
         subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
                         "--seconds", "12"], env={**self.env, "FIXTURE_STALLED_VIDEO": "1"},
@@ -541,6 +549,7 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             self.assertEqual(db.execute("SELECT count(*) FROM detection").fetchone()[0], 1)
 
     def test_sound_labels_and_thresholds_per_camera(self):
+        self.use_synthetic_source()
         self.command("set", "cam1", "record=off", "sound_events=on", "sound_labels=dog",
                      "sound_thresholds=dog:0.65,glass:0.2")
         run = subprocess.run([BINARY.with_name("clip-queue-fixture"), "run", "--no-publish",
