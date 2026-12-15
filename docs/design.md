@@ -53,6 +53,18 @@ the luma plane of a frame that is already in memory; inference is milliseconds.
 Running the second only when the first finds something bounds the cost by how
 much actually happens rather than by camera count times frame rate.
 
+**Live frames during event writes.** One capture thread steps the cameras,
+publishes live frames and measures motion independently of event writes.
+Each camera uses two frame buffers. The event loop holds one while it
+processes the image. The other holds the latest frame for its next turn.
+When the event loop is busy, qualifying motion takes precedence over a
+quiet frame for up to five seconds. The recorder keeps the onset time
+and the latest matching frame, boxes and capture time together. Motion
+masks and zone rules apply before a frame gets that priority. Inference,
+sound processing and alerts can still wait for an event write to finish.
+If the worker or buffers are unavailable, the event loop steps the cameras
+directly.
+
 **Saving activity.** Once a second, the recorder hands the camera peaks
 and region flags to a writer with its own database connection. This lets
 the next frame reach the live view while the activity transaction commits.

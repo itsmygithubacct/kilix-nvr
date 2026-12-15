@@ -1,5 +1,8 @@
 /* Advance one recorder second per loop, keeping rotation pending throughout. */
 #include "knvr_watch.h"
+#include "knvr_relay.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include "kilix_object_detect.h"
 #include "knvr_clip.h"
 #include <time.h>
@@ -12,7 +15,40 @@
 #include <string.h>
 #include "kilix_sound_detect.h"
 
-static _Thread_local time_t tick;
+/* The two loops share one simulated clock. At the relay check in each
+ * recorder pass, wait for every camera to have produced that tick. The
+ * capture worker waits at the end of its pass for the next tick or join. */
+static _Atomic time_t tick;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_t producer;
+static _Thread_local bool capturing, recording;
+static time_t completed = -1;
+static bool stopping;
+
+bool __real_knvr_relay_alive(knvr_relay *relay);
+bool __wrap_knvr_relay_alive(knvr_relay *relay);
+bool __wrap_knvr_relay_alive(knvr_relay *relay)
+{
+    pthread_mutex_lock(&gate);
+    while (completed != tick && !stopping) pthread_cond_wait(&changed, &gate);
+    pthread_mutex_unlock(&gate);
+    return __real_knvr_relay_alive(relay);
+}
+
+int __real_pthread_join(pthread_t thread, void **result);
+int __wrap_pthread_join(pthread_t thread, void **result);
+int __wrap_pthread_join(pthread_t thread, void **result)
+{
+    pthread_mutex_lock(&gate);
+    if (!stopping && completed >= 0 && pthread_equal(thread, producer)) {
+        stopping = true;
+        pthread_cond_broadcast(&changed);
+    }
+    pthread_mutex_unlock(&gate);
+    return __real_pthread_join(thread, result);
+}
+
 static int fixture_rate(void)
 {
     const char *rate = getenv("FIXTURE_POLL_RATE");
@@ -48,17 +84,29 @@ time_t __wrap_time(time_t *out)
 }
 int __wrap_nanosleep(const struct timespec *req, struct timespec *remaining)
 {
-    if (req->tv_sec == 0 && req->tv_nsec == 20000000) {
+    if (capturing) {
+        pthread_mutex_lock(&gate);
+        producer = pthread_self();
+        completed = tick;
+        pthread_cond_broadcast(&changed);
+        while (tick == completed && !stopping) pthread_cond_wait(&changed, &gate);
+        pthread_mutex_unlock(&gate);
+        return 0;
+    }
+    if (recording && req->tv_sec == 0 && req->tv_nsec == 20000000) {
         if (getenv("FIXTURE_FAIRNESS") != NULL)
             (void)__real_nanosleep(&(struct timespec){0, 5000000}, NULL);
-        tick++;
-        if (tick == 1 && getenv("FIXTURE_EARLY_CUT")) _Exit(72);
+        if (tick == 0 && getenv("FIXTURE_EARLY_CUT")) _Exit(72);
         /* The test releases us after it sees the final completed second
          * on disk. Leave one clip queued and a second event open. */
-        if (tick == 10 && getenv("FIXTURE_POWER_CUT")) {
+        if (tick == 9 && getenv("FIXTURE_POWER_CUT")) {
             if (getchar() == EOF) _Exit(73);
             _Exit(72);
         }
+        pthread_mutex_lock(&gate);
+        tick++;
+        pthread_cond_broadcast(&changed);
+        pthread_mutex_unlock(&gate);
         return 0;
     }
     return __real_nanosleep(req, remaining);
@@ -67,6 +115,7 @@ bool __wrap_knvr_watch_step(knvr_watch *watch, const uint8_t **frame,
                             knvr_box *boxes, size_t capacity, size_t *count)
 {
     static const uint8_t pixels[640 * 360 * 4];
+    capturing = true;
     (void)watch;
     if (getenv("FIXTURE_STALLED_VIDEO") != NULL) return false;
     if (getenv("FIXTURE_FAIRNESS") != NULL) {
@@ -186,8 +235,10 @@ void __wrap_knvr_watch_stop(knvr_watch *watch);
 
 bool __wrap_knvr_watch_start_with_error(knvr_watch **watch, const char *url, const knvr_watch_options *options, char *error, size_t size)
 {
+    recording = true;
     const char *phase = getenv("FIXTURE_SIGNAL_PHASE");
     if (phase && strcmp(phase, "init") == 0) {
+        stopping = true;
         fputs("signal during init\n", stderr);
         raise(SIGTERM);
     }

@@ -134,6 +134,71 @@ dark = bytes"""))
                 _, errors = run.communicate(timeout=10)
             self.assertEqual(run.returncode, 0, errors)
 
+    def test_motion_on_another_camera_during_an_event_write(self):
+        self.command("add", "cam2")
+        with self.sources.open("a") as config:
+            config.write('[camera "cam2"]\nmain = rtsp://example.invalid/cam2\n')
+        self.command("set", "cam1", "record=off", "detect=off")
+        self.command("set", "cam2", "record=stills", "detect=off")
+        self.ffmpeg.write_text(self.ffmpeg.read_text().replace(
+            "for i in range(200):", """from pathlib import Path
+marker = Path(__file__).with_name('passing')
+second = sys.argv[sys.argv.index('-i') + 1].endswith('/cam2')
+for i in range(2000):
+    if second:
+        frame = dark
+        if marker.exists():
+            frame = bytearray(dark)
+            for y in range(150, 214):
+                start = (640*y + 40 + (i % 40)*10)*4
+                frame[start:start+256] = bytes([240])*256
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
+        time.sleep(.04)
+        continue"""))
+        marker = self.root / "passing"
+        interval = []
+
+        def delayed(db):
+            if not interval:
+                if not db.execute("SELECT EXISTS(SELECT 1 FROM event WHERE camera='cam1' "
+                                  "AND motion_frames>5) AND count(DISTINCT camera)=2 "
+                                  "FROM pulse").fetchone()[0]:
+                    return False
+                # The first camera is updating an open event. A brief
+                # movement on the other camera ends before SQLite resumes.
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    start = int(time.time())
+                    time.sleep(.5)
+                    marker.touch()
+                    time.sleep(.8)
+                    marker.unlink()
+                    last_motion = int(time.time())
+                    time.sleep(1.8)
+                    interval.extend((start, last_motion, int(time.time())))
+                finally:
+                    db.rollback()
+            return db.execute("SELECT count(*) FROM pulse WHERE at=?",
+                              (interval[-1] - 1,)).fetchone()[0] == 2 and db.execute(
+                "SELECT EXISTS(SELECT 1 FROM media JOIN event e ON media.event=e.id "
+                "WHERE e.camera='cam2' AND kind='still')").fetchone()[0]
+
+        errors = self.record_until(delayed)
+        self.assertNotIn("using synchronous capture", errors)
+        start, last_motion, end = interval
+        with database_connection(self.nvr / "state/events.db") as db:
+            for camera in ("cam1", "cam2"):
+                times = db.execute("SELECT at FROM pulse WHERE camera=? AND at>=? AND at<? "
+                                   "ORDER BY at", (camera, start, end))
+                self.assertEqual([t for t, in times], list(range(start, end)))
+            [(opened, path)] = db.execute(
+                "SELECT started, path FROM media JOIN event e ON media.event=e.id "
+                "WHERE e.camera='cam2' AND kind='still'")
+            self.assertLessEqual(start, opened)
+            self.assertLessEqual(opened, last_motion)
+            self.assertIn(bytes([240]) * 64, Path(path).read_bytes())
+
     def test_stills_from_motion_without_inference(self):
         self.command("set", "cam1", "record=stills", "detect=off")
         self.command("run", "--no-publish", "--seconds", "2")

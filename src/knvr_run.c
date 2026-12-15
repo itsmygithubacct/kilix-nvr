@@ -1,9 +1,9 @@
 /*
  * Every camera at once, until told to stop.
  *
- * One pipeline per camera. The recorder thread steps every camera and
- * owns the event connection. Workers handle inference, image writes,
- * activity history and clip scans while the next camera takes its turn.
+ * One pipeline per camera. A capture worker publishes frames and collects
+ * motion across the cameras. The recorder thread owns the event connection
+ * and consumes those frames alongside inference, image and clip results.
  *
  * `watch` is this with one camera and the commentary turned on.  Two
  * recorders that drift apart is the failure this family is arranged to
@@ -79,6 +79,7 @@ static void on_signal(int signal_number)
 }
 
 typedef struct image_writer image_writer;
+typedef struct camera_input camera_input;
 
 typedef struct clip_check {
     pthread_t thread;
@@ -90,6 +91,7 @@ typedef struct clip_check {
 
 typedef struct camera_run {
     image_writer *images;
+    camera_input *input;
     char name[KNVR_NAME_MAX];
     knvr_camera policy;
     knvr_watch *watch;
@@ -904,22 +906,27 @@ static void submit_pulses(pulse_writer *writer, const knvr_pulse_row *rows,
     pthread_mutex_unlock(&writer->mutex);
 }
 
+static void collect_pulse(camera_run *run, pulse_writer *writer,
+                          knvr_pulse_row *rows, size_t *used)
+{
+    if (!run->pulse_staged) return;
+    rows[*used].camera = run->name;
+    rows[*used].pulse = run->staged;
+    rows[*used].has_regions = run->staged_regions;
+    run->pulse_staged = false;
+    if (++*used == PULSE_BATCH) {
+        submit_pulses(writer, rows, *used);
+        *used = 0u;
+    }
+}
+
 static void flush_pulses(camera_run *runs, size_t count, pulse_writer *writer)
 {
     knvr_pulse_row rows[PULSE_BATCH];
     size_t used = 0u;
 
     for (size_t i = 0u; i < count; i++) {
-        if (!runs[i].pulse_staged) continue;
-        rows[used].camera = runs[i].name;
-        rows[used].pulse = runs[i].staged;
-        rows[used].has_regions = runs[i].staged_regions;
-        used++;
-        runs[i].pulse_staged = false;
-        if (used == PULSE_BATCH) {
-            submit_pulses(writer, rows, used);
-            used = 0u;
-        }
+        collect_pulse(&runs[i], writer, rows, &used);
     }
     if (used) submit_pulses(writer, rows, used);
 }
@@ -1174,7 +1181,7 @@ static void *detect_batch(void *context)
 
 static bool offer_detections(camera_run *run, kod_detector *detector, detector_job *job,
                              const uint8_t *frame, const knvr_box *boxes,
-                             size_t count)
+                             size_t count, int64_t at)
 {
     kod_rect crops[KOD_REGION_MAX];
     kod_rect moved[KNVR_MOTION_BOX_MAX];
@@ -1204,7 +1211,7 @@ static bool offer_detections(camera_run *run, kod_detector *detector, detector_j
     run->offered_event = run->event_id;
     run->offered_still_saved = run->still_saved;
     run->offered_snapshot_score = run->snapshot_score;
-    run->offered_at = (int64_t)time(NULL);
+    run->offered_at = at;
     job->frame = run->offered;
     job->width = knvr_watch_width(run->watch);
     job->height = knvr_watch_height(run->watch);
@@ -1626,37 +1633,30 @@ static void expire_event(camera_run *run, knvr_store *store, int64_t now, bool v
     }
 }
 
-static void camera_step(camera_run *run, kod_detector *detector, detector_job *job,
-                        knvr_custom *custom, knvr_store *store,
-                        const knvr_run_options *options, bool *offered)
-{
+/* Activity includes raw motion. Only a frame that also passed the zones
+ * can displace pending event evidence while the event store is busy. */
+typedef struct motion_frame {
+    const uint8_t *pixels;
     knvr_box boxes[KNVR_MOTION_BOX_MAX];
+    size_t count;
+    int64_t first, at;
+    float motion;
+    bool regions;
+} motion_frame;
+
+static void capture_frame(camera_run *run, motion_frame *sample)
+{
     knvr_watch_stats stats;
-    const uint8_t *frame = NULL;
     size_t count = 0u;
-    const int64_t now = (int64_t)time(NULL);
+    knvr_box *boxes = sample->boxes;
 
-    archive_step(run);
-    float audio = listen(run, store, options->verbose);
-    clips_step(run, store, options->verbose, false);
-    if (run->watch == NULL) {
-        return;
-    }
-    if (!knvr_watch_step(run->watch, &frame, boxes, KNVR_MOTION_BOX_MAX,
-                         &count)) {
-        /* No new frame.  The second still has to turn over, or a quiet
-         * camera's pulse stops rather than reading zero. */
-        expire_event(run, store, now, options->verbose);
-        write_pulse(run, store, now, 0.0f, audio, false);
-        return;
-    }
+    if (!knvr_watch_step(run->watch, &sample->pixels, boxes, KNVR_MOTION_BOX_MAX,
+                         &count)) return;
+
     knvr_watch_get_stats(run->watch, &stats);
-    write_pulse(run, store, now, stats.motion_fraction, audio, count > 0u);
-
-    /* Published before anything is drawn on it: a viewer wants the
-     * camera's frame, and what a recorder thinks about it arrives through
-     * the store. */
-    (void)knvr_run_publish_frame(run->ring, frame);
+    sample->motion = stats.motion_fraction;
+    sample->regions = count > 0u;
+    (void)knvr_run_publish_frame(run->ring, sample->pixels);
 
     /*
      * Preclusive zones act at the gate, which is where ZoneMinder puts
@@ -1701,6 +1701,199 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
         }
         count = kept;
     }
+    sample->count = count;
+}
+
+/* One producer, one consumer. Only the producer steps the watch and
+ * publishes the ring. A swap gives the event loop a stable frame through
+ * its next turn without holding the mutex across any event work. */
+struct camera_input {
+    camera_run *run;
+    pthread_mutex_t mutex;
+    uint8_t *ready, *taken;
+    size_t bytes;
+    motion_frame pending;
+    float next_audio;
+};
+
+typedef struct capture_group {
+    camera_input *inputs;
+    size_t capacity;
+    atomic_size_t count;
+    atomic_bool stop;
+    pthread_t thread;
+    pulse_writer *writer;
+} capture_group;
+
+static void capture_input(camera_input *input)
+{
+    camera_run *run = input->run;
+    motion_frame sample = {0};
+
+    capture_frame(run, &sample);
+    pthread_mutex_lock(&input->mutex);
+    const int64_t now = (int64_t)time(NULL);
+    /* Every turn drains the staged row before the next sample, even if
+     * the source has no frame. The capture thread never calls SQLite. */
+    write_pulse(run, NULL, now, sample.motion, input->next_audio, sample.regions);
+    input->next_audio = 0.0f;
+    const motion_frame *prev = &input->pending;
+    const bool recent = prev->pixels && prev->count && now >= prev->at &&
+                        now - prev->at < QUIET_SECONDS;
+
+    if (sample.pixels && (sample.count || !recent)) {
+        sample.at = now;
+        sample.first = recent ? prev->first : now;
+        memcpy(input->ready, sample.pixels, input->bytes);
+        sample.pixels = input->ready;
+        input->pending = sample;
+    }
+    pthread_mutex_unlock(&input->mutex);
+}
+
+static void take_input(camera_input *input, motion_frame *sample, float audio)
+{
+    pthread_mutex_lock(&input->mutex);
+    /* The event loop samples audio. If the wall second changed before
+     * the next capture pass, save that peak for the new second. */
+    float *peak = input->run->second == (int64_t)time(NULL)
+                    ? &input->run->sound_peak : &input->next_audio;
+    if (audio > *peak) *peak = audio;
+    if (input->pending.pixels) {
+        *sample = input->pending;
+        input->pending.pixels = NULL;
+        uint8_t *swap = input->taken;
+        input->taken = input->ready;
+        input->ready = swap;
+    }
+    pthread_mutex_unlock(&input->mutex);
+}
+
+static void *capture_frames(void *arg)
+{
+    capture_group *group = arg;
+    const struct timespec pause = {0, 10000000};
+
+    while (!atomic_load(&group->stop)) {
+        knvr_pulse_row rows[PULSE_BATCH];
+        size_t used = 0u;
+        const size_t count = atomic_load(&group->count);
+        for (size_t i = 0; i < count; ++i) {
+            camera_input *input = &group->inputs[i];
+
+            capture_input(input);
+            collect_pulse(input->run, group->writer, rows, &used);
+        }
+        if (used) submit_pulses(group->writer, rows, used);
+        (void)nanosleep(&pause, NULL);
+    }
+    return NULL;
+}
+
+/* Attach a camera only after startup succeeds. A retry can append to the
+ * array without invalidating any camera the worker already owns. */
+static bool attach_input(capture_group *group, camera_run *run)
+{
+    const size_t index = atomic_load(&group->count);
+    const int width = knvr_watch_width(run->watch);
+    const int height = knvr_watch_height(run->watch);
+
+    if (index >= group->capacity || width <= 0 || height <= 0 ||
+        (size_t)width > SIZE_MAX / 4u / (size_t)height) return false;
+    camera_input *input = &group->inputs[index];
+
+    input->bytes = (size_t)width * (size_t)height * 4u;
+    input->ready = malloc(input->bytes);
+    input->taken = malloc(input->bytes);
+    if (!input->ready || !input->taken ||
+        pthread_mutex_init(&input->mutex, NULL) != 0) {
+        free(input->ready);
+        free(input->taken);
+        return false;
+    }
+    input->run = run;
+    run->input = input;
+    atomic_store(&group->count, index + 1u);
+    return true;
+}
+
+static void detach_input(camera_input *input)
+{
+    if (input->next_audio > 0.0f) {
+        write_pulse(input->run, NULL, (int64_t)time(NULL), 0.0f,
+                    input->next_audio, false);
+    }
+    input->run->input = NULL;
+    pthread_mutex_destroy(&input->mutex);
+    free(input->ready);
+    free(input->taken);
+}
+
+static void free_inputs(capture_group *group)
+{
+    for (size_t i = 0; i < atomic_load(&group->count); ++i) {
+        detach_input(&group->inputs[i]);
+    }
+    free(group->inputs);
+    group->inputs = NULL;
+}
+
+static void stop_capture(capture_group *group)
+{
+    if (!group->inputs) return;
+    atomic_store(&group->stop, true);
+    (void)pthread_join(group->thread, NULL);
+    free_inputs(group);
+}
+
+static bool start_capture(capture_group *group, camera_run *runs, size_t count,
+                          pulse_writer *writer)
+{
+    group->inputs = calloc(count, sizeof(*group->inputs));
+    if (!group->inputs) return false;
+    group->capacity = count;
+    group->writer = writer;
+    atomic_init(&group->count, 0u);
+    atomic_init(&group->stop, false);
+    for (size_t i = 0; i < count; ++i) {
+        if (runs[i].watch && !attach_input(group, &runs[i])) {
+            free_inputs(group);
+            return false;
+        }
+    }
+    if (pthread_create(&group->thread, NULL, capture_frames, group) != 0) {
+        free_inputs(group);
+        return false;
+    }
+    return true;
+}
+
+static void camera_step(camera_run *run, kod_detector *detector, detector_job *job,
+                        knvr_custom *custom, knvr_store *store,
+                        const knvr_run_options *options, bool *offered)
+{
+    motion_frame sample = {0};
+
+    archive_step(run);
+    float audio = listen(run, store, options->verbose);
+    clips_step(run, store, options->verbose, false);
+    if (run->watch == NULL) return;
+    if (run->input) {
+        take_input(run->input, &sample, audio);
+    } else {
+        capture_frame(run, &sample);
+        sample.at = sample.first = (int64_t)time(NULL);
+        write_pulse(run, store, sample.at, sample.motion, audio, sample.regions);
+    }
+    const uint8_t *frame = sample.pixels;
+    if (!frame) {
+        expire_event(run, store, (int64_t)time(NULL), options->verbose);
+        return;
+    }
+    const knvr_box *boxes = sample.boxes;
+    const size_t count = sample.count;
+    const int64_t now = sample.at;
+
     if (count > 0u) run->bird_active_until = now + BIRDSEYE_ACTIVE_SECONDS;
     if (run->relay && run->relay->birdseye && now < run->bird_active_until) {
         int64_t ms = monotonic_ms();
@@ -1728,8 +1921,8 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
     if (count > 0u) {
         if (run->event_id == 0) {
             if (event_write(run, store, knvr_store_event_open_policy(store, &run->policy, KNVR_TRIGGER_MOTION,
-                                      now, &run->event_id))) {
-                run->event_started = now;
+                                      sample.first, &run->event_id))) {
+                run->event_started = sample.first;
                 run->still_saved = false;
                 run->snapshot_score = 0.0;
                 if (options->verbose) {
@@ -1743,7 +1936,8 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
         if (run->policy.record == KNVR_RECORD_STILLS) {
             save_images(store, run, run->event_id, frame, NULL, 0, now);
         }
-        run->last_motion = (time_t)now;
+        /* A sound or custom finding may be newer than this captured frame. */
+        if (now > (int64_t)run->last_motion) run->last_motion = (time_t)now;
         if (options->verbose) {
             (void)printf("  %s: motion, %zu region%s\n", run->name, count,
                          count == 1u ? "" : "s");
@@ -1756,7 +1950,7 @@ static void camera_step(camera_run *run, kod_detector *detector, detector_job *j
          * the car left is worse than no detection.
          */
         if (run->event_id != 0 && offered != NULL && !*offered) {
-            *offered = offer_detections(run, detector, job, frame, boxes, count);
+            *offered = offer_detections(run, detector, job, frame, boxes, count, now);
         }
         if (options->render != NULL && !run->rendered) {
             const int width = knvr_watch_width(run->watch);
@@ -1981,6 +2175,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
     detector_job job = {0};
     image_writer images = {0};
     pulse_writer pulses = {0};
+    capture_group capture = {0};
     size_t turn = 0u;
     knvr_relay relay = {.fd = -1};
     int result = 0;
@@ -2109,6 +2304,8 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
 
     if (!start_pulses(&pulses, store, NULL)) {
         (void)fprintf(stderr, "kilix-nvr: recording activity on the camera thread\n");
+    } else if (!start_capture(&capture, runs, count, &pulses)) {
+        (void)fprintf(stderr, "kilix-nvr: using synchronous capture\n");
     }
     deadline = options->seconds > 0 ? time(NULL) + options->seconds : 0;
     while (!stop_requested) {
@@ -2188,6 +2385,10 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
                 }
                 (void)fprintf(stderr, "kilix-nvr: %s: camera started on retry\n", runs[i].name);
             }
+            if (capture.inputs && !runs[i].input && !attach_input(&capture, &runs[i])) {
+                stop_capture(&capture);
+                (void)fprintf(stderr, "kilix-nvr: using synchronous capture\n");
+            }
             runs[i].images = &images;
             camera_step(&runs[i], detector, &job, custom, store, options, &took);
             if (took && !offered) {
@@ -2196,9 +2397,10 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
                 turn = (i + 1u) % count;
             }
         }
-        flush_pulses(runs, count, &pulses);
+        if (!capture.inputs) flush_pulses(runs, count, &pulses);
         (void)nanosleep(&pause, NULL);
     }
+    stop_capture(&capture);
     if (job.active) {
         /* Pipe reads and writes are cancellation points. Reclaim the worker
          * before closing its provider or freeing the camera's frame. */

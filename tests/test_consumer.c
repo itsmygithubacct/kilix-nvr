@@ -334,6 +334,62 @@ static bool image_writes(void)
     return true;
 }
 
+/* Drive the producer and consumer separately so every possible turnover
+ * here is deterministic, including audio arriving before the next frame. */
+static bool capture_turns(void)
+{
+    camera_run run;
+    camera_input input = {0};
+    capture_group group = {.inputs = &input, .capacity = 1u};
+    motion_frame first = {0}, second = {0}, empty = {0};
+    knvr_store *store = NULL;
+    knvr_pulse peaks[3];
+
+    init_run(&run);
+    CHECK(knvr_store_open(&store, ":memory:"));
+    pulse_writer writer = {.store = store};
+    atomic_init(&group.count, 0u);
+    CHECK(attach_input(&group, &run));
+    CHECK(!attach_input(&group, &run));
+    CHECK(run.input == &input && atomic_load(&group.count) == 1u);
+    motion_count = 1;
+    pixels[0] = 41;
+    capture_input(&input);
+    take_input(&input, &first, .6f);
+    CHECK(first.pixels && first.pixels[0] == 41 && first.count == 1);
+    CHECK(first.pixels != pixels && first.first == 100 && first.at == 100);
+    CHECK(first.boxes[0].x == 20);
+    take_input(&input, &empty, .2f);
+    CHECK(!empty.pixels);
+
+    pixels[0] = 42;
+    capture_input(&input);
+    clock_value++;
+    pixels[0] = 43;
+    capture_input(&input);
+    flush_pulses(&run, 1, &writer);
+    motion_count = 0;
+    pixels[0] = 44;
+    capture_input(&input);
+    CHECK(first.pixels[0] == 41);
+    take_input(&input, &second, .3f);
+    CHECK(second.pixels && second.pixels[0] == 43 && second.count == 1);
+    CHECK(second.first == 100 && second.at == 101 && second.boxes[0].x == 20);
+    capture_input(&input);
+    CHECK(second.pixels[0] == 43);
+    clock_value++;
+    take_input(&input, &first, .8f);
+    CHECK(first.pixels[0] == 44 && first.count == 0);
+    detach_input(&input);
+    CHECK(!run.input);
+    stage_pulse(&run, store);
+    flush_pulses(&run, 1, &writer);
+    CHECK(knvr_store_pulse_series(store, run.name, 100, 103, peaks, 3));
+    CHECK(peaks[0].audio == .6f && peaks[1].audio == .3f && peaks[2].audio == .8f);
+    knvr_store_close(store);
+    return true;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -342,7 +398,8 @@ int main(void)
         {"sound refreshes event quiet interval", quiet_interval},
         {"raw scores and per-event policy", sound_policy},
         {"provider failure is distinct from negative detection", provider_failure},
-        {"slow image writes and clip scans leave another camera live", image_writes}
+        {"slow image writes and clip scans leave another camera live", image_writes},
+        {"frame ownership, brief motion and audio across capture turns", capture_turns}
     };
     for (size_t i = 0; i < sizeof(tests)/sizeof(tests[0]); ++i) {
         bool ok = tests[i].fn();
