@@ -2,6 +2,7 @@
 import io
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -208,8 +209,7 @@ class Regression(unittest.TestCase):
                         "-s", "32x32", "-r", "1", "-i", "pipe:0", "-c:v", "ffv1", "-g", "12", str(segment)],
                        input=b"".join(bytes([n]) * 1024 for n in range(50)), check=True)
         subprocess.run([exe, "events"], check=True, capture_output=True)
-        with sqlite3.connect(nvr / "state/events.db") as db:
-            self.addCleanup(db.close)
+        with closing(sqlite3.connect(nvr / "state/events.db")) as db, db:
             db.execute("INSERT INTO event(id,camera,started,ended) VALUES (1,'cam1',?,?)",
                        (start+30, start+35))
             for i, mode in [(1, "motion"), (2, "motion"), (3, "manual")]:

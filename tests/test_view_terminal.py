@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import os
+from contextlib import closing
 from pathlib import Path
 import pty
 import re
@@ -130,7 +131,7 @@ while True:
         return subprocess.run([binary,*args],env=env,check=True,capture_output=True)
     run("add",cam)
     run("events")
-    with sqlite3.connect(root/"nvr/state/events.db") as db:
+    with closing(sqlite3.connect(root/"nvr/state/events.db")) as db, db:
         db.execute("insert into event(camera,started,ended) values(?,?,?)",(cam,noon+20,noon+30))
     folder=root/"nvr/segments"/cam
     folder.mkdir(parents=True)
@@ -169,7 +170,7 @@ while True:
             assert proc.poll()==0
     elif mode=="reviewmark":
         def reviewed():
-            with sqlite3.connect(root/"nvr/state/events.db") as db:
+            with closing(sqlite3.connect(root/"nvr/state/events.db")) as db, db:
                 return db.execute("select reviewed from event where camera=?",(cam,)).fetchone()[0]
         assert reviewed()==0
         with terminal(["review"],env) as (master,slave,proc):
@@ -212,6 +213,7 @@ while True:
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait()
+                proc.stderr.close()
                 for fd in (reader,keyboard,display,output):
                     try: os.close(fd)
                     except OSError: pass
@@ -244,7 +246,7 @@ while True:
             frames(master,.8)
             assert starts.read_text().splitlines()==["replay"]
     elif mode=="retired":
-        with sqlite3.connect(root/"nvr/state/events.db") as db:
+        with closing(sqlite3.connect(root/"nvr/state/events.db")) as db, db:
             db.executemany("insert into event(camera,started,ended) values('cam2',?,?)",
                            [(noon+100+i,noon+101+i) for i in range(64)])
         run("remove",cam)
@@ -263,7 +265,7 @@ while True:
             assert 'decoder-ready' in (logs/'ffmpeg-audio.log').read_text()
             assert 'classifier-ready' in (logs/'classify.log').read_text()
             assert 'decoder-ready' not in (logs/'classify.log').read_text()
-        with sqlite3.connect(root/"nvr/state/events.db") as db:
+        with closing(sqlite3.connect(root/"nvr/state/events.db")) as db, db:
             assert db.execute("select max(audio) from pulse").fetchone()[0] >= .49
     elif mode=="slowsound":
         # R4-23: a classifier that takes seconds per window must not hold

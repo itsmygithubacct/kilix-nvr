@@ -1,6 +1,7 @@
 """A real PTY changes size after view starts; observe its graphics packets."""
 import fcntl
 import os
+from contextlib import closing
 from pathlib import Path
 import pty
 import re
@@ -51,7 +52,7 @@ while True:
             subprocess.run([BINARY, "add", camera], env=env, check=True, capture_output=True)
             # The requested camera sorts beyond the bounded grid list. A
             # named view must still select it directly, then resize normally.
-            with sqlite3.connect(root / "nvr/state/cameras.db") as db:
+            with closing(sqlite3.connect(root / "nvr/state/cameras.db")) as db, db:
                 db.executemany("INSERT INTO camera (name) VALUES (?)",
                                [(f"sample-{i:03}",) for i in range(64)])
             master, slave = pty.openpty()

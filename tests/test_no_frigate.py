@@ -11,6 +11,7 @@ wall's requests, which shows it would have noticed.
 import datetime as dt
 import http.client
 import os
+from contextlib import closing
 from pathlib import Path
 import socket
 import sqlite3
@@ -89,7 +90,7 @@ class NoFrigate(unittest.TestCase):
         snapshot = ROOT / "nvr/snapshots/cam1-1.png"
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (64, 48), "blue").save(snapshot)
-        with sqlite3.connect(ROOT / "nvr/state/events.db") as db:
+        with closing(sqlite3.connect(ROOT / "nvr/state/events.db")) as db, db:
             db.execute("INSERT INTO event(id,camera,started,ended,best_label) "
                        "VALUES(1,'cam1',?,?,'person')", (cls.at + 5, cls.at + 9))
             db.execute("INSERT INTO detection(event,at,label,score,x,y,w,h) "

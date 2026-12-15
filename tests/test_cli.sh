@@ -138,13 +138,14 @@ test -z "$("$command_path" detector list --tsv)"
 
 # Exercise the documented SQLite backup and restore in a fresh home.
 python3 - "$KILIX_NVR_HOME" "$scratch/restored" <<'PYTEST'
+from contextlib import closing
 from pathlib import Path
 import sqlite3, sys, shutil
 root, restored = map(Path, sys.argv[1:])
 assert 'sqlite3.Connection.backup' in Path('docs/configuration.md').read_text()
 (restored / 'state').mkdir(parents=True)
 db = 'state/events.db'
-with sqlite3.connect(root / db) as source, sqlite3.connect(restored / db) as target:
+with closing(sqlite3.connect(root / db)) as source, closing(sqlite3.connect(restored / db)) as target:
     event = source.execute("INSERT INTO event(camera,started) VALUES('cam1',100)").lastrowid
     source.execute("INSERT INTO detection(event,at,label,score,x,y,w,h) VALUES(?,100,'person',1,1,2,3,4)",(event,))
     source.execute("INSERT INTO object(event,track,camera,label,first_seen,last_seen) VALUES(?,1,'cam1','person',100,101)",(event,))
@@ -160,8 +161,9 @@ assert list((restored / 'labels').glob('*.png'))
 PYTEST
 
 python3 - "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+from contextlib import closing
 import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
+with closing(sqlite3.connect(sys.argv[1])) as db, db:
     db.execute("INSERT INTO event(id,camera,started) VALUES(80001,'cam1',1)")
 PYTEST
 "$command_path" objects 80001 | grep -q 'tracked nothing'
@@ -170,8 +172,9 @@ grep -q 'no event 80002' "$scratch/err"
 
 printf "test footage" > "$scratch/fixture.mkv"
 python3 - "$KILIX_NVR_HOME/state/events.db" "$scratch/fixture.mkv" <<'PYTEST'
+from contextlib import closing
 import sqlite3,sys
-with sqlite3.connect(sys.argv[1]) as db:
+with closing(sqlite3.connect(sys.argv[1])) as db, db:
     db.execute("INSERT INTO event(id,camera,started) VALUES(2026,'cam1',2000000000)")
     db.execute("INSERT INTO media(event,kind,path) VALUES(2026,'clip',?)",(sys.argv[2],))
 PYTEST
@@ -180,8 +183,9 @@ grep -q 'event ID' "$scratch/err"
 "$command_path" play 2026 | grep -Fxq "$scratch/fixture.mkv"
 
 python3 - "$command_path" "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+from contextlib import closing
 import sqlite3, subprocess, sys
-with sqlite3.connect(sys.argv[2]) as db:
+with closing(sqlite3.connect(sys.argv[2])) as db, db:
     db.executemany("INSERT INTO event(id,camera,started) VALUES(?,'page-cam1',10)", [(i,) for i in range(90000,90201)])
 args = [sys.argv[1], 'events', '--camera','page-cam1']
 first = subprocess.check_output(args,text=True).splitlines()
@@ -193,9 +197,10 @@ PYTEST
 
 # Review state: alerts and detections are new until someone marks them.
 python3 - "$command_path" "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
+from contextlib import closing
 import sqlite3, subprocess, sys
 exe, path = sys.argv[1:]
-with sqlite3.connect(path) as db:
+with closing(sqlite3.connect(path)) as db, db:
     db.executemany("INSERT INTO event(id,camera,started,severity) VALUES(?,?,?,?)",
                    [(70001,'rev-cam1',50,'alert'),(70002,'rev-cam1',51,'detection'),
                     (70003,'rev-cam2',52,'detection')])
@@ -221,7 +226,7 @@ run('reviewed', 'x', ok=False)
 assert 'marked 1 reviewed' in run('reviewed', '--all', '--camera', 'rev-cam2', '--severity', 'detection')
 assert ids('--unreviewed') == [70002]
 run('reviewed', '--finding', str(finding))
-with sqlite3.connect(path) as db:
+with closing(sqlite3.connect(path)) as db, db:
     assert db.execute("SELECT reviewed>0 FROM finding WHERE id=?", (finding,)).fetchone()[0]
     db.execute("DELETE FROM event WHERE id BETWEEN 70001 AND 70003")
 PYTEST

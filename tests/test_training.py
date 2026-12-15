@@ -9,6 +9,7 @@ import io
 import json
 import shutil
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -295,7 +296,7 @@ clip.parent.mkdir()
 subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
                 "testsrc=size=320x180:rate=5", "-t", "8", "-c:v", "libx264", str(clip)], check=True)
 (nvr / "state").mkdir()
-with sqlite3.connect(nvr / "state/events.db") as con:
+with closing(sqlite3.connect(nvr / "state/events.db")) as con, con:
     con.executescript("""
         CREATE TABLE event (id INTEGER PRIMARY KEY, camera TEXT, started INTEGER, ended INTEGER);
         CREATE TABLE media (event INTEGER, kind TEXT, path TEXT, bytes INTEGER);
@@ -351,7 +352,7 @@ assert {r["source"] for r in project.images("todo")} <= {"recording", "finding"}
 
 # ------------------------------------------------ verdicts from the wall
 
-with sqlite3.connect(":memory:") as con:
+with closing(sqlite3.connect(":memory:")) as con, con:
     con.executescript("""
         CREATE TABLE finding (id INTEGER PRIMARY KEY, camera TEXT, detector TEXT, at INTEGER,
             label TEXT, score REAL, x INTEGER, y INTEGER, w INTEGER, h INTEGER, mode TEXT,

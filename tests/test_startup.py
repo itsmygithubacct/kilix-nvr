@@ -1,6 +1,7 @@
 """Fresh installs and service failures, isolated from the user's data and bus."""
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import shlex
 import shutil
@@ -73,7 +74,7 @@ if 'kilix-nvr-prune.timer' in sys.argv and os.environ.get('FAIL_TIMER') in sys.a
     def test_grid_refuses_a_policy_list_larger_than_its_capacity(self):
         result = self.run_nvr("cameras")
         self.assertEqual(result.returncode, 0, result.stderr)
-        with sqlite3.connect(self.home / ".local/gpu_terminal/kilix-nvr/state/cameras.db") as db:
+        with closing(sqlite3.connect(self.home / ".local/gpu_terminal/kilix-nvr/state/cameras.db")) as db, db:
             db.executemany("INSERT INTO camera (name) VALUES (?)",
                            [(f"sample-{i:03}",) for i in range(65)])
         result = self.run_nvr("view", "--no-detect", "--seconds", "1",

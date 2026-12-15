@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -41,7 +42,7 @@ class WebTests(unittest.TestCase):
         snapshots.mkdir()
         photo = snapshots/"sample.png"
         Image.new("RGB", (64,48), "blue").save(photo)
-        with sqlite3.connect(cls.store/"state/events.db") as db:
+        with closing(sqlite3.connect(cls.store/"state/events.db")) as db, db:
             db.execute("INSERT INTO event(id,camera,started,ended) VALUES(1,?,?,?)",
                        (cls.camera, cls.at, cls.at+4))
             db.execute("""INSERT INTO detection(event,at,label,score,x,y,w,h,zone)
@@ -64,7 +65,7 @@ class WebTests(unittest.TestCase):
                 db.execute("""INSERT INTO detection(event,at,label,score,x,y,w,h,zone)
                     VALUES(?,?,?,0.9,1,1,8,8,?)""", (ident, cls.at + ident, label, zone))
         # A mark the browser kept before the store held review state.
-        with sqlite3.connect(cls.store/"state/web.db") as db:
+        with closing(sqlite3.connect(cls.store/"state/web.db")) as db, db:
             db.execute("INSERT INTO reviewed VALUES('event',6,?,?)", (cls.camera, cls.at + 6))
         folder = cls.store/"segments"/cls.camera
         folder.mkdir(parents=True)
@@ -112,7 +113,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(db.stat().st_mode & 0o777, 0o600)
         self.assertNotIn(self.password.encode(), db.read_bytes())
         self.sign_in()
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             con.execute("UPDATE session SET expires=0")
         self.assertEqual(self.request("/api/cameras")[0].status, 401)
         self.sign_in()
@@ -144,7 +145,7 @@ class WebTests(unittest.TestCase):
             data = json.loads(self.request("/api/review?" + urlencode(filters))[1])
             return {r["id"]: r for r in data["items"] if r["kind"] != "finding"}
         def stored(ident):
-            with sqlite3.connect(self.store/"state/events.db") as db:
+            with closing(sqlite3.connect(self.store/"state/events.db")) as db, db:
                 return db.execute("SELECT reviewed FROM event WHERE id=?", (ident,)).fetchone()[0]
         seen = items(camera=self.camera)
         self.assertNotIn(5, seen)                     # excluded by detection_labels
@@ -291,7 +292,7 @@ class WebTests(unittest.TestCase):
             items = json.loads(self.api(f"/api/v1/events?{query}&{only}", token)[1])["items"]
             self.assertEqual(len(items), count, query)
         def mark(when):
-            with sqlite3.connect(self.store/"state/events.db") as db:
+            with closing(sqlite3.connect(self.store/"state/events.db")) as db, db:
                 db.execute("UPDATE event SET reviewed=? WHERE id=1", (when,))
         mark(self.at + 60)
         self.addCleanup(mark, 0)

@@ -134,7 +134,8 @@ args, manifest = archive.private_input(url)
 print("ready", flush=True)
 sys.stdin.readline()
 if hasattr(manifest, "read"):
-    print(manifest.readline().strip())
+    with manifest:
+        print(manifest.readline().strip())
 else:
     with open(manifest) as file:
         print(file.readline().strip())
