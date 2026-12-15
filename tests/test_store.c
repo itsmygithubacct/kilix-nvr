@@ -117,6 +117,45 @@ test_stale_events_are_closed(void)
     return true;
 }
 
+static bool test_interrupted_clips(void)
+{
+    knvr_store *store = NULL;
+    knvr_camera a = {.name = "a", .record = KNVR_RECORD_CLIPS};
+    knvr_camera b = {.name = "b", .record = KNVR_RECORD_CONTINUOUS};
+    knvr_event item[2];
+    knvr_detection detection = {.label = "car", .at = NOW + 24};
+    int64_t first, second, other;
+    size_t count;
+
+    CHECK(fresh(&store));
+    CHECK(knvr_store_event_open_policy(store, &a, KNVR_TRIGGER_MOTION, NOW, &first));
+    CHECK(knvr_store_event_close(store, first, NOW + 8));
+    CHECK(knvr_store_add_media(store, first, "still", "frame.ppm"));
+    CHECK(knvr_store_event_open_policy(store, &a, KNVR_TRIGGER_MOTION, NOW + 20, &second));
+    CHECK(knvr_store_event_open_policy(store, &b, KNVR_TRIGGER_MOTION, NOW, &other));
+    CHECK(knvr_store_pulse(store, "a", NOW + 21, 0, 0));
+    CHECK(knvr_store_pulse(store, "b", NOW + 300, 0, 0));
+    detection.event = second;
+    CHECK(knvr_store_add_detection(store, &detection));
+    knvr_store_close(store);
+    CHECK(knvr_store_open(&store, STORE));
+    CHECK(knvr_store_pending_clips(store, "a", 0, item, 2, &count));
+    CHECK(count == 1 && item[0].id == first);
+    CHECK(knvr_store_close_stale(store, "a", NOW + DAY));
+    CHECK(knvr_store_get_event(store, other, item) && !item[0].ended);
+    CHECK(knvr_store_close_stale(store, "b", NOW + DAY));
+    CHECK(knvr_store_pending_clips(store, "b", 0, item, 2, &count) && !count);
+    CHECK(knvr_store_pending_clips(store, "a", 0, item, 1, &count));
+    CHECK(count == 1 && item[0].id == first && item[0].ended == NOW + 8);
+    CHECK(knvr_store_pending_clips(store, "a", first, item, 2, &count));
+    CHECK(count == 1 && item[0].id == second && item[0].ended == detection.at);
+    CHECK(knvr_store_add_media(store, second, "partial", "event.partial.mkv"));
+    CHECK(knvr_store_abandon_clip(store, first));
+    CHECK(knvr_store_pending_clips(store, "a", 0, item, 2, &count) && !count);
+    knvr_store_close(store);
+    return true;
+}
+
 /* The best score rides on the event so the common question - "what was
  * probably a person" - reads one table.  It only ever goes up. */
 static bool
@@ -928,6 +967,7 @@ main(void)
         {"test_atomic_recording", test_atomic_recording},
         {"an event opens once", test_an_event_opens_once},
         {"stale events are closed", test_stale_events_are_closed},
+        {"interrupted clips resume by camera", test_interrupted_clips},
         {"the best detection rides on the event",
          test_best_detection_rides_on_the_event},
         {"queries filter", test_queries_filter},

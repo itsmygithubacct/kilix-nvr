@@ -139,11 +139,16 @@ bool knvr_store_event_touch(knvr_store *store, int64_t event_id);
 bool knvr_store_event_close(
     knvr_store *store, int64_t event_id, int64_t at);
 
-/* Close every event a camera has left open - what a restart needs, since
- * an event open forever is an event that never appears in a query with an
- * end time. */
+/* Close interrupted events at the last recorded activity. The restart
+ * time is the upper bound and the fallback for stores without samples. */
 bool knvr_store_close_stale(knvr_store *store, const char *camera,
                             int64_t at);
+
+/* Only events opened under the clips policy enter this queue. Registration
+ * of a full or partial clip retires the request in the same transaction. */
+bool knvr_store_pending_clips(knvr_store *store, const char *camera, int64_t after,
+                              knvr_event *out, size_t capacity, size_t *count);
+bool knvr_store_abandon_clip(knvr_store *store, int64_t event_id);
 
 bool knvr_store_add_detection(
     knvr_store *store, const knvr_detection *detection);

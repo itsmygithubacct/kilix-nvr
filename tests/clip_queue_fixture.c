@@ -41,7 +41,8 @@ bool __wrap_knvr_clip_finish(knvr_store *, pid_t, int64_t, const char *, bool *)
 
 time_t __wrap_time(time_t *out)
 {
-    const time_t now = 1700000000 + tick / fixture_rate();
+    const time_t now = 1700000000 + tick / fixture_rate() +
+                       (getenv("FIXTURE_RECOVERY") ? 3600 : 0);
     if (out != NULL) *out = now;
     return now;
 }
@@ -51,6 +52,8 @@ int __wrap_nanosleep(const struct timespec *req, struct timespec *remaining)
         if (getenv("FIXTURE_FAIRNESS") != NULL)
             (void)__real_nanosleep(&(struct timespec){0, 5000000}, NULL);
         tick++;
+        /* Leave one clip queued and a second event open. */
+        if (tick == 10 && getenv("FIXTURE_POWER_CUT")) _Exit(72);
         return 0;
     }
     return __real_nanosleep(req, remaining);
@@ -85,6 +88,7 @@ bool __wrap_knvr_watch_step(knvr_watch *watch, const uint8_t **frame,
 }
 bool __wrap_knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
 {
+    if (getenv("FIXTURE_RECOVERY")) return true;
     if (getenv("FIXTURE_POLL_RATE") != NULL) {
         bool __real_knvr_clip_ready(const knvr_event *, int64_t, int);
         (void)__real_knvr_clip_ready(event, now, patience);
@@ -95,6 +99,8 @@ bool __wrap_knvr_clip_ready(const knvr_event *event, int64_t now, int patience)
 pid_t __wrap_knvr_clip_record_start(const knvr_event *event, char *path, size_t size)
 {
     (void)path; (void)size;
+    if (getenv("FIXTURE_RECOVERY"))
+        (void)fprintf(stderr, "recovered cut %lld\n", (long long)event->id);
     return (pid_t)event->id;
 }
 bool __wrap_knvr_clip_finish(knvr_store *store, pid_t child, int64_t id,

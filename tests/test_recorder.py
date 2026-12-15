@@ -492,6 +492,27 @@ subprocess.run([os.environ['TEST_NVR'], 'zone', 'polygon', 'cam1', 'region', '0,
             with database_connection(self.nvr / "state/events.db") as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM event WHERE ended=0").fetchone()[0], 0)
 
+    def test_restart_recovers_queued_and_open_clips_once(self):
+        self.command("set", "cam1", "record=clips")
+        args = [BINARY.with_name("clip-queue-fixture"), "run", "--no-publish", "--seconds", "12"]
+        crashed = subprocess.run(args, env={**self.env, "FIXTURE_POWER_CUT": "1"},
+                                 capture_output=True, timeout=10)
+        self.assertEqual(crashed.returncode, 72, crashed.stderr)
+        with database_connection(self.nvr / "state/events.db") as db:
+            self.assertEqual(db.execute("SELECT started,ended FROM event ORDER BY id").fetchall(),
+                             [(1700000000, 1700000005), (1700000007, 0)])
+            last = db.execute("SELECT max(at) FROM pulse WHERE camera='cam1'").fetchone()[0]
+        for count in (2, 0):
+            run = subprocess.run(args, env={**self.env, "FIXTURE_RECOVERY": "1",
+                                            "FIXTURE_STALLED_VIDEO": "1"},
+                                 text=True, capture_output=True, check=True, timeout=10)
+            with database_connection(self.nvr / "state/events.db") as db:
+                self.assertEqual(db.execute("SELECT ended FROM event ORDER BY id").fetchall(),
+                                 [(1700000005,), (last + 1,)])
+                self.assertEqual(db.execute("SELECT event,kind FROM media ORDER BY event").fetchall(),
+                                 [(1, "clip"), (2, "clip")])
+            self.assertEqual(run.stderr.count("recovered cut"), count)
+
     def test_pending_clip_scans_are_independent_of_frame_rate(self):
         self.command("set", "cam1", "record=clips")
         segments = self.nvr / "segments/cam1"

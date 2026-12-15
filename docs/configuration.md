@@ -208,6 +208,11 @@ and URLs shared across camera definitions use a private, authenticated
 loopback listener on an ephemeral port and also require MediaMTX. A single
 camera with video recording and motion detection can use FFmpeg directly.
 
+At boot, the recorder can start before the network has its configured
+address. The relay waits up to seven seconds for that address to appear.
+Loopback and wildcard listeners start immediately. If the address stays
+unavailable, the recorder reads cameras directly for that run.
+
 MediaMTX refuses some camera streams that FFmpeg reads. For a synthetic
 H.264 and AAC Main camera, v1.22.1 reports
 `invalid SDP: media 2 is invalid: invalid AAC config: 0A08`.

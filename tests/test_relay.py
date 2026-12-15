@@ -209,6 +209,44 @@ class BirdseyeTest(unittest.TestCase):
 
 
 class ConfigurationTest(unittest.TestCase):
+    def test_late_listener_address(self):
+        import errno
+        from unittest.mock import patch
+
+        from relay import wait_for_address
+        for address, family in (("192.0.2.7", socket.AF_INET), ("2001:db8::7", socket.AF_INET6)):
+            with self.subTest(address=address), patch("relay.socket.socket") as create, \
+                    patch("relay.time.sleep") as pause:
+                probe = create.return_value.__enter__.return_value
+                probe.bind.side_effect = [OSError(errno.EADDRNOTAVAIL, "not assigned"), None]
+                wait_for_address({"address": address})
+                create.assert_called_once_with(family, socket.SOCK_DGRAM)
+                probe.bind.assert_called_with((address, 0))
+                self.assertEqual(probe.bind.call_count, 2)
+                probe.connect.assert_not_called()
+                pause.assert_called_once()
+
+    def test_listener_wait_is_bounded_and_specific(self):
+        import errno
+        from unittest.mock import patch
+
+        from relay import Problem, wait_for_address
+        with patch("relay.socket.socket") as create, patch("relay.time.sleep") as pause:
+            for cfg in ({}, {"address": "127.0.0.2"}, {"address": "::1"},
+                        {"address": "0.0.0.0"}, {"address": "::"}):
+                wait_for_address(cfg)
+            create.assert_not_called()
+            probe = create.return_value.__enter__.return_value
+            probe.bind.side_effect = PermissionError(errno.EACCES, "denied")
+            with self.assertRaises(PermissionError):
+                wait_for_address({"address": "192.0.2.7"})
+            pause.assert_not_called()
+            probe.bind.side_effect = OSError(errno.EADDRNOTAVAIL, "not assigned")
+            with patch("relay.time.monotonic", side_effect=[1, 1, 8]), \
+                    self.assertRaisesRegex(Problem, "address"):
+                wait_for_address({"address": "192.0.2.7"})
+            pause.assert_called_once()
+
     def test_disable_moq_only_when_supported(self):
         for version in ((1, 12, 3), (1, 19, 0), (1, 22, 1)):
             with self.subTest(version=version):

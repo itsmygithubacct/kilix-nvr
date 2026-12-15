@@ -186,6 +186,7 @@ typedef struct camera_run {
     char clip_path[KNVR_PATH_MAX];
     knvr_event clip_queue[CLIP_QUEUE_MAX];
     size_t clip_queued;
+    int64_t resume_after;  /* Last recovered event, or -1 after the startup backlog. */
     int64_t clip_check_ms;
     uint32_t clips_cut;
     uint32_t clips_dropped;
@@ -1298,18 +1299,20 @@ static float listen(camera_run *run, knvr_store *store, bool verbose)
  * slot for the next one in the same pass, so a queue of two events does
  * not take two spare iterations to drain.
  */
-static void clip_failed(camera_run *run, int64_t id, const char *reason)
+static void clip_failed(camera_run *run, knvr_store *store, int64_t id, const char *reason)
 {
     run->clips_dropped++;
     (void)fprintf(stderr, "kilix-nvr: %s: clip for event %lld failed: %s\n",
                   run->name, (long long)id, reason);
+    if (!knvr_store_abandon_clip(store, id))
+        (void)fprintf(stderr, "kilix-nvr: %s: cannot retire failed clip\n", run->name);
 }
 
-static void enqueue_clip(camera_run *run, int64_t ended)
+static void enqueue_clip(camera_run *run, knvr_store *store, int64_t ended)
 {
     if (run->policy.record != KNVR_RECORD_CLIPS) return;
     if (run->clip_queued == CLIP_QUEUE_MAX) {
-        clip_failed(run, run->event_id, "queue full");
+        clip_failed(run, store, run->event_id, "queue full");
         return;
     }
     knvr_event *event = &run->clip_queue[run->clip_queued++];
@@ -1331,8 +1334,22 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
             if (verbose) (void)printf("  %s: saved media for event %lld\n", run->name,
                                       (long long)run->clip_event);
         } else {
-            clip_failed(run, run->clip_event,
+            clip_failed(run, store, run->clip_event,
                         knvr_clip_error()[0] ? knvr_clip_error() : "cut did not complete");
+        }
+    }
+    /* A clean exit drains the queue. After an interruption recover only
+     * this camera's unfinished requests, a bounded batch at a time. */
+    if (!draining && run->policy.record == KNVR_RECORD_CLIPS &&
+        run->clip_queued == 0u && run->resume_after >= 0) {
+        size_t count = 0;
+        if (!knvr_store_pending_clips(store, run->name, run->resume_after,
+                                      run->clip_queue, CLIP_QUEUE_MAX, &count)) {
+            (void)fprintf(stderr, "kilix-nvr: %s: cannot recover interrupted clips\n", run->name);
+            run->resume_after = -1;
+        } else {
+            run->clip_queued = count;
+            run->resume_after = count == CLIP_QUEUE_MAX ? run->clip_queue[count - 1].id : -1;
         }
     }
     if (run->clip_queued == 0u) return;
@@ -1349,7 +1366,7 @@ static void clips_step(camera_run *run, knvr_store *store, bool verbose, bool dr
     run->clipper = knvr_clip_record_start(event, run->clip_path, sizeof(run->clip_path));
     run->clip_event = event->id;
     if (run->clipper <= 0)
-        clip_failed(run, event->id, knvr_clip_error()[0] ? knvr_clip_error() : "cannot start cut");
+        clip_failed(run, store, event->id, knvr_clip_error()[0] ? knvr_clip_error() : "cannot start cut");
     run->clip_queued--;
     memmove(run->clip_queue, run->clip_queue + 1, run->clip_queued * sizeof(*event));
 }
@@ -1369,7 +1386,7 @@ static void expire_event(camera_run *run, knvr_store *store, int64_t now, bool v
         /* Queued now, cut later: the segment holding it has to be on disk
          * before there is anything to copy, and it is - the segmenter is
          * a separate ffmpeg that has been writing all along. */
-        enqueue_clip(run, now);
+        enqueue_clip(run, store, now);
         run->event_id = 0;
     }
 }
@@ -1960,7 +1977,7 @@ static int run_cameras(knvr_config *config, const knvr_run_options *options)
         if (runs[i].event_id != 0) {
             const int64_t ended = (int64_t)time(NULL);
             if (event_write(&runs[i], store, knvr_store_event_close(store, runs[i].event_id, ended)))
-                enqueue_clip(&runs[i], ended);
+                enqueue_clip(&runs[i], store, ended);
         }
         knvr_watch_get_stats(runs[i].watch, &stats);
         (void)printf("%s: %llu frames, %llu with motion, %lld object%s%s",

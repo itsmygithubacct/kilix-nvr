@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from contextlib import contextmanager
+import errno
 import ipaddress
 import json
 import math
@@ -68,16 +69,44 @@ def mediamtx_version():
     return version
 
 
+def listener_address(cfg):
+    address = cfg.get("address", "127.0.0.1")
+    if not isinstance(address, str):
+        raise Problem("Relay address must be an IP address.")
+    return ipaddress.ip_address(address)
+
+
+def wait_for_address(cfg):
+    """A user service can start before the system assigns its LAN address."""
+    bind = listener_address(cfg)
+    if bind.is_loopback or bind.is_unspecified:
+        return
+    # Stay inside the recorder's ten-second setup timeout. A local bind to
+    # port zero checks address assignment without contacting a camera or
+    # taking the relay's listening port.
+    deadline = time.monotonic() + 7
+    family = socket.AF_INET6 if bind.version == 6 else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        while True:
+            try:
+                probe.bind((str(bind), 0))
+                return
+            except OSError as exc:
+                if exc.errno != errno.EADDRNOTAVAIL:
+                    raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Problem("Relay address is still unavailable.")
+            time.sleep(min(.25, remaining))
+
+
 def configuration(cfg, streams, public, secret=None, publish=frozenset(), *, version=(1, 12, 3)):
     """MediaMTX settings, the private reader base URL and the Birdseye URL.
 
     `secret` keeps the private reader and publisher logins across restarts.
     Sources in `publish` take a local FFmpeg publisher instead of a pull.
     """
-    address = cfg.get("address", "127.0.0.1")
-    if not isinstance(address, str):
-        raise Problem("Relay address must be an IP address.")
-    bind = ipaddress.ip_address(address)
+    bind = listener_address(cfg)
     local = bind
     if bind.is_unspecified:
         local = ipaddress.ip_address("::1" if bind.version == 6 else "127.0.0.1")
@@ -454,6 +483,7 @@ def main(path):
             streams.append(packet.decode().split("\n", 1))
         cfg, public, secret = settings(path), path != "-", credentials()
         version = mediamtx_version()
+        wait_for_address(cfg)
         conf, base, bird = configuration(cfg, streams, public, secret, version=version)
         with serve(conf) as child:
             channel.sendall((("1" if bird else "0") + base).encode())

@@ -334,9 +334,14 @@ bool knvr_store_open_report(knvr_store **out, const char *path,
         "WHERE NOT EXISTS(SELECT 1 FROM event_serial WHERE slot=1);"
         "CREATE TRIGGER IF NOT EXISTS advance_event_serial AFTER INSERT ON event BEGIN "
         " UPDATE event_serial SET value=MAX(value,NEW.id) WHERE slot=1; END;"
+        "CREATE TABLE IF NOT EXISTS pending_clip("
+        " event INTEGER PRIMARY KEY REFERENCES event(id) ON DELETE CASCADE);"
+        "CREATE TRIGGER IF NOT EXISTS finish_pending_clip AFTER INSERT ON media "
+        " WHEN NEW.kind IN ('clip','partial') BEGIN "
+        " DELETE FROM pending_clip WHERE event=NEW.event; END;"
         "COMMIT;",
         NULL, NULL, NULL) != SQLITE_OK) {
-        (void)fail_sqlite(store, "cannot initialize event numbering");
+        (void)fail_sqlite(store, "cannot initialize event numbering or clip queue");
         if (error && capacity) snprintf(error, capacity, "%s", store->error);
         sqlite3_close(store->db);
         free(store);
@@ -416,9 +421,14 @@ static bool event_open_locked(
         return fail_sqlite(store, "cannot open an event");
     }
     sqlite3_finalize(statement);
-    if (event_id != NULL) {
-        *event_id = sqlite3_last_insert_rowid(store->db);
-    }
+    /* Commit the request with the event. A power loss can happen while
+     * the event is open, while it waits for rotation or during the cut. */
+    int64_t id = sqlite3_last_insert_rowid(store->db);
+    if (policy && policy->record == KNVR_RECORD_CLIPS &&
+        sqlite3_exec(store->db, "INSERT INTO pending_clip(event) VALUES(last_insert_rowid());",
+                     NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot queue an event clip");
+    if (event_id != NULL) *event_id = id;
     return true;
 }
 
@@ -504,9 +514,19 @@ bool knvr_store_close_stale(knvr_store *store, const char *camera, int64_t at)
     if (store == NULL) {
         return false;
     }
+    /* Each committed pulse covers one complete second. A detection can
+     * already be durable while the next pulse is still in memory. */
     if (sqlite3_prepare_v2(
             store->db,
-            "UPDATE event SET ended = ?2 WHERE ended = 0 AND "
+            "UPDATE event SET ended = MAX(started, MIN(?2, MAX("
+            " COALESCE((SELECT MAX(at)+1 FROM pulse WHERE camera=event.camera "
+            "           AND at BETWEEN event.started-1 AND ?2), ?2),"
+            " started+1,"
+            " COALESCE((SELECT MAX(at) FROM detection WHERE event=event.id),0),"
+            " COALESCE((SELECT MAX(last_seen) FROM object WHERE event=event.id),0),"
+            " COALESCE((SELECT at FROM snapshot WHERE event=event.id),0),"
+            " COALESCE((SELECT MAX(at) FROM finding WHERE event=event.id AND event<>0),0)"
+            "))) WHERE ended = 0 AND "
             "(?1 = '' OR camera = ?1);",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(store, "cannot close stale events");
@@ -517,6 +537,19 @@ bool knvr_store_close_stale(knvr_store *store, const char *camera, int64_t at)
     ok = sqlite3_step(statement) == SQLITE_DONE;
     sqlite3_finalize(statement);
     return ok;
+}
+
+bool knvr_store_abandon_clip(knvr_store *store, int64_t event_id)
+{
+    sqlite3_stmt *statement = NULL;
+    if (!store) return false;
+    if (sqlite3_prepare_v2(store->db, "DELETE FROM pending_clip WHERE event=?1",
+                          -1, &statement, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot retire failed clip");
+    sqlite3_bind_int64(statement, 1, event_id);
+    bool ok = sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    return ok || fail_sqlite(store, "cannot retire failed clip");
 }
 
 bool knvr_store_add_detection(
@@ -944,6 +977,29 @@ bool knvr_store_get_event(const knvr_store *store, int64_t id, knvr_event *out)
     if (found) read_event(statement, out);
     sqlite3_finalize(statement);
     return found;
+}
+
+bool knvr_store_pending_clips(knvr_store *store, const char *camera, int64_t after,
+                              knvr_event *out, size_t capacity, size_t *count)
+{
+    sqlite3_stmt *st = NULL;
+    if (!store || !camera || !out || !count || !capacity) return false;
+    *count = 0;
+    /* Start with the small queue, even on cameras with years of events. */
+    if (sqlite3_prepare_v2(store->db,
+            "SELECT id,camera,started,ended,trigger,motion_frames,best_score,best_label,"
+            "severity,reviewed FROM pending_clip p CROSS JOIN event e "
+            "WHERE e.id=p.event AND p.event>?1 AND camera=?2 AND ended>0 "
+            "ORDER BY p.event LIMIT ?3", -1, &st, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot load interrupted clips");
+    sqlite3_bind_int64(st, 1, after);
+    sqlite3_bind_text(st, 2, camera, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)capacity);
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW && *count < capacity)
+        read_event(st, &out[(*count)++]);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE || fail_sqlite(store, "cannot read interrupted clips");
 }
 
 bool knvr_store_events_counted(

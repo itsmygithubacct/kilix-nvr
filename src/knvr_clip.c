@@ -431,9 +431,16 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
             /* In the file's own media time, as the inpoint is. */
             double seek = first_file ? (double)offset : 0;
             if (stop > at + seek) {
-                if (!gap && !session_successor(previous, &all[i]) &&
-                    at > covered + JOIN_TOLERANCE_SECONDS && at > (double)trigger) {
-                    if (covered <= (double)trigger) {
+                /* A burst of buffered packets can advance media time past
+                 * the old writer's final write. It cannot cover downtime
+                 * between that writer and the next session. */
+                double prior_end = covered;
+                if (previous && !previous->legacy && previous->end_ns > previous->start_ns &&
+                    (double)previous->end_ns / 1e9 < prior_end)
+                    prior_end = (double)previous->end_ns / 1e9;
+                if (!gap && previous && !session_successor(previous, &all[i]) &&
+                    at > prior_end + JOIN_TOLERANCE_SECONDS) {
+                    if (prior_end <= (double)trigger) {
                         /* The event began in this hole: what came before
                          * it is pre-roll of nothing, so start over here. */
                         if (fflush(list) != 0 || ftruncate(fileno(list), 0) != 0 ||
@@ -444,9 +451,10 @@ static bool clip_manifest(FILE *list, const char *camera, const char *first,
                             return false;
                         }
                         wrote = false;
+                        covered = 0;
                     } else {
                         gap = true;
-                        hole_from = covered;
+                        hole_from = prior_end;
                         hole_to = at;
                     }
                 }

@@ -741,15 +741,18 @@ static bool test_cut_after_a_restart(void)
     const int64_t s0 = SHAPE_BASE * 1000000000LL + 500000000LL;
     /* The old session's video ends at base+61.83. */
     const struct {
-        int64_t restart_ms, started, ended;
+        int64_t restart_ms, started, ended, prior_duration_ns;
         const char *anchor;
     } cases[] = {
         /* Down for longer than the pre-roll: nothing of the old session
          * is within ten seconds of the event. */
-        {90250, SHAPE_BASE + 88, SHAPE_BASE + 100, "1577840490.000000|SHA256:"},
+        {90250, SHAPE_BASE + 88, SHAPE_BASE + 100, 61335333333LL, "1577840490.000000|SHA256:"},
         /* Back sooner: the old session's tail is in the pre-roll, but the
          * event itself began in the hole. */
-        {70250, SHAPE_BASE + 66, SHAPE_BASE + 80, "1577840470.000000|SHA256:"},
+        {70250, SHAPE_BASE + 66, SHAPE_BASE + 80, 61335333333LL, "1577840470.000000|SHA256:"},
+        /* The old writer buffered more media time than its wall-clock
+         * lifetime. Its final write still predates the trigger. */
+        {60250, SHAPE_BASE + 59, SHAPE_BASE + 70, 54000000000LL, "1577840460.000000|SHA256:"},
     };
 
     CHECK(setenv("TZ", "UTC0", 1) == 0);
@@ -765,7 +768,7 @@ static bool test_cut_after_a_restart(void)
                               session, segments, later);
         CHECK(length > 0 && (size_t)length < sizeof(command) && system(command) == 0);
         (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n", (long long)s0,
-                       (long long)(s0 + 61335333333LL));
+                       (long long)(s0 + cases[i].prior_duration_ns));
         CHECK(index_file("restartcam", session, records));
         (void)snprintf(records, sizeof(records), "done 0 %lld %lld\n", (long long)restart,
                        (long long)(restart + 58668666667LL));
