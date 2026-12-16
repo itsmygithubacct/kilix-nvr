@@ -172,6 +172,11 @@ bool knvr_store_add_media(
     knvr_store *store, int64_t event_id, const char *kind,
     const char *path);
 
+/* Register several files for one event in the same transaction. */
+bool knvr_store_add_media_group(
+    knvr_store *store, int64_t event_id, const char *kind,
+    const char *const *paths, size_t count);
+
 /* -------------------------------- queries ------------------------------- */
 
 /* Which events by review state; ANY is what a zeroed query asks for. */

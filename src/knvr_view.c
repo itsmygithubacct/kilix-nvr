@@ -703,7 +703,8 @@ static bool retained_clip(const knvr_store *store, int64_t event_id,
     }
     const char *partial = NULL;
     for (size_t i = 0; i < count && i < 8; i++) {
-        if (strcmp(media[i].kind, "partial") == 0 && access(media[i].path, R_OK) == 0)
+        if (!partial && strcmp(media[i].kind, "partial") == 0 &&
+            access(media[i].path, R_OK) == 0)
             partial = media[i].path;
         if (strcmp(media[i].kind, "clip") == 0 && access(media[i].path, R_OK) == 0) {
             return snprintf(path, size, "%s", media[i].path) < (int)size;

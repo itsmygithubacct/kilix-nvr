@@ -58,9 +58,12 @@ epoch (UTC, `CLOCK_REALTIME`). `start_ns` is when the muxer created the file
 recorder first saw it, within its poll interval). Inside a session, a
 segment's `end_ns` is the next segment's `start_ns`, because the muxer closes
 one file and opens the next together. The last segment of a session ends at
-its file's last write. These are wall-clock times: the media timestamps
-inside a file run on the camera's clock and may differ from `end_ns -
-start_ns` by a fraction of a second.
+its file's last write. The media timestamps inside a file run on the
+camera's clock. The first segment can include pictures buffered during
+input analysis before the file opened. The recorder limits the initial
+frame rate probe on RTSP inputs to reduce this offset. Media duration
+can still differ from the indexed wall-clock interval, particularly
+after a reconnect.
 
 Lines appear in the order things happened: `open 0`, then `done 0` and
 `open 1` together when segment 1 appears, and so on, with `done` for the

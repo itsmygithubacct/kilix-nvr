@@ -567,6 +567,27 @@ class RelayTest(RelayFixture):
         log = (self.home / "state/ffmpeg.log").read_text()
         self.assertNotIn("unknown timestamp", log)
         self.assertEqual(len(list(segments.glob(".*.kseg"))), 1, sorted(os.listdir(segments)))
+        # The shorter frame rate probe must still discover the audio track.
+        def check_tracks(media):
+            info = subprocess.check_output([
+                "ffprobe", "-v", "error", "-count_packets", "-show_entries",
+                "stream=codec_type,nb_read_packets", "-of", "json", media], timeout=15)
+            packets = {s["codec_type"]: int(s.get("nb_read_packets", 0))
+                       for s in json.loads(info)["streams"]}
+            self.assertGreater(packets["video"], 0)
+            self.assertGreater(packets["audio"], 0)
+
+        check_tracks(next(segments.glob("*.mkv")))
+        # RTP can supply AAC without any key flags. The clip must copy
+        # actual audio packets, even when the track header is present.
+        index = next(segments.glob(".*.kseg")).read_text().splitlines()
+        first = next(int(line.split()[2]) // 10**9 for line in index if line.startswith("done 0 "))
+        with closing(sqlite3.connect(self.home / "state/events.db")) as db, db:
+            saved = db.execute("INSERT INTO event(camera,started,ended) VALUES('cam-a',?,?)",
+                               (first + 1, first + 5)).lastrowid
+        cut = subprocess.check_output([BINARY, "clip", str(saved)], env=self.env,
+                                      timeout=20, text=True)
+        check_tracks(Path(cut.strip()))
 
     def check_segment(self):
         segment = next((self.home / "segments/cam-a").glob("*.mkv"))

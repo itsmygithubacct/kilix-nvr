@@ -171,16 +171,22 @@ if "$command_path" objects 80002 2>"$scratch/err"; then exit 1; fi
 grep -q 'no event 80002' "$scratch/err"
 
 printf "test footage" > "$scratch/fixture.mkv"
-python3 - "$KILIX_NVR_HOME/state/events.db" "$scratch/fixture.mkv" <<'PYTEST'
+printf "later" > "$scratch/second.mkv"
+python3 - "$KILIX_NVR_HOME/state/events.db" "$scratch/fixture.mkv" "$scratch/second.mkv" <<'PYTEST'
 from contextlib import closing
 import sqlite3,sys
 with closing(sqlite3.connect(sys.argv[1])) as db, db:
     db.execute("INSERT INTO event(id,camera,started) VALUES(2026,'cam1',2000000000)")
     db.execute("INSERT INTO media(event,kind,path) VALUES(2026,'clip',?)",(sys.argv[2],))
+    db.execute("INSERT INTO event(id,camera,started) VALUES(2027,'cam1',2000000040)")
+    db.executemany("INSERT INTO media(event,kind,path) VALUES(2027,'partial',?)",
+                   [(sys.argv[2],), (sys.argv[3],)])
 PYTEST
 if "$command_path" play 2026-12-01 >"$scratch/out" 2>"$scratch/err"; then exit 1; fi
 grep -q 'event ID' "$scratch/err"
 "$command_path" play 2026 | grep -Fxq "$scratch/fixture.mkv"
+"$command_path" play 2027 2>"$scratch/err" | grep -Fxq "$scratch/fixture.mkv"
+grep -q 'partial clip' "$scratch/err"
 
 python3 - "$command_path" "$KILIX_NVR_HOME/state/events.db" <<'PYTEST'
 from contextlib import closing

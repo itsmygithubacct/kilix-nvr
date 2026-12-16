@@ -89,8 +89,12 @@ recorder.example {
   the end. Segment markers use the recorder's
   rotation times and the nominal minute length when the next boundary is unknown.
   An entry marked **partial** spans the saved video, including pre-roll.
-  The timeline includes a partial clip only when the recorder can place
-  both ends. Individual frames can still be missing within a recording.
+  An interruption during one event can leave several partial clips. The
+  automatic recorder saves each continuous section separately. The timeline
+  shows each section with known start and end times and leaves gaps between
+  them. Individual frames can still be missing within a recording.
+  The command `kilix-nvr play ID` selects the first available section when
+  there is no complete clip. A manual cut still requires continuous footage.
 - **Export MP4** downloads the retained parts between **From** and **Until**.
   The fields accept a range across midnight. Calendar filters use recorder
   dates and displayed times use the browser's local timezone. The server

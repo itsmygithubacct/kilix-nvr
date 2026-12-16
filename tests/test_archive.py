@@ -155,6 +155,20 @@ with tempfile.TemporaryDirectory() as folder:
         pass
     else:
         raise AssertionError("Audio was offered as missing video")
+    # A second part of one event keeps its own time and leaves a gap.
+    later = archive.ROOT / "sample.2.partial.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", source, "-c", "copy",
+                    "-metadata", f"kilix_anchor=105|{packet}", later], check=True)
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("INSERT INTO media VALUES(1, ?, 'partial')", (str(later),))
+    assert web_archive.recordings(camera, 100, 108) == [
+        (100.25, 103.25, "partial", str(partial)), (105, 108, "partial", str(later))]
+    assert [cut[:2] for cut in web_archive.cuts(camera, 102, 107)] == [
+        (102, 103.25), (105, 107)]
+    assert archive.footage_at(camera, 104, exact=True) == (None, 0.)
+    assert archive.footage_at(camera, 105.75, exact=True) == (str(later), .75)
+    with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:
+        db.execute("DELETE FROM media WHERE path=?", (str(later),))
     # Older recorders could call this file complete. Respect its actual
     # video end even if the event index still covers the missing seconds.
     with closing(sqlite3.connect(archive.ROOT / "state/events.db")) as db, db:

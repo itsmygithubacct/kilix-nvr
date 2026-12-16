@@ -152,7 +152,17 @@ static bool test_interrupted_clips(void)
     CHECK(count == 1 && item[0].id == first && item[0].ended == NOW + 8);
     CHECK(knvr_store_pending_clips(store, "a", first, item, 2, &count));
     CHECK(count == 1 && item[0].id == second && item[0].ended == detection.at);
-    CHECK(knvr_store_add_media(store, second, "partial", "event.partial.mkv"));
+    /* The insert of the first part clears pending_clip. A failure on
+     * the next must restore that request and remove the first row. */
+    const char *parts[] = {"event.partial.mkv", NULL};
+    CHECK(!knvr_store_add_media_group(store, second, "partial", parts, 2));
+    CHECK(knvr_store_media(store, second, NULL, 0, &count) && !count);
+    CHECK(knvr_store_pending_clips(store, "a", first, item, 2, &count));
+    CHECK(count == 1 && item[0].id == second);
+    parts[1] = "event.2.partial.mkv";
+    CHECK(knvr_store_add_media_group(store, second, "partial", parts, 2));
+    CHECK(knvr_store_add_media_group(store, second, "partial", parts, 2));
+    CHECK(knvr_store_media(store, second, NULL, 0, &count) && count == 2);
     CHECK(knvr_store_abandon_clip(store, first));
     CHECK(knvr_store_pending_clips(store, "a", 0, item, 2, &count) && !count);
     knvr_store_close(store);

@@ -1469,7 +1469,8 @@ static int command_play(int argc, char **argv)
          * was recording when it happened. */
         if (knvr_store_media(store, wanted, media, 8u, &media_count)) {
             for (size_t m = 0u; m < media_count && m < 8u; m++) {
-                if (strcmp(media[m].kind, "partial") == 0 && access(media[m].path, R_OK) == 0)
+                if (!partial && strcmp(media[m].kind, "partial") == 0 &&
+                    access(media[m].path, R_OK) == 0)
                     partial = media[m].path;
                 if (strcmp(media[m].kind, "clip") == 0 ||
                     strcmp(media[m].kind, "segment") == 0) {
@@ -1485,7 +1486,7 @@ static int command_play(int argc, char **argv)
             }
         }
         if (target == NULL && partial != NULL) {
-            fprintf(stderr, "kilix-nvr: playing partial clip, footage ended early\n");
+            fprintf(stderr, "kilix-nvr: playing the first available partial clip\n");
             target = partial;
         }
         if (target == NULL &&

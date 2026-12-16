@@ -76,9 +76,10 @@ bool knvr_clip_cut(
  */
 pid_t knvr_clip_start(const knvr_event *event, char *out, size_t size);
 
-/* Automatic recording also keeps a contiguous prefix that overlaps the
- * event. Finish registers it as "partial" under a separate .partial.mkv
- * path. The returned path always names the intended complete cut. */
+/* Automatic recording keeps each contiguous span that overlaps the
+ * event in its own .partial.mkv file when footage is missing. Finish
+ * registers those parts together. The returned path always names the
+ * intended complete cut. */
 pid_t knvr_clip_record_start(const knvr_event *event, char *out, size_t size);
 
 /*

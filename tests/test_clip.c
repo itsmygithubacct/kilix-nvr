@@ -913,6 +913,71 @@ static bool test_cut_after_a_restart(void)
     return true;
 }
 
+/* Two interruptions during a single motion event. A regular rotation
+ * stays in the first file. Each restart gets its own playback clock. */
+static bool test_cut_interrupted_event(void)
+{
+    const char *sessions[] = {"20200101T010000Z-00000027", "20200101T010008Z-00000028",
+                              "20200101T010014Z-00000029"};
+    const int starts[] = {0, 8, 14};
+    const int packets[] = {60, 30, 20};
+    const int64_t base = SHAPE_BASE * 1000000000LL;
+    char dir[KNVR_PATH_MAX], cmd[2 * KNVR_PATH_MAX + 320], path[KNVR_PATH_MAX];
+    char anchor[128], records[256];
+    CHECK(knvr_paths_subdir(dir, sizeof(dir), "segments"));
+    int n = snprintf(cmd, sizeof(cmd),
+                     "mkdir '%s/parts' && ffmpeg -nostdin -loglevel error -y -f lavfi "
+                     "-i testsrc2=size=32x32:rate=10:duration=3 -threads 1 -c:v ffv1 "
+                     "-g 1 build/three.mkv", dir);
+    CHECK(n > 0 && (size_t)n < sizeof(cmd) && system(cmd) == 0);
+    for (int i = 0; i < 3; i++) {
+        size_t used = 0;
+        for (int j = 0; j < (i == 0 ? 2 : 1); j++) {
+            n = snprintf(path, sizeof(path), "%s/parts/%s-%06d.mkv", dir, sessions[i], j);
+            CHECK(n > 0 && (size_t)n < sizeof(path) && link("build/three.mkv", path) == 0);
+            long long at = base + (starts[i] + j * 3) * 1000000000LL;
+            n = snprintf(records + used, sizeof(records) - used,
+                         "done %d %lld %lld\n", j, at, at + 3000000000LL);
+            CHECK(n > 0 && (size_t)n < sizeof(records) - used);
+            used += (size_t)n;
+        }
+        CHECK(index_file("parts", sessions[i], records));
+    }
+    knvr_store *store = NULL;
+    knvr_event event = {.camera = "parts", .started = SHAPE_BASE + 2,
+                        .ended = SHAPE_BASE + 16};
+    CHECK(knvr_store_open(&store, ":memory:"));
+    CHECK(knvr_store_event_open(store, event.camera, KNVR_TRIGGER_MOTION,
+                                event.started, &event.id));
+    CHECK(knvr_store_event_close(store, event.id, event.ended));
+    CHECK(!cut(&event, path, sizeof(path)));
+    pid_t child = knvr_clip_record_start(&event, path, sizeof(path));
+    bool ok = false;
+    CHECK(child > 0);
+    while (!knvr_clip_finish(store, child, event.id, path, &ok)) usleep(20000);
+    knvr_media files[3];
+    size_t count = 0;
+    CHECK(ok && access(path, F_OK) < 0);
+    CHECK(knvr_store_media(store, event.id, files, 3, &count) && count == 3);
+    for (int i = 0; i < 3; i++) {
+        CHECK(!strcmp(files[i].kind, "partial") && files[i].bytes > 0);
+        CHECK(anchor_of(files[i].path, anchor, sizeof(anchor)));
+        CHECK(strstr(anchor, "|SHA256:") && strtoll(anchor, NULL, 10) ==
+              SHAPE_BASE + (i == 0 ? 2 : starts[i]));
+        n = snprintf(cmd, sizeof(cmd),
+                     "ffprobe -v error -count_packets -select_streams v:0 -show_entries "
+                     "stream=nb_read_packets -of csv=p=0 '%s'", files[i].path);
+        CHECK(n > 0 && (size_t)n < sizeof(cmd));
+        FILE *probe = popen(cmd, "r");
+        CHECK(probe != NULL);
+        int actual = 0, parsed = fscanf(probe, "%d", &actual);
+        CHECK(pclose(probe) == 0 && parsed == 1 && actual == packets[i]);
+        CHECK(unlink(files[i].path) == 0);
+    }
+    knvr_store_close(store);
+    return true;
+}
+
 /* An event with no start time is refused before anything is cut, rather
  * than read as footage missing since 1970. */
 static bool test_an_event_without_a_start_is_refused(void)
@@ -982,6 +1047,7 @@ int main(void)
         {"cut across segments of one session", test_cut_across_segments_of_one_session},
         {"cut during a video gap", test_cut_during_video_gap},
         {"cut after a restart", test_cut_after_a_restart},
+        {"save both sides of each interruption", test_cut_interrupted_event},
         {"an event without a start is refused", test_an_event_without_a_start_is_refused},
         {"rejections", test_rejections}
     };

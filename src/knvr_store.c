@@ -678,6 +678,32 @@ bool knvr_store_add_media(
     return ok || fail_sqlite(store, "cannot register media");
 }
 
+bool knvr_store_add_media_group(
+    knvr_store *store, int64_t event_id, const char *kind,
+    const char *const *paths, size_t count)
+{
+    if (!store || !kind || !paths || !count) return false;
+    if (count == 1) return knvr_store_add_media(store, event_id, kind, paths[0]);
+
+    /* Inserting the first clip clears the pending request. Keep that
+     * change in the same transaction as the remaining files. */
+    if (sqlite3_exec(store->db, "SAVEPOINT media_group", NULL, NULL, NULL) != SQLITE_OK)
+        return fail_sqlite(store, "cannot begin media group");
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        if (!knvr_store_add_media(store, event_id, kind, paths[i])) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok && sqlite3_exec(store->db, "RELEASE media_group", NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    if (ok) (void)fail_sqlite(store, "cannot commit media group");
+    (void)sqlite3_exec(store->db, "ROLLBACK TO media_group; RELEASE media_group",
+                       NULL, NULL, NULL);
+    return false;
+}
+
 /* -------------------------------- objects ------------------------------- */
 
 /* Is `zone` already in a comma-separated list? */
@@ -1365,7 +1391,7 @@ bool knvr_store_media(
     }
     if (sqlite3_prepare_v2(
             store->db,
-            "SELECT kind, path, bytes FROM media WHERE event = ?1;",
+            "SELECT kind, path, bytes FROM media WHERE event = ?1 ORDER BY rowid;",
             -1, &statement, NULL) != SQLITE_OK) {
         return fail_sqlite(mutable_store, "cannot read media");
     }

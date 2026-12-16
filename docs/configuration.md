@@ -238,9 +238,10 @@ video, the relay retries immediately with a shorter input probe. A failed
 start or a brief burst of video gets the usual three-second delay and full
 probe. Other publishers continue running. The log identifies the affected
 camera and reports when the publisher sends video again. Recording can
-resume once the reader reconnects and receives a keyframe. Readers of
-the local relay wait at most two seconds between connection attempts.
-Direct camera connections retain their normal retry delays.
+resume once the reader reconnects and receives a keyframe. After a stable
+session ends, readers of the local relay start with a 300 ms retry delay.
+Repeated failures increase this delay up to two seconds. Direct camera
+connections retain their normal retry delays.
 
 Run `make test-relay` with those dependencies installed to exercise the
 relay using local synthetic camera feeds.

@@ -132,10 +132,12 @@ static void source_defaults(krtsp_source_options *source, const char *url,
                             const knvr_watch_options *options)
 {
     krtsp_source_options_init(source);
-    /* A local reader can get a quick 404 until the relay republishes.
-     * Don't leave a recovered path unread for up to a minute. The relay
-     * handles upstream retries, and direct cameras keep their own limits. */
+    /* Rejoin the local relay promptly after a stable stream ends. A
+     * missed keyframe can add several seconds to the recording gap.
+     * Keep backing off on repeated failures. The relay handles upstream
+     * retries, and direct cameras keep their own limits. */
     if (options->local_relay && strncmp(url, "rtsp://", 7) == 0) {
+        source->backoff_min_ms = 300;
         source->backoff_max_ms = 2000;
     }
 }
