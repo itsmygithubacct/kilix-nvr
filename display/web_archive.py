@@ -322,8 +322,12 @@ def export(camera, start, end, folder, source="", moment=None):
             if not audio:
                 inputs += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
             mapping += ["-map", "0:a:0" if audio else "1:a:0", "-c:a", "aac", "-ar", "48000", "-ac", "2"]
+        # Bursts can have multiple pictures inside one nominal frame
+        # interval. Preserve their timestamps on the MP4 clock. With
+        # B-frames, reordering across a burst can shorten the last part.
         ffmpeg(*inputs, "-t", str(finish-begin), *mapping, "-c:v", "libx264", "-preset", "veryfast",
                "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+               "-bf:v", "0", "-fps_mode:v", "passthrough", "-enc_time_base:v", "1:90000",
                "-threads", "2", "-pix_fmt", "yuv420p", "-video_track_timescale", "90000", part)
         pieces.append(part.name)
     listing = folder / "parts.txt"

@@ -254,3 +254,167 @@ with tempfile.TemporaryDirectory() as folder:
         data["packets"] = [{"stream_index": 1}, {"stream_index": 1}]
         assert len(archive.recordings("camera")) == 1
 print("ok archive checks short files for recorded pictures")
+
+# A stalled session can stay open after its final video packet. Audio
+# may continue past that packet too. Check the video track by UID even
+# when audio comes first. Index rows for normal rotations stay cheap.
+with tempfile.TemporaryDirectory() as folder:
+    archive.ROOT = Path(folder)
+    camera = "camera"
+    directory = archive.ROOT / "segments" / camera
+    directory.mkdir(parents=True)
+    session = "20260410T123000Z-3a23be21"
+    first, last = [directory / f"{session}-{n:06d}.mkv" for n in (0, 1)]
+    index = directory / f".{session}.kseg"
+    index.write_text(f"kilix-segments 1 {session}\n"
+                     "done 0 40000000000 100000000000\n"
+                     "done 1 100000000000 124000000000\n")
+    first.write_bytes(b"indexed".ljust(16384, b"\0"))
+
+    def make_tail(path, seconds):
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        f"testsrc2=s=96x64:r=10:d={seconds}", "-f", "lavfi", "-i", "anullsrc=d=17",
+                        "-map", "1:a", "-map", "0:v", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-c:a", "pcm_s16le", "-metadata", "title=DURATION 00:00:01.000000000",
+                        path], check=True)
+
+    make_tail(last, 13)
+    assert last.stat().st_size > archive.SMALL_RECORDING_BYTES
+    # History can span many closed sessions. No per-session subprocess.
+    with patch.object(archive.subprocess, "Popen", side_effect=AssertionError):
+        assert archive.footage_at(camera, 113, exact=True) == (None, 0.)
+        assert archive.footage_at(camera, 112.9, exact=True)[0] == str(last)
+        assert archive.recordings(camera) == [(40, 100, str(first)), (100, 113, str(last))]
+        assert web_archive.recordings(camera, 114, 121) == []
+        assert [row["at"] for row in archive.candidates(
+            camera, "110,124,recording,50,1")] == [110, 111, 112]
+    assert not any(cut[1] > 113 for cut in web_archive.cuts(camera, 110, 125))
+
+    # A crash can leave a decodable file without its track duration.
+    # Neither audio packets nor a bounded prefix determine its end.
+    data = last.read_bytes()
+    header = memoryview(data)[:32768]
+    assert archive._track_end(header) == 13
+    # A frame shorter than one clock tick can be rounded to zero.
+    period = (100000000).to_bytes(4, "big")
+    assert period in data[:32768]
+    tiny_period = data[:32768].replace(period, (16666).to_bytes(4, "big"))
+    assert archive._track_end(memoryview(tiny_period)) is None
+    end_tag = data.index(b"00:00:13.")
+    assert archive._track_end(header[:end_tag + 1]) is None
+    for truncated in (b"", b"\x00", b"\x80\x00", b"\x80\x40",
+                      b"\x18\x53\x80\x67\xff\x00"):
+        assert archive._track_end(memoryview(truncated)) is None
+    assert b"DURATION\x44\x87" in data
+    last.write_bytes(data.replace(b"DURATION\x44\x87", b"NO_TIMES\x44\x87"))
+    assert archive.recordings(camera)[-1][:2] == (100, 113)
+    packets = [{"pts_time": "0", "duration_time": "0.04"}] * 8192
+    with patch.object(archive.subprocess, "check_output",
+                      return_value=json.dumps({"packets": packets}).encode()):
+        assert archive._packet_span(last) == (None, False)
+    with patch.object(archive.subprocess, "check_output",
+                      side_effect=subprocess.TimeoutExpired("ffprobe", 10)):
+        assert archive._packet_span(last) == (None, False)
+
+    # A final file with only audio is not video. If a later numbered
+    # file was pruned, its predecessor is still an ordinary rotation.
+    silent = directory / "audio.mkv"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "anullsrc=d=2", "-c:a", "pcm_s16le", silent], check=True)
+    silent.replace(last)
+    assert archive.recordings(camera) == [(40, 100, str(first))]
+    # A still-running session must not be treated as interrupted.
+    with index.open("rb") as writer, patch.object(
+            archive, "_last_video_end", side_effect=AssertionError):
+        archive.fcntl.flock(writer, archive.fcntl.LOCK_EX)
+        assert archive.recordings(camera)[-1][:2] == (100, 124)
+    original = index.read_bytes()
+    index.write_bytes(original + b"done 2 124000000000 141000000000\n")
+    with patch.object(archive, "_last_video_end", side_effect=AssertionError):
+        assert archive.recordings(camera)[-1][:2] == (100, 124)
+    index.write_bytes(original)
+
+    # A restored file can have a different end. The indexed end still
+    # bounds it, and the raw inventory keeps the original timestamps.
+    replacement = directory / "replacement.mkv"
+    make_tail(replacement, 26)
+    replacement.replace(last)
+    assert archive.footage_at(camera, 123.9)[0] == str(last)
+    assert archive.footage_at(camera, 124) == (None, 0.)
+    assert archive.scan_segments(directory)[-1].end == 124
+print("ok stop history and exact frame lookup at the last video of a stalled session")
+
+# A power interruption can leave a session without a container duration
+# and more pictures than the small-file probe can check. Keep the full
+# measured span available to the web player as well as the history list.
+with tempfile.TemporaryDirectory() as folder:
+    archive.ROOT = Path(folder)
+    directory = archive.ROOT / "segments" / "camera"
+    directory.mkdir(parents=True)
+    session = "20260410T124000Z-3a23be22"
+    last = directory / f"{session}-000000.mkv"
+    index = directory / f".{session}.kseg"
+    index.write_text(f"kilix-segments 1 {session}\ndone 0 100000000000 148000000000\n")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=s=96x64:r=10:d=35", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-live", "1", last], check=True)
+    assert archive.recordings("camera") == [(100, 135, str(last))]
+    assert web_archive.cuts("camera", 129, 139)[0][:2] == (129, 135)
+    assert web_archive.cuts("camera", 100, 148, "segment")[0][:2] == (100, 135)
+    output = web_archive.export("camera", 100, 148, archive.ROOT)
+    frames = subprocess.check_output(["ffprobe", "-v", "error", "-count_frames", "-select_streams",
+                                      "v:0", "-show_entries", "stream=nb_read_frames",
+                                      "-of", "csv=p=0", output], text=True)
+    assert int(frames) == 350
+    # A complete sample can start before the reported audio clock.
+    probe = {"format": {"start_time": "0.5"},
+             "packets": [{"pts_time": "0", "duration_time": "0.1"},
+                         {"pts_time": "35", "duration_time": "0.1"}]}
+    with patch.object(archive.subprocess, "check_output",
+                      return_value=json.dumps(probe).encode()):
+        assert archive._packet_span(last) == (35.1, True)
+    # A bounded prefix with no duration cannot be exported as the whole file.
+    probe = {"format": {}, "streams": [{"codec_type": "video", "width": 96,
+                                        "height": 64, "index": 0}],
+             "packets": [{"stream_index": 0, "pts_time": "0"}] * 256}
+    with patch.object(archive.subprocess, "check_output", side_effect=[
+            json.dumps(probe).encode(), json.dumps({"packets": probe["packets"] * 32}).encode()]):
+        assert archive._video_info(last, ("prefix",), True) is None
+print("ok play and export an interrupted recording without a container duration")
+
+# A burst after a stream stall can contain several different pictures
+# within one nominal frame interval. Export their actual spacing.
+with tempfile.TemporaryDirectory() as folder:
+    archive.ROOT = Path(folder)
+    directory = archive.ROOT / "segments" / "camera"
+    directory.mkdir(parents=True)
+    session = "20260410T125000Z-3a23be23"
+    path = directory / f"{session}-000000.mkv"
+    index = directory / f".{session}.kseg"
+    index.write_text(f"kilix-segments 1 {session}\ndone 0 100000000000 102000000000\n")
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=s=96x64:r=10:d=2", "-f", "lavfi", "-i", "sine=d=2",
+                    "-vf", "settb=1/1000,setpts='if(between(N,5,10),500+N-5,PTS)'",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le",
+                    "-fps_mode:v", "passthrough", "-enc_time_base:v", "1:1000", path],
+                   check=True)
+
+    def picture_times(movie):
+        data = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries",
+            "stream=index,codec_type:packet=stream_index,pts_time", "-of", "json", movie]))
+        video, audio = data["streams"]
+        assert video["codec_type"] == "video" and audio["codec_type"] == "audio"
+        assert any(p["stream_index"] == audio["index"] for p in data["packets"])
+        return sorted(float(p["pts_time"]) for p in data["packets"]
+                      if p["stream_index"] == video["index"])
+
+    expected = picture_times(path)
+    assert len(expected) == 20 and expected[10] == 0.505
+    exported = web_archive.export("camera", 100, 102, archive.ROOT)
+    actual = picture_times(exported)
+    assert len(actual) == len(expected), (len(actual), len(expected))
+    # AAC priming can shift the whole video by one audio frame.
+    assert abs(actual[0]) < 0.025
+    assert all(abs(a - actual[0] - e) < 0.00002 for a, e in zip(actual, expected))
+print("ok preserve recorded picture spacing through an export with audio")

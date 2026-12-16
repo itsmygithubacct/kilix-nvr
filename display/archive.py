@@ -179,8 +179,12 @@ def _read_index(folder, session):
     return live, records
 
 
-def scan_segments(folder, now=None):
-    """Every segment in `folder`, oldest start first."""
+def scan_segments(folder, now=None, *, session_ends=None):
+    """Every segment in `folder`, oldest start first.
+
+    If requested, also collect the final indexed path of each closed
+    session. The inventory itself always reports the original times.
+    """
     now = time.time() if now is None else now
     try:
         names = os.listdir(folder)
@@ -202,8 +206,13 @@ def scan_segments(folder, now=None):
     highest = {}
     for _, session, number in numbered:
         highest[session] = max(highest.get(session, -1), number)
+    final_numbers = {}
     for session in list(sessions):
-        sessions[session] = _read_index(folder, session)
+        index = sessions[session] = _read_index(folder, session)
+        if session_ends is not None and index and not index[0] and index[1]:
+            # Pruning can remove the final file. Never promote the last
+            # surviving minute to the end of a recording session.
+            final_numbers[session] = max(index[1])
 
     def quiet(info):
         return info.st_mtime <= now and now - info.st_mtime >= SEGMENT_QUIET_SECONDS
@@ -217,6 +226,8 @@ def scan_segments(folder, now=None):
             continue
         if not path.is_file() or path.is_symlink():
             continue
+        if session_ends is not None and final_numbers.get(session) == number:
+            session_ends.add(path)
         index = sessions.get(session)
         record = index[1].get(number) if index else None
         if index is None:
@@ -324,6 +335,13 @@ def _video_info(path, version, packets):
                     step = float(last.get("duration_time", 0))
                     if step > 0:
                         duration = float(last["pts_time"]) + step - first
+            if not duration:
+                # This short sample may have filled up before the end of
+                # an interrupted recording. Use the same complete video
+                # span as history, even if the file has no duration.
+                duration, early = _packet_span(path)
+                if not duration:
+                    return None
         elif not duration:
             return _video_info(path, version, True)
         if not math.isfinite(duration) or duration <= 0:
@@ -337,6 +355,135 @@ def _video_info(path, version, packets):
     return None
 
 
+def _elements(data):
+    """Iterate EBML IDs and their values within a bounded Matroska header."""
+    pos = 0
+    while pos < len(data):
+        width = 9 - data[pos].bit_length()
+        if width > 4 or pos + width >= len(data):
+            return
+        key = int.from_bytes(data[pos:pos + width], "big")
+        pos += width
+        width = 9 - data[pos].bit_length()
+        if width > 8 or pos + width > len(data):
+            return
+        size = int.from_bytes(data[pos:pos + width], "big") - (1 << (7 * width))
+        pos += width
+        # Only the enclosing Segment can extend beyond our header read.
+        if key != 0x18538067 and (pos + size > len(data) or size == (1 << (7 * width)) - 1):
+            return
+        yield key, data[pos:pos + size]
+        pos += size
+
+
+def _packet_span(path):
+    """Return video end and whether a picture at zero precedes the file clock."""
+    limit = 8192
+    try:
+        data = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", f"%+#{limit}", "-show_entries",
+            "format=start_time:stream=time_base:packet=pts_time,duration_time",
+            "-of", "json", path], stderr=subprocess.DEVNULL, timeout=10))
+        packets = data["packets"]
+        if len(packets) >= limit:
+            return None, False  # a prefix cannot establish the end
+        if not packets or (len(packets) == 1 and not _single_picture(path)):
+            return 0, False
+        first = min(float(p["pts_time"]) for p in packets)
+        start = float(data["format"].get("start_time", 0))
+        origin = min(first, start)
+        last = max(packets, key=lambda p: float(p["pts_time"]))
+        step = float(last.get("duration_time", 0))
+        if step <= 0:
+            # Keep the final picture addressable even without a frame rate.
+            num, den = data["streams"][0]["time_base"].split("/")
+            step = int(num) / int(den)
+        end = float(last["pts_time"]) + step - origin
+        if math.isfinite(end) and end > 0:
+            return end, first == 0 and start > 0
+    except (OSError, subprocess.SubprocessError, KeyError, IndexError,
+            ValueError, TypeError, OverflowError, ZeroDivisionError):
+        pass
+    return None, False
+
+
+@lru_cache(maxsize=2048)
+def _last_video_end(path, version):
+    """FFmpeg's video end in seconds from file zero, if known.
+
+    At disconnect the final write can be a trailer, seconds after the
+    last picture. History may include hundreds of sessions. Read just
+    the front of each final file without spawning a probe for each one.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            header = memoryview(stream.read(32768))
+    except OSError:
+        return None
+    if header[:4] != b"\x1a\x45\xdf\xa3":
+        return None
+    end = _track_end(header)
+    return end if end is not None else _packet_span(path)[0]
+
+
+def _track_end(header):
+    """Look for a duration tag targeting the first video track."""
+    segment = next((value for key, value in _elements(header) if key == 0x18538067), None)
+    if segment is None:
+        return None
+    video = tags = None
+    tick = 1000000  # Matroska's default TimestampScale, in nanoseconds
+    frame = 0
+    for key, value in _elements(segment):
+        if key == 0x1F43B675:  # Cluster
+            break
+        if key == 0x1549A966:  # Info
+            scale = dict(_elements(value)).get(0x2AD7B1)
+            if scale is not None:
+                if not 1 <= len(scale) <= 8:
+                    return None
+                tick = int.from_bytes(scale, "big")
+        if key == 0x1654AE6B:  # Tracks
+            for kind, entry in _elements(value):
+                if kind == 0xAE:  # TrackEntry
+                    track = dict(_elements(entry))
+                    if track.get(0x83) == b"\x01":  # TrackType: video
+                        video = track.get(0x73C5)  # TrackUID
+                        duration = track.get(0x23E383, b"")  # DefaultDuration
+                        if 1 <= len(duration) <= 8:
+                            frame = int.from_bytes(duration, "big")
+                        break
+        if key == 0x1254C367:  # Tags
+            tags = value
+    # With a frame shorter than one tick, the muxer can put the last
+    # picture's timestamp in DURATION. An exclusive end there loses it.
+    if not 0 < tick <= frame or not video or len(video) > 8 or not tags:
+        return None
+    for kind, entry in _elements(tags):
+        if kind != 0x7373:  # Tag
+            continue
+        fields = list(_elements(entry))
+        target = dict(fields).get(0x63C0, b"")
+        if dict(_elements(target)).get(0x63C5) != video:  # TagTrackUID
+            continue
+        for key, value in fields:
+            if key != 0x67C8:  # SimpleTag
+                continue
+            tag = dict(_elements(value))
+            if tag.get(0x45A3) != b"DURATION":
+                continue
+            stamp = re.fullmatch(rb"(\d{2,6}):([0-5]\d):([0-5]\d\.\d{1,9})\0*",
+                                 tag.get(0x4487, b""))
+            if stamp:
+                h, m, s = stamp.groups()
+                end = int(h) * 3600 + int(m) * 60 + float(s)
+                if end > 0:
+                    return end
+    return None
+
+
 def recordings(camera, since=None):
     """(start, end, path) of a camera's finished full-video segments, oldest first.
 
@@ -347,7 +494,8 @@ def recordings(camera, since=None):
         return rows
     now = time.time()
     try:
-        found = scan_segments(ROOT / "segments" / camera, now)
+        session_ends = set()
+        found = scan_segments(ROOT / "segments" / camera, now, session_ends=session_ends)
     except OSError:
         return rows
     for segment in found:
@@ -384,6 +532,12 @@ def recordings(camera, since=None):
             # A single write may have no clock span at all. Otherwise a
             # positive indexed end still bounds the session's coverage.
             end = measured if segment.legacy or end <= segment.start else min(end, measured)
+        elif segment.path in session_ends:
+            video_end = _last_video_end(segment.path, _media_version(segment.path, info))
+            if video_end == 0:
+                continue
+            if video_end is not None:
+                end = min(end, segment.start + video_end)
         if since is not None and not segment.legacy and end <= since:
             continue
         rows.append((segment.start, end, str(segment.path)))

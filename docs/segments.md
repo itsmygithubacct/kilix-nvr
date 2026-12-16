@@ -112,8 +112,26 @@ modification times. For files up to 8 KiB the reader also checks the
 contents. This lets a completed recording replace an incomplete one even
 when the name, length and timestamps stay the same.
 
+The final file of a closed session can stay open while the camera stops
+sending pictures. For a numbered file outside the short-file checks above,
+the reader looks in the first 32 KiB for the Matroska duration tag of the
+video track. It uses that time as an upper bound even if the audio or the
+index continues. If the tag or frame duration is unavailable or the frame
+duration rounds below one clock tick, the reader checks up to 8,192 video
+packets. The web player and exporter use the same check when a file
+without a container duration fills the initial 256-packet sample. A full
+8,192-packet sample may be only a prefix, so it cannot shorten coverage.
+With no usable measurement the index still applies.
+When pruning removes the last file, earlier rotations keep their own times.
+
 When the indexed times coincide, the reader uses the measured duration.
 A positive indexed end still limits coverage. Range exports skip unreadable
 headers and intervals without video. The original files and indexes stay
 unchanged. A time span in the index does not guarantee that the camera
 supplied every frame in it.
+
+When exporting MP4, the player uses a 90 kHz video clock and preserves
+the spacing between recorded pictures. A delayed burst can contain
+several pictures within one nominal camera frame interval. Encoding in
+display order also keeps the final picture in a burst within the reported
+video duration. This conversion only affects exports and web playback.
